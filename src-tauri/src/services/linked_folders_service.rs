@@ -55,6 +55,10 @@ fn dir() -> AppResult<PathBuf> {
     Ok(dir)
 }
 
+/// Named by the project's PATH, not through `project_index`: this file is an
+/// authorization, and a repository that turns up somewhere else — anyone can
+/// make a folder with the same root commit and remote — must not inherit
+/// what the user granted to another folder.
 fn file_path(project_root: &str) -> AppResult<PathBuf> {
     Ok(dir()?.join(format!("{}.json", project_file_key(project_root))))
 }

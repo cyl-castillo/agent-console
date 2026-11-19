@@ -379,7 +379,7 @@ impl TestigoService {
 
     /// pub(crate): the export module reads raw ledger lines byte-exactly.
     pub(crate) fn ledger_path(project_root: &str) -> AppResult<PathBuf> {
-        Ok(Self::dir()?.join(crate::services::persistence::project_file_key(project_root)))
+        Ok(Self::dir()?.join(crate::services::project_index::file_key(project_root)))
     }
 
     fn settings_path() -> AppResult<PathBuf> {
