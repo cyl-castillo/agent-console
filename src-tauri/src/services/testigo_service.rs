@@ -322,7 +322,9 @@ struct Inner {
     app: Option<tauri::AppHandle>,
     /// project_root -> last (seq, hash); None = ledger empty. Lazily loaded
     /// from the file tail on first touch per project.
-    tails: HashMap<String, Option<(u64, String)>>,
+    /// By ledger FILE, not by project root: which file a root's history
+    /// lives in can change (a repository moved, a history adopted).
+    tails: HashMap<PathBuf, Option<(u64, String)>>,
     /// term_id -> case_id override (from case_link events; survives restarts
     /// because ensure_tail rebuilds it from the ledger).
     cases: HashMap<String, String>,
@@ -496,11 +498,11 @@ impl TestigoService {
     /// — otherwise the next append would land after the garbage and verify
     /// would flag an intact-but-interrupted chain as broken. Unparseable lines
     /// anywhere else are NOT healed: that's tampering, verify's job to report.
-    fn ensure_tail(inner: &mut Inner, project_root: &str) -> AppResult<()> {
-        if inner.tails.contains_key(project_root) {
-            return Ok(());
-        }
+    fn ensure_tail(inner: &mut Inner, project_root: &str) -> AppResult<PathBuf> {
         let path = Self::ledger_path(project_root)?;
+        if inner.tails.contains_key(&path) {
+            return Ok(path);
+        }
         let mut tail: Option<(u64, String)> = None;
         if path.exists() {
             let content = fs::read_to_string(&path)?;
@@ -529,8 +531,8 @@ impl TestigoService {
                 fs::rename(&tmp, &path)?;
             }
         }
-        inner.tails.insert(project_root.to_string(), tail);
-        Ok(())
+        inner.tails.insert(path.clone(), tail);
+        Ok(path)
     }
 
     fn case_for(inner: &Inner, term_id: Option<&str>) -> String {
@@ -571,8 +573,8 @@ impl TestigoService {
                 "testigo: witnessing disabled for this project".into(),
             ));
         }
-        Self::ensure_tail(inner, project_root)?;
-        let tail = inner.tails.get(project_root).cloned().flatten();
+        let path = Self::ensure_tail(inner, project_root)?;
+        let tail = inner.tails.get(&path).cloned().flatten();
         let (seq, prev_hash) = match tail {
             Some((s, h)) => (s + 1, h),
             None => (0, "genesis".to_string()),
@@ -592,7 +594,6 @@ impl TestigoService {
         };
         ev.hash = Self::event_hash(&ev);
 
-        let path = Self::ledger_path(project_root)?;
         let mut line = serde_json::to_string(&ev)
             .map_err(|e| AppError::Other(format!("serialize proof event: {e}")))?;
         line.push('\n');
@@ -616,13 +617,11 @@ impl TestigoService {
                 }
             }
             // Re-derive (and re-heal) the tail from disk on the next append.
-            inner.tails.remove(project_root);
+            inner.tails.remove(&path);
             return Err(e.into());
         }
         drop(f);
-        inner
-            .tails
-            .insert(project_root.to_string(), Some((ev.seq, ev.hash.clone())));
+        inner.tails.insert(path, Some((ev.seq, ev.hash.clone())));
         if let Some(app) = &inner.app {
             use tauri::Emitter;
             let _ = app.emit(
@@ -1871,8 +1870,8 @@ impl TestigoService {
     /// empty. Cached; loads from disk on first touch.
     pub fn head(&self, project_root: &str) -> AppResult<Option<(u64, String)>> {
         let mut inner = self.inner.lock();
-        Self::ensure_tail(&mut inner, project_root)?;
-        Ok(inner.tails.get(project_root).cloned().flatten())
+        let path = Self::ensure_tail(&mut inner, project_root)?;
+        Ok(inner.tails.get(&path).cloned().flatten())
     }
 
     /// Events in chronological order, optionally filtered by case and capped

@@ -479,6 +479,11 @@ mod tests {
         let other = TestigoService::ledger_path(&s(&a)).unwrap();
         assert_ne!(other, ledger, "a path that was reused is a new project");
         assert!(!other.exists());
+        // The service already wrote for this path in this process: the new
+        // project's ledger must start its own chain, not continue the old.
+        prompt(&testigo, &s(&a), 4);
+        assert!(testigo.verify(&s(&a)).unwrap().ok);
+        assert!(testigo.verify(&s(&b)).unwrap().ok);
 
         // ---- a second clone while the first is still there: its own -------
         let c = base.join("c").join("proj");
