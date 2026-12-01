@@ -35,3 +35,8 @@ export function unwitnessed<T extends PendingPrompt>(
 export function holdsQueue(pending: PendingPrompt[], now: number): boolean {
   return pending.some((p) => now - p.ts < UNWITNESSED_GRACE_MS);
 }
+
+/// Claude has no interrupt hook: after Esc the ledger's turn stays open until
+/// the next prompt closes it. Interrupt is taken at its word after this long
+/// with no close — the turn shows as cut short and the queue moves on.
+export const INTERRUPT_GRACE_MS = 3000;

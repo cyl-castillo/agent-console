@@ -15,7 +15,7 @@ import { useToastStore } from "../../../stores/toastStore";
 import type { TimelineTurn } from "../../../stores/proofStore";
 import { useUIStore } from "../../../stores/uiStore";
 import { useWorkbenchStore } from "../../../stores/workbenchStore";
-import { queueFor, usePromptQueueStore } from "../../../stores/promptQueueStore";
+import { queueFor, sentFor, usePromptQueueStore } from "../../../stores/promptQueueStore";
 import { Button } from "../../../ui/Button";
 import { EmptyState } from "../../../ui/EmptyState";
 import { Kbd } from "../../../ui/Kbd";
@@ -33,18 +33,10 @@ import { SessionCards } from "./SessionCards";
 import { useApprovalStore } from "../../../stores/approvalStore";
 import { useHooksHealthStore } from "../../../stores/hooksHealthStore";
 import { isBooting, signalsFor, useTermSignalsStore } from "../../../stores/termSignalsStore";
-import {
-  UNWITNESSED_GRACE_MS,
-  holdsQueue,
-  unwitnessed,
-  type PendingPrompt,
-} from "./pendingPrompts";
+import { INTERRUPT_GRACE_MS, UNWITNESSED_GRACE_MS, holdsQueue } from "./pendingPrompts";
+import { hasLiveTurn } from "../../../lib/promptQueueDrain";
 import { copyText } from "../../../lib/clipboard";
 
-/// Claude has no interrupt hook: after Esc the ledger's turn stays open until
-/// the next prompt closes it. Interrupt is taken at its word after this long
-/// with no close — the turn shows as cut short and the queue moves on.
-export const INTERRUPT_GRACE_MS = 3000;
 /// Closer than this to the end counts as "reading the latest".
 const NEAR_BOTTOM_PX = 80;
 /// A turn's height before it is measured (prompt + a few tool calls).
@@ -66,7 +58,20 @@ export function ConversationView() {
   const drawerOpen = useShellStore((s) => s.drawerOpen);
   const toggleDrawer = useShellStore((s) => s.toggleDrawer);
   const showToast = useToastStore((s) => s.show);
-  const [draft, setDraft] = useState("");
+  // The draft, the queue and the echoes belong to the session, not to this
+  // view: switching session shows that session's own, and never sends what
+  // was being written for another agent.
+  const sessionKey = session?.id ?? "";
+  const draft = usePromptQueueStore((s) => s.drafts[sessionKey] ?? "");
+  // Read at call time: the drop listener below is registered once, and a
+  // file dropped after switching session must land in the session on screen.
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const setDraft = useCallback((next: string | ((d: string) => string)) => {
+    const store = usePromptQueueStore.getState();
+    const key = sessionKeyRef.current;
+    store.setDraft(key, typeof next === "function" ? next(store.drafts[key] ?? "") : next);
+  }, []);
   const [now, setNow] = useState(() => Date.now());
   const listRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef<HTMLTextAreaElement>(null);
@@ -123,12 +128,9 @@ export function ConversationView() {
   // click never looks like nothing happened (the ledger line arrives through
   // the hook a moment later, or never if the hooks are off — then the echo
   // stays with its note).
-  const [pending, setPending] = useState<PendingPrompt[]>([]);
-  useEffect(() => {
-    if (pending.length === 0) return;
-    const left = unwitnessed(pending, turns);
-    if (left.length !== pending.length) setPending(left);
-  }, [turns, pending]);
+  // Kept per session and pruned by the queue's drain as the ledger witnesses
+  // each one.
+  const pending = usePromptQueueStore((s) => sentFor(s.sent, session?.id));
 
   const last = turns.length > 0 ? turns[turns.length - 1] : null;
   const lastOpen = last !== null && last.endTs === null;
@@ -178,12 +180,15 @@ export function ConversationView() {
   // Interrupt, taken at its word: Codex closes the turn through its hook,
   // Claude never does. Pressing it marks the open turn "stopping"; after the
   // grace with no close the turn shows as cut short and liveTurn lets go.
-  const [stopping, setStopping] = useState<{ turnId: string | null; at: number } | null>(null);
+  const stopping = usePromptQueueStore((s) => (session ? s.interrupted[session.id] : undefined));
+  const setStopping = usePromptQueueStore((s) => s.setInterrupted);
   useEffect(() => {
-    if (stopping && (!lastOpen || last?.turnId !== stopping.turnId)) setStopping(null);
-  }, [stopping, lastOpen, last?.turnId]);
-  const stoppedLocally = stopping !== null && lastOpen && now - stopping.at >= INTERRUPT_GRACE_MS;
-  const liveTurn = lastOpen && !stoppedLocally;
+    if (session && stopping && (!lastOpen || last?.turnId !== stopping.turnId))
+      setStopping(session.id, null);
+  }, [session, stopping, setStopping, lastOpen, last?.turnId]);
+  const stoppedLocally = !!stopping && lastOpen && now - stopping.at >= INTERRUPT_GRACE_MS;
+  // The same rule the drain applies to a session that is not on screen.
+  const liveTurn = hasLiveTurn(turns, stopping, now);
 
   // End-anchored. Whether the reader is at the end is measured when THEY
   // scroll (before anything grows under them), never after the DOM grew —
@@ -253,7 +258,7 @@ export function ConversationView() {
 
   const deliver = async (text: string): Promise<boolean> => {
     const ok = await typeIntoActiveSession(text, { submit: true });
-    if (ok) setPending((p) => [...p, { text, ts: Date.now() }]);
+    if (ok && session) usePromptQueueStore.getState().markSent(session.id, text, Date.now());
     return ok;
   };
   const resume = useTerminalsStore((s) => s.resume);
@@ -282,9 +287,12 @@ export function ConversationView() {
     }
     // Sending is reading the latest: the echo lands in view.
     atBottom.current = true;
+    // The delivery takes a beat: clear the draft of the session it went to,
+    // not of whichever one is on screen by then.
+    const sentFrom = sessionKey;
     const ok = await deliver(text);
     if (ok) {
-      setDraft("");
+      usePromptQueueStore.getState().setDraft(sentFrom, "");
       showToast(`Sent to ${session?.name ?? "the session"}`, "success");
       draftRef.current?.focus();
     } else showToast("No live session to send to — copied to the clipboard instead", "info");
@@ -323,32 +331,14 @@ export function ConversationView() {
     draftRef.current?.focus();
   };
   // The last send holds the queue until it is witnessed, or for the grace
-  // period when nothing witnesses it (hooks off).
+  // period when nothing witnesses it (hooks off). Sending the queue is the
+  // drain's job (lib/promptQueueDrain.ts), for this session and the others.
   const queueHeld = holdsQueue(pending, now);
-  const sending = useRef(false);
-  useEffect(() => {
-    if (!session || !sessionLive || booting || liveTurn || queueHeld || sending.current) return;
-    const next = queued[0];
-    if (!next) return;
-    // The prompt leaves the queue only once it is in the PTY. A failed
-    // delivery leaves it where it is — re-queueing it changed the queue,
-    // which re-ran this effect, which failed again: a hot loop that froze
-    // the webview whenever the session had stopped.
-    sending.current = true;
-    void deliver(next.text).then((ok) => {
-      sending.current = false;
-      if (!ok) return;
-      usePromptQueueStore.getState().remove(session.id, next.id);
-      showToast(`Queued prompt sent to ${session.name}`, "success");
-    });
-    // deliver/showToast are stable enough for this effect's purpose.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.id, sessionLive, booting, liveTurn, queued, queueHeld]);
   const interrupt = () => {
     if (!session) return;
     const detail: TermInputDetail = { sessionId: session.id, data: "\x1b" };
     window.dispatchEvent(new CustomEvent("ac:term-input", { detail }));
-    setStopping({ turnId: last?.turnId ?? null, at: Date.now() });
+    setStopping(session.id, { turnId: last?.turnId ?? null, at: Date.now() });
   };
   const openTerminal = useCallback(() => {
     if (!useShellStore.getState().drawerOpen) useShellStore.getState().toggleDrawer();
@@ -636,7 +626,7 @@ export function ConversationView() {
               variant="danger"
               icon={<Square size={12} />}
               onClick={interrupt}
-              disabled={stopping !== null}
+              disabled={!!stopping}
               data-testid="interrupt"
             >
               {stopping ? "Stopping…" : "Interrupt"}
