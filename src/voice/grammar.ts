@@ -252,6 +252,9 @@ const KEYS: KeyDef[] = [
 /// Spoken names per palette action, Spanish and English. The label itself
 /// (minus a leading "Open") is always accepted too.
 const ALIASES: Record<string, string[]> = {
+  "nav.inbox": ["inbox", "bandeja", "la bandeja", "pendientes"],
+  "nav.sessions": ["sesiones", "sessions", "las sesiones"],
+  "nav.turns": ["turnos", "turns", "los turnos"],
   "nav.terminal": ["terminal", "la terminal"],
   "nav.changes": ["cambios", "changes"],
   "nav.preview": ["preview", "vista previa"],

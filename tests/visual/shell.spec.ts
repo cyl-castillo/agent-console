@@ -519,9 +519,71 @@ test("a session started from another destination lands on Sessions", async ({ pa
   await openV2(page, "app-v2--inbox");
   const shell = page.getByTestId("shell-v2");
   await expect(shell).toHaveAttribute("data-destination", "inbox");
+  // The same chooser the "+" opens, not a session nobody chose the agent,
+  // model or folder for; Enter is "what I used last".
+  const before = await page.evaluate(() => window.__agentConsole.state().sessions.length);
   await page.getByRole("button", { name: "New session" }).first().click();
   await expect(shell).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+  expect(await page.evaluate(() => window.__agentConsole.state().sessions.length)).toBe(before);
+  await page.keyboard.press("Enter");
+  await expect
+    .poll(async () => page.evaluate(() => window.__agentConsole.state().sessions.length))
+    .toBe(before + 1);
   await expect(page.getByTestId("conversation")).toBeVisible();
+});
+
+test("U1: Ctrl+1/2/3 and the palette's tabs bring Sessions up from another destination", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--inbox");
+  const shell = page.getByTestId("shell-v2");
+  await expect(shell).toHaveAttribute("data-destination", "inbox");
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+2");
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+  await page.getByTestId("rail-proof").click();
+  await expect(shell).toHaveAttribute("data-destination", "proof");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.terminal"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+  // The destinations themselves are actions now.
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.inbox"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "inbox");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.turns"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "proof");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.sessions"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+});
+
+test("U1: on a narrow window the chooser is on screen however it was left", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await openV2(page, "app-v2--sessions");
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+t");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+  // Leave without cancelling it, then ask again from the Inbox.
+  await page.getByTestId("rail-inbox").click();
+  await page.getByRole("button", { name: "New session" }).first().click();
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+});
+
+test("U1: Ctrl+K puts the cursor in the prompt, from any destination", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await page.getByTestId("rail-inbox").click();
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+k");
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByLabel("Prompt for the agent")).toBeFocused();
+});
+
+test("U1: the shortcuts dialog says what Ctrl+Enter does in the prompt", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+/");
+  const dialog = page.getByRole("dialog", { name: "Keyboard Shortcuts" });
+  await expect(dialog).toContainText("Queue the prompt for when the turn ends");
+  await expect(dialog).toContainText("Put the cursor in the prompt");
 });
 
 test("F3: the trust question, a login ask and a missing CLI surface as cards with a way in", async ({

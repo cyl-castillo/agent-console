@@ -5,6 +5,9 @@
 /// breaking change for every client. Tested against the palette registry.
 export const ACTION_IDS = [
   // Navigation
+  "nav.inbox",
+  "nav.sessions",
+  "nav.turns",
   "nav.terminal",
   "nav.changes",
   "nav.preview",

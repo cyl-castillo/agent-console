@@ -8,6 +8,7 @@ import { newSession } from "../app/actions";
 import { useModelStore } from "../stores/modelStore";
 import { preflightSettled, usePreflightStore } from "../stores/preflightStore";
 import { useSessionStore } from "../stores/sessionStore";
+import { useShellStore } from "../stores/shellStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
 import type { Preflight } from "../types/domain";
 import { initialAgentArg, initialAgentFor, pickInitialAgent } from "./initialAgent";
@@ -60,24 +61,27 @@ describe("the engine of a session nobody picked one for", () => {
   });
 });
 
-describe("a new session from the palette or an empty state", () => {
-  it("starts the installed engine on a machine without Claude", () => {
-    usePreflightStore.setState({ result: preflight(["codex", "git"]) });
-    newSession();
-    expect(useTerminalsStore.getState().sessions.map((s) => s.agent)).toEqual(["codex"]);
-  });
-
-  it("starts the engine last used in the folder", () => {
+describe("a new session from the palette, the Inbox or an empty state", () => {
+  it("opens the chooser in Sessions and starts nothing by itself", () => {
     usePreflightStore.setState({ result: preflight(["claude", "codex", "opencode"]) });
-    useModelStore.setState({ agentDefaults: { [ROOT]: "opencode" } });
+    useShellStore.setState({ destination: "inbox", listOpen: false, focus: true });
     newSession();
-    expect(useTerminalsStore.getState().sessions.map((s) => s.agent)).toEqual(["opencode"]);
+    expect(useTerminalsStore.getState().sessions).toEqual([]);
+    const shell = useShellStore.getState();
+    expect(shell.chooserOpen).toBe(true);
+    expect(shell.destination).toBe("sessions");
+    // The chooser lives in the list pane: it must be on screen.
+    expect(shell.listOpen).toBe(true);
+    expect(shell.focus).toBe(false);
   });
 
-  it("still starts Claude, unset, where Claude is installed", () => {
-    usePreflightStore.setState({ result: preflight(["claude", "codex"]) });
+  it("does nothing without a project", () => {
+    useShellStore.setState({ chooserOpen: false });
+    const project = useSessionStore.getState().project;
+    useSessionStore.setState({ project: null });
     newSession();
-    expect(useTerminalsStore.getState().sessions.map((s) => s.agent)).toEqual([undefined]);
+    expect(useShellStore.getState().chooserOpen).toBe(false);
+    useSessionStore.setState({ project });
   });
 });
 
