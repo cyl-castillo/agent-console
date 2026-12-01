@@ -148,7 +148,13 @@ ProofEvent {
   deterministas que el modelo no puede rebajar (test editado junto al código que cubre sin que el
   prompt lo pidiera → `block`; resumen que dice "tests pass" sin `check_run` **passed** → `high`;
   desde F1a (2026-10-23) un `check_run` solo es `passed` con exit 0 conocido — `empty` (exit 0 sin
-  correr tests), `unknown` (sin exit code visible) e `interrupted` no cuentan; desde F1b OpenCode
+  correr tests), `unknown` (sin exit code visible) e `interrupted` no cuentan; desde 2026-11-24 el
+  exit code tiene que ser el del runner: si la línea termina con el status de otro comando
+  (`cargo test | tail`, `cargo test || true`, `cargo test; echo done`) o puede terminar en 0 sin
+  que el runner arranque (`false && cargo test; true`), el `check_run` es `unknown` y lleva
+  `exitCodeOf: "line"` (`"runner"` cuando el código habla del runner: comandos unidos por `&&`,
+  el runner al final de una lista, un pipeline bajo `set -o pipefail`). `set -e` no se acredita:
+  el wrapper de un engine puede hacer que el shell lo ignore; desde F1b OpenCode
   también deja `tool_result` por tool call vía su plugin testigo, con `observedVia: "plugin"`; desde
   **F1c** el reviewer lee el evento `verification` en vez de su propia lista de frases) y el
   veredicto del modelo, que solo puede endurecer. Se registra `review_verdict` (actor
@@ -211,7 +217,13 @@ ProofEvent {
   en el Inbox (tier alto si hay archivos que ejecutan, medio si sólo instrucciones). Ambas respuestas
   se registran como `trust_decision {decision, digest, surface}` (actor `human`, `unbound`); el digest
   cambia → vuelve a preguntar (`changed`). Sin "trusted" el terminal no tipea el comando del agente:
-  espera la decisión (o, si fue "declined", deja el lanzamiento en manos del humano). Export IETF:
+  espera la decisión (o, si fue "declined", deja el lanzamiento en manos del humano). Los lanzamientos
+  sin terminal (salas, fan-out, revisor, scheduler, advisor, learning, asistente, harness lab) piden lo
+  mismo desde el backend: sin "trusted" sobre la carpeta del proyecto tal como está ahora no arrancan y
+  devuelven el motivo (`trust_service::launch_permit`; cada adaptador vuelve a preguntar justo antes de
+  arrancar un proceso, así que un fan-out o un experimento largo se cortan si la carpeta cambia). El
+  rechazo no es un evento nuevo: un job del scheduler lo deja como `job_run` con error y el asistente
+  como `assistant_turn` fallido; el resto no escribe nada porque nada corrió. Export IETF:
   decision / success (trusted) / denied (declined), fase pre_execution. Código: `trust_service.rs`,
   `commands/trust.rs`, `trustStore.ts`, `TrustDecision.tsx`, sección "workspace trust" en Permissions.
 - **Política de aprobaciones como código (COMPETENCIA-2026-10 F6, 2026-10-23)**: un archivo versionado

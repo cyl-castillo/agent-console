@@ -15,6 +15,33 @@ pub struct Snapshot {
     pub commit_sha: String,
 }
 
+/// Copy the checkout's index to `dst`, keeping its modification time.
+///
+/// The time is part of what the index means. Git trusts an entry's cached
+/// stat only when the file is older than the index; a file as recent as the
+/// index is read again. A plain copy is born now, so every entry looks
+/// older than it, and an edit that left the file with the same size within
+/// the second of the last index write was taken as unchanged: the snapshot
+/// stored the content from before the edit.
+///
+/// The time is read before copying: if git rewrites the index in between,
+/// the copy carries an older time, which only makes git read more files.
+/// `false` = no usable copy at `dst` (nothing is left there).
+fn seed_index(src: &Path, dst: &Path) -> bool {
+    let kept = (|| {
+        let modified = std::fs::metadata(src)?.modified()?;
+        std::fs::copy(src, dst)?;
+        std::fs::File::options()
+            .write(true)
+            .open(dst)?
+            .set_modified(modified)
+    })();
+    if kept.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    kept.is_ok()
+}
+
 /// Build a snapshot commit without touching HEAD or the user's index.
 /// Strategy: write the full working tree into a temporary index, write-tree → commit-tree → update-ref.
 /// Returns `None` if the project is not a git repo (no snapshot to create).
@@ -33,9 +60,9 @@ pub fn create(repo: &Path, id: &str) -> AppResult<Option<Snapshot>> {
     // Seed from the checkout's own index: it carries the stat cache, so
     // `add -A` only hashes what changed instead of every tracked file. The
     // result is the same tree either way (add -A makes the index match the
-    // working tree). No index yet (fresh repo): seed from HEAD, tolerating
-    // an empty repo.
-    if std::fs::copy(git_dir.join("index"), &tmp_idx).is_err() {
+    // working tree). No index yet (fresh repo), or a copy whose timestamp
+    // could not be kept: seed from HEAD, tolerating an empty repo.
+    if !seed_index(&git_dir.join("index"), &tmp_idx) {
         let _ = proc::command("git")
             .env("GIT_INDEX_FILE", &tmp_idx_str)
             .args(["read-tree", "HEAD"])
@@ -444,6 +471,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&wt);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// An edit that leaves a file with the same size and the same timestamp
+    /// as the index recorded (an agent rewriting a file within the second of
+    /// its last commit) is only noticed because git re-reads files that are
+    /// not older than the index. The temporary index must keep that
+    /// property, or the snapshot stores the content from before the edit.
+    #[test]
+    fn an_edit_within_the_second_of_the_last_index_write_is_captured() {
+        fn set_mtime(path: &Path, t: SystemTime) {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        let repo = init_repo("racy");
+        // A whole second in the past: what the file, the index entry and the
+        // index itself all carry, as when everything happened in one second.
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 100;
+        let t = UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let file = repo.join("tracked.txt");
+        fs::write(&file, "v1").unwrap();
+        set_mtime(&file, t);
+        git(&["add", "-A"], &repo);
+        git(&["commit", "-qm", "seed"], &repo);
+        set_mtime(&repo.join(".git/index"), t);
+        fs::write(&file, "v2").unwrap();
+        set_mtime(&file, t);
+
+        let snap = create(&repo, "racy-turn").unwrap().expect("snapshot");
+        let shown = git(
+            &["show", &format!("{}:tracked.txt", snap.commit_sha)],
+            &repo,
+        );
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "v2");
+
         let _ = fs::remove_dir_all(&repo);
     }
 

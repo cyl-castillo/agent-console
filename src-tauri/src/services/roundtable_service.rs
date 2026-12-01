@@ -12,7 +12,7 @@
 //! own resumed session so it retains its private reasoning across turns.
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -693,6 +693,9 @@ struct RoomsFile {
 /// across rooms autosaving concurrently.
 pub struct RoomsStore {
     lock: Mutex<()>,
+    /// Rooms that are loaded as a run right now. Their checkout is where the
+    /// next turn runs, so neither a delete nor retention may clean it up.
+    live: Mutex<HashSet<String>>,
 }
 
 impl Default for RoomsStore {
@@ -705,7 +708,26 @@ impl RoomsStore {
     pub fn new() -> Self {
         Self {
             lock: Mutex::new(()),
+            live: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn mark_live(&self, room_id: &str) {
+        self.live.lock().insert(room_id.to_string());
+    }
+
+    fn mark_gone(&self, room_id: &str) {
+        self.live.lock().remove(room_id);
+    }
+
+    fn is_live(&self, room_id: &str) -> bool {
+        self.live.lock().contains(room_id)
+    }
+
+    /// The rooms whose git leftovers may be cleaned up: never a loaded one.
+    fn without_live(&self, ids: Vec<String>) -> Vec<String> {
+        let live = self.live.lock();
+        ids.into_iter().filter(|id| !live.contains(id)).collect()
     }
 
     fn dir() -> AppResult<PathBuf> {
@@ -780,9 +802,11 @@ impl RoomsStore {
             evicted
         };
         // Retention used to evict the record but keep the branch forever —
-        // GC the merged ones now, outside the lock.
-        for id in &evicted_working {
-            gc_room_branch(project_root, id);
+        // GC the merged ones now, outside the lock. A room that is still
+        // loaded keeps its checkout: its next turn runs there, and its next
+        // autosave brings the record back.
+        for id in self.without_live(evicted_working) {
+            gc_room_branch(project_root, &id);
         }
         Ok(())
     }
@@ -861,8 +885,15 @@ impl RoomsStore {
             .find(|r| r.id == room_id))
     }
 
-    /// Drop one room from a project's history. Idempotent.
+    /// Drop one room from a project's history. Idempotent. Refuses a room
+    /// that is loaded as a run: deleting it would remove the checkout its
+    /// next turn runs in. Close the room first.
     pub fn delete_room(&self, project_root: &str, room_id: &str) -> AppResult<()> {
+        if self.is_live(room_id) {
+            return Err(AppError::InvalidArgument(
+                "This room is open. Close it before deleting it from the history.".into(),
+            ));
+        }
         let was_working = {
             let _g = self.lock.lock();
             let mut file = Self::load_file()?;
@@ -921,6 +952,9 @@ impl RoundtableService {
         if !repo.is_dir() {
             return Err(AppError::NotADirectory(repo.display().to_string()));
         }
+        // Asked here so an untrusted folder gets no room at all; each turn
+        // asks again, because a room outlives the moment it was opened.
+        crate::services::trust_service::launch_permit(&repo)?;
         if config.problem.trim().is_empty() {
             return Err(AppError::InvalidArgument("problem is empty".into()));
         }
@@ -996,7 +1030,7 @@ impl RoundtableService {
             }
             RoomMode::Act => {
                 notice = Some(
-                    "Acting in the folder: edits land directly (no branch, no diff review); the user's MCP servers are open; shell stays off. Every tool call is in the ledger."
+                    "Acting in the folder: edits land directly (no branch, no diff review); the user's MCP servers are open; shell stays off. Room turns are not recorded in the ledger."
                         .into(),
                 );
                 (repo.clone(), None, None, RoomMode::Act.policy().0)
@@ -1064,6 +1098,7 @@ impl RoundtableService {
             origin_room_id: config.origin_room_id,
             base_branch: if has_branch { base_branch } else { None },
         });
+        self.rooms.mark_live(&id);
         self.runs.lock().insert(id.clone(), control.clone());
 
         if control.job.is_some() {
@@ -1194,6 +1229,7 @@ impl RoundtableService {
             origin_room_id: room.origin_room_id,
             base_branch: room.base_branch,
         });
+        self.rooms.mark_live(&id);
         self.runs.lock().insert(id.clone(), control);
         Ok(id)
     }
@@ -1350,6 +1386,7 @@ impl RoundtableService {
     /// or delete later.
     pub fn discard(&self, id: &str) -> AppResult<()> {
         if let Some(c) = self.runs.lock().remove(id) {
+            self.rooms.mark_gone(id);
             c.stopped.store(true, Ordering::SeqCst);
             // Kill BEFORE tearing down the worktree: a live agent would keep
             // writing into a directory we're deleting.
@@ -1949,7 +1986,11 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
                 caller: &caller_t,
                 server: engine_runner::McpServerKind::Connector,
             });
+            // The folder as it is now, not as it was when the room opened:
+            // a refusal ends the turn like any other failure, with its reason.
+            let permit = crate::services::trust_service::launch_permit(Path::new(&project_t))?;
             let ctx = RunCtx {
+                permit: &permit,
                 cwd: &cwd,
                 model: &model,
                 tools,
@@ -4763,6 +4804,17 @@ mod tests {
             w.allow_edits,
             "a working room round-trips as allow_edits=true"
         );
+        // A room that is loaded as a run is not deleted, and retention leaves
+        // its checkout alone: the next turn runs there.
+        store.mark_live("w");
+        let refused = store.delete_room("/proj/one", "w").unwrap_err();
+        assert!(matches!(refused, AppError::InvalidArgument(_)), "{refused}");
+        assert!(store.get("/proj/one", "w").unwrap().is_some());
+        assert_eq!(
+            store.without_live(vec!["w".into(), "old".into()]),
+            vec!["old".to_string()]
+        );
+        store.mark_gone("w");
         store.delete_room("/proj/one", "w").unwrap();
         // Summary derives its fields from the room.
         let sum = store.summaries("/proj/one").unwrap();
