@@ -98,13 +98,33 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Replace `path` with `bytes` so that a reader, or a crash at any point,
 /// sees either the old content or the new one — never a half-written file.
 /// No-op when the file already holds exactly these bytes.
+///
+/// The replacement keeps what an in-place write kept: a symlink stays a
+/// symlink (the file it points at is the one replaced) and the file keeps its
+/// permission bits. Several callers write files the user owns — `CLAUDE.md`
+/// is often a link to `AGENTS.md`, a skill may be `0600` — and a rename over
+/// the name itself would silently turn the link into a copy and reset the
+/// mode to the process default.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if fs::read(path).ok().as_deref() == Some(bytes) {
         return Ok(());
     }
-    let tmp = tmp_sibling(path);
+    let is_link = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let resolved = if is_link {
+        fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    let target = resolved.as_deref().unwrap_or(path);
+    let tmp = tmp_sibling(target);
     write_synced(&tmp, bytes)?;
-    rename_with_retry(&tmp, path)
+    if let Ok(meta) = fs::metadata(target) {
+        // Best effort: a filesystem that refuses the mode still gets the bytes.
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    rename_with_retry(&tmp, target)
 }
 
 fn is_blank(bytes: &[u8]) -> bool {
@@ -361,6 +381,46 @@ mod tests {
         fs::create_dir(tmp_sibling(&path)).unwrap();
         assert!(write_atomic(&path, b"new").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"good");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_permission_bits_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ac-atomic-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a private file must stay private");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_writes_through_a_symlink_and_leaves_it_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("ac-atomic-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real")).unwrap();
+        let target = dir.join("real").join("AGENTS.md");
+        let link = dir.join("CLAUDE.md");
+        fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must not be replaced by a copy"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!tmp_sibling(&link).exists() && !tmp_sibling(&target).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
