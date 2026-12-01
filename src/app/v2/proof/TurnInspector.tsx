@@ -1,5 +1,6 @@
 import { useProofStore } from "../../../stores/proofStore";
 import { useShellStore } from "../../../stores/shellStore";
+import { unreadableNewerFormatSeq } from "../../../lib/chainStatus";
 import { Chip } from "../../../ui/Chip";
 import { EmptyState } from "../../../ui/EmptyState";
 import { ShieldCheck } from "lucide-react";
@@ -18,6 +19,7 @@ export function TurnInspector() {
   const turnId = useShellStore((s) => s.selectedTurnId);
   const events = useProofStore((s) => s.events);
   const report = useProofStore((s) => s.report);
+  const newerAt = unreadableNewerFormatSeq(report);
   const mine = turnId ? events.filter((e) => e.turnId === turnId) : [];
   if (!turnId || mine.length === 0) {
     return (
@@ -38,7 +40,9 @@ export function TurnInspector() {
           {report
             ? report.ok
               ? "chain verified"
-              : `chain broken at ${report.brokenAtSeq ?? "?"}`
+              : newerAt != null
+                ? `newer format at seq ${newerAt} — update to verify`
+                : `chain broken at ${report.brokenAtSeq ?? "?"}`
             : "unverified"}
         </Chip>
         <span className="font-code text-caption text-faint-foreground tabular-nums">

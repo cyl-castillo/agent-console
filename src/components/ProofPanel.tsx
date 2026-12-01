@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { profileFor } from "../agents/profiles";
 import { useProofStore, summarizeCases, buildTimeline } from "../stores/proofStore";
 import { samePath } from "../lib/sessionCheckout";
+import { unreadableNewerFormatSeq } from "../lib/chainStatus";
 import type { TimelineTurn } from "../stores/proofStore";
 import { useSessionStore } from "../stores/sessionStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
@@ -63,6 +64,7 @@ export function ProofPanel() {
   const project = useSessionStore((s) => s.project);
   const events = useProofStore((s) => s.events);
   const report = useProofStore((s) => s.report);
+  const newerAt = unreadableNewerFormatSeq(report);
   const exporting = useProofStore((s) => s.exporting);
   const lastExport = useProofStore((s) => s.lastExport);
   const lastAat = useProofStore((s) => s.lastAat);
@@ -140,11 +142,19 @@ export function ProofPanel() {
             className={`wb-status ${report.ok ? "ok" : "off"}`}
             title={
               report.ok
-                ? `Hash chain verified: ${report.total} events`
-                : `Chain broken at seq ${report.brokenAtSeq}`
+                ? report.newerSchemaAtSeq != null
+                  ? `Hash chain verified: ${report.total} events. From seq ${report.newerSchemaAtSeq} on, a newer Agent Console wrote this ledger; update to read those events and keep recording`
+                  : `Hash chain verified: ${report.total} events`
+                : newerAt != null
+                  ? `Not verified: from seq ${newerAt} on, a newer Agent Console wrote this ledger in a format this build cannot read. Update the app to verify and export it`
+                  : `Chain broken at seq ${report.brokenAtSeq}`
             }
           >
-            {report.ok ? `chain ✓ ${report.total}` : "chain broken"}
+            {report.ok
+              ? `chain ✓ ${report.total}`
+              : newerAt != null
+                ? `newer format at seq ${newerAt} — update to verify`
+                : "chain broken"}
           </span>
         )}
         <span className="spacer" />

@@ -87,4 +87,6 @@ pub mod worktree_service;
 pub mod ws;
 
 #[cfg(test)]
+mod ledger_schema_tests;
+#[cfg(test)]
 mod upgrade_tests;

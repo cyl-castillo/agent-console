@@ -295,6 +295,9 @@ export interface HooksStatus {
 /// hash-chained, append-only record of a prompt, approval, snapshot, or turn
 /// boundary, grouped by case (intent thread, e.g. "jira:FIXY-1").
 export interface ProofEvent {
+  /// The line format the record was written in. Absent means 1 (every line
+  /// up to v0.98); the backend omits it for those so their bytes round-trip.
+  schemaVersion?: number;
   seq: number;
   ts: number;
   caseId: string;
@@ -324,6 +327,11 @@ export interface TestigoVerifyReport {
   total: number;
   brokenAtSeq?: number;
   tornTail: boolean;
+  /// First line written in a format newer than this build knows. With `ok`
+  /// the bytes hash and link, but this build cannot vouch for what they
+  /// mean; with `ok` false and `brokenAtSeq` equal to it, the line could not
+  /// be read at all (see `unreadableNewerFormatSeq`).
+  newerSchemaAtSeq?: number;
 }
 
 /// Result of exporting a signed proof packet (mirrors the Rust ExportSummary).
