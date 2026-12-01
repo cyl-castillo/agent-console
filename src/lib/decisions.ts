@@ -82,6 +82,13 @@ function isSecretPath(path: string): boolean {
   return SECRET_PATH.test(p) && !ENV_TEMPLATE.test(p);
 }
 
+/// A file pattern that selects credential paths: tested as written and with
+/// the glob metacharacters dropped, so `**/.env*` is read as `/.env`.
+/// Mirrors `secret_glob` in Rust.
+function isSecretGlob(glob: string): boolean {
+  return isSecretPath(glob) || isSecretPath(glob.replace(/[*?[\]{}]/g, ""));
+}
+
 /// The first argument of a shell command that names a credential path.
 function secretArg(cmd: string): string | null {
   for (const raw of cmd.split(/[\s=|;&<>()`,:]+/)) {
@@ -204,6 +211,11 @@ export function tierFor(req: ApprovalRequest, perimeter?: Perimeter): TierInfo {
           ? inp.path
           : "";
     if (isSecretPath(path)) return { tier: "high", label: "Reads secrets", reason: path };
+    // A file pattern names what will be read just as a path does. Grep's
+    // `pattern` is a content regex, not a path, and is left alone.
+    const fileGlob = tool === "Glob" ? inp.pattern : tool === "Grep" ? inp.glob : undefined;
+    if (typeof fileGlob === "string" && isSecretGlob(fileGlob))
+      return { tier: "high", label: "Reads secrets", reason: fileGlob };
   }
   if (["Read", "Glob", "Grep", "LS", "TodoWrite", "Task", "TaskOutput"].includes(tool)) {
     return { tier: "low", label: "Read-only", reason: tool };

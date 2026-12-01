@@ -229,6 +229,12 @@ fn secret_path(path: &str) -> bool {
     SECRET_PATH.is_match(&path) && !ENV_TEMPLATE.is_match(&path)
 }
 
+/// A file pattern that selects credential paths: tested as written and with
+/// the glob metacharacters dropped, so `**/.env*` is read as `/.env`.
+fn secret_glob(glob: &str) -> bool {
+    secret_path(glob) || secret_path(&glob.replace(['*', '?', '[', ']', '{', '}'], ""))
+}
+
 /// The first argument of a shell command that names a credential path.
 /// Words are split on whitespace and on the characters that glue a path to
 /// something else (`--file=.env`, `<.env`, `a:b`), quotes dropped.
@@ -426,6 +432,17 @@ pub fn tier_for(
                 .unwrap_or("");
             if secret_path(path) {
                 return ("high", "Reads secrets", path.to_string());
+            }
+            // A file pattern names what will be read just as a path does.
+            // Grep's `pattern` is a content regex, not a path: left alone.
+            let file_glob = match tool {
+                "Glob" => input.get("pattern"),
+                "Grep" => input.get("glob"),
+                _ => None,
+            }
+            .and_then(Value::as_str);
+            if let Some(glob) = file_glob.filter(|g| secret_glob(g)) {
+                return ("high", "Reads secrets", glob.to_string());
             }
             ("medium", "Uses a tool", format!("{tool} is not classified"))
         }
@@ -1447,6 +1464,29 @@ mod tests {
                 None
             )
             .0,
+            "medium"
+        );
+        // A file pattern selects secrets as a path does; Grep's content
+        // regex does not.
+        for input in [
+            json!({"pattern": "~/.ssh/**"}),
+            json!({"pattern": "**/.env*"}),
+            json!({"pattern": "**/*.pem"}),
+        ] {
+            assert_eq!(tier_for("Glob", &input, None).0, "high", "{input}");
+        }
+        for input in [
+            json!({"pattern": "KEY", "glob": ".env"}),
+            json!({"pattern": "BEGIN", "glob": "**/*.pem"}),
+        ] {
+            assert_eq!(tier_for("Grep", &input, None).0, "high", "{input}");
+        }
+        assert_eq!(
+            tier_for("Glob", &json!({"pattern": "src/**/*.ts"}), None).0,
+            "medium"
+        );
+        assert_eq!(
+            tier_for("Grep", &json!({"pattern": r"\.env", "glob": "*.ts"}), None).0,
             "medium"
         );
         // A destructive command keeps its own reason.

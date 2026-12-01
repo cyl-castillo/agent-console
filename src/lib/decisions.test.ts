@@ -118,6 +118,17 @@ describe("tierFor", () => {
     expect(tierFor(req("Read", { file_path: "C:\\Users\\u\\proj\\.env.example" })).tier).toBe(
       "low",
     );
+    // A file pattern selects secrets as a path does; Grep's content regex does not.
+    for (const input of [
+      { pattern: "~/.ssh/**" },
+      { pattern: "**/.env*" },
+      { pattern: "**/*.pem" },
+    ])
+      expect(tierFor(req("Glob", input)).tier, input.pattern).toBe("high");
+    expect(tierFor(req("Grep", { pattern: "KEY", glob: ".env" })).tier).toBe("high");
+    expect(tierFor(req("Grep", { pattern: "BEGIN", glob: "**/*.pem" })).tier).toBe("high");
+    expect(tierFor(req("Glob", { pattern: "src/**/*.ts" })).tier).toBe("low");
+    expect(tierFor(req("Grep", { pattern: "\\.env", glob: "*.ts" })).tier).toBe("low");
     expect(tier("rm -rf ~/.ssh").label).toBe("Irreversible");
   });
 
