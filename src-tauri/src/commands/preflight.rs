@@ -1,13 +1,19 @@
 //! First-run environment check. Agent Console drives external CLIs (claude /
-//! codex) by typing them into a login-shell PTY, and the per-tool approval hook
-//! is a Node script — so if those binaries are missing the user only finds out
-//! via a cryptic `command not found` in a black terminal. This command probes
+//! codex / opencode) by typing them into a login-shell PTY — so if those binaries are
+//! missing the user only finds out via a cryptic `command not found` in a
+//! black terminal. Node is probed because an agent CLI installed through npm
+//! needs it (Codex's installer is npm); the console's own hooks do not: they
+//! run through the bundled hook-bridge sidecar. This command probes
 //! for them up front so the UI can warn *before* the wall.
 //!
 //! Resolution goes through a login shell (`$SHELL -lc`) on unix so the PATH
 //! matches the interactive PTY: a GUI app launched from a desktop entry often
 //! has a minimal PATH that omits nvm/npm-global binaries, which would otherwise
 //! produce false "not found" results.
+//!
+//! On Windows the probe spawns the tool itself, by the path the console's own
+//! resolver finds: a CLI installed through npm is a `.cmd` shim, which the
+//! bare name does not reach (`Command::new("codex")` looks for `codex.exe`).
 //!
 //! Beyond detection, each missing tool carries its official installer command
 //! for this OS. The UI never runs it behind the user's back: it is typed into
@@ -77,6 +83,13 @@ fn fix_for(bin: &str, os: &str, node_found: bool) -> (Option<String>, Option<Str
             cmd("sudo apt-get install -y git"),
             Some("Debian/Ubuntu — on other distros use your package manager.".to_string()),
         ),
+        // No command on purpose: OpenCode's own installer follows its newest
+        // release line, and the console has only been verified against the
+        // one it was built for. The human picks the version; we point.
+        ("opencode", _) => (
+            None,
+            Some("Install it from opencode.ai, then re-check.".to_string()),
+        ),
         _ => (None, None),
     }
 }
@@ -111,9 +124,16 @@ fn probe(bin: &str) -> ToolStatus {
 
 #[cfg(windows)]
 fn probe(bin: &str) -> ToolStatus {
-    match proc::command(bin).arg("--version").output() {
-        Ok(o) if o.status.success() => status(bin, true, &String::from_utf8_lossy(&o.stdout)),
-        _ => status(bin, false, ""),
+    probe_program(bin, &crate::services::claude_cli::program_for(bin))
+}
+
+/// `<program> --version`, spawned directly: found when it runs and exits 0.
+/// The Windows probe; compiled everywhere so the tests cover it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn probe_program(name: &str, program: &str) -> ToolStatus {
+    match proc::command(program).arg("--version").output() {
+        Ok(o) if o.status.success() => status(name, true, &String::from_utf8_lossy(&o.stdout)),
+        _ => status(name, false, ""),
     }
 }
 
@@ -143,7 +163,11 @@ fn codex_auth() -> EngineAuth {
             .output()
     };
     #[cfg(windows)]
-    let run = || proc::command("codex").args(["login", "status"]).output();
+    let run = || {
+        proc::command(crate::services::claude_cli::codex_bin())
+            .args(["login", "status"])
+            .output()
+    };
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -192,9 +216,13 @@ fn claude_auth() -> EngineAuth {
     }
 }
 
+/// What the doctor shows, top to bottom. Node stays above Codex: Codex's
+/// installer is npm and its note says "install it above".
+const PROBE_ORDER: [&str; 5] = ["claude", "node", "git", "codex", "opencode"];
+
 #[tauri::command(async)]
 pub fn preflight_check() -> Preflight {
-    let mut tools = vec![probe("claude"), probe("node"), probe("git"), probe("codex")];
+    let mut tools: Vec<ToolStatus> = PROBE_ORDER.iter().map(|bin| probe(bin)).collect();
     let node_found = tools.iter().any(|t| t.name == "node" && t.found);
     let os = current_os();
     for t in tools.iter_mut() {
@@ -240,6 +268,23 @@ mod tests {
     }
 
     #[test]
+    fn opencode_is_pointed_at_never_installed_by_a_typed_command() {
+        for os in ["linux", "macos", "windows"] {
+            let (cmd, note) = fix_for("opencode", os, true);
+            assert!(cmd.is_none(), "opencode on {os} must not carry a command");
+            assert!(note.unwrap().contains("opencode.ai"));
+        }
+    }
+
+    #[test]
+    fn node_is_listed_above_the_installer_that_needs_it() {
+        let at = |bin: &str| PROBE_ORDER.iter().position(|b| *b == bin).unwrap();
+        assert!(at("node") < at("codex"));
+        let (_, note) = fix_for("codex", "linux", false);
+        assert!(note.unwrap().contains("above"));
+    }
+
+    #[test]
     fn codex_fix_warns_when_node_is_missing() {
         let (_, note) = fix_for("codex", "linux", false);
         assert!(note.unwrap().contains("Node"));
@@ -258,6 +303,44 @@ mod tests {
                 "claude fix on {os} must not use npm"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_is_found_by_the_path_it_was_resolved_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ac-preflight-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().to_string()
+        };
+
+        // Not on PATH under this name: only the resolved path reaches it.
+        let shim = script("codex-shim", "echo 'codex-cli 0.162.1'; echo 'second line'");
+        let found = probe_program("codex", &shim);
+        assert!(found.found);
+        assert_eq!(found.name, "codex");
+        assert_eq!(found.version.as_deref(), Some("codex-cli 0.162.1"));
+
+        let broken = script("codex-broken", "echo 'codex-cli 0.162.1'; exit 3");
+        assert!(!probe_program("codex", &broken).found);
+
+        let missing = dir.join("no-such-codex").to_string_lossy().to_string();
+        let gone = probe_program("codex", &missing);
+        assert!(!gone.found);
+        assert!(gone.version.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

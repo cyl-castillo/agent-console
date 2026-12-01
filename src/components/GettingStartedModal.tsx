@@ -7,7 +7,7 @@ import { useOnboardingStore } from "../stores/onboardingStore";
 import { useAdvisorStore } from "../stores/advisorStore";
 import { useSkillsStore } from "../stores/skillsStore";
 import { useSchedulerStore } from "../stores/schedulerStore";
-import { usePreflightStore, toolStatus } from "../stores/preflightStore";
+import { usePreflightStore, enginesFound } from "../stores/preflightStore";
 import { SetupDoctor } from "./SetupDoctor";
 import type { WorkbenchTab } from "../lib/workbenchTabs";
 
@@ -46,8 +46,7 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const requirementsReady =
-    !!toolStatus(preflight, "claude")?.found && !!toolStatus(preflight, "node")?.found;
+  const requirementsReady = enginesFound(preflight).length > 0;
 
   const jump = (tab: WorkbenchTab) => () => {
     onJumpToTab(tab);
@@ -62,7 +61,8 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
         description:
           "The doctor below checks everything the console needs and hands you the official installer for anything missing.",
         done: requirementsReady,
-        detail: <SetupDoctor />,
+        // The guide covers the terminal an Install opens: close it.
+        detail: <SetupDoctor onTerminalOpened={onClose} />,
       },
       {
         key: "open-project",
@@ -102,7 +102,7 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
         key: "proof",
         title: "See your work witnessed (Proof)",
         description:
-          "Every prompt, approval and result lands in a local evidence ledger. Export a signed proof packet anyone can verify in a browser — attach it to a PR.",
+          "In a session, every prompt, approval and result lands in a local evidence ledger. Export a signed proof packet anyone can verify in a browser — attach it to a PR.",
         done: onboarding.visitedProof,
         action: {
           label: "Open Proof →",
