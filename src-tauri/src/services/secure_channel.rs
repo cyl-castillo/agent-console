@@ -288,21 +288,30 @@ pub fn new_offer(
     (offer, psk)
 }
 
+/// A Noise PSK is exactly 32 bytes. Anything else is refused here, before a
+/// handshake state exists.
+fn psk_bytes(psk: &[u8]) -> AppResult<&[u8; 32]> {
+    psk.try_into()
+        .map_err(|_| AppError::Other(format!("pairing key must be 32 bytes, got {}", psk.len())))
+}
+
 /// Responder (desktop) handshake state: its own static key + the offer's PSK.
 pub fn build_responder(local_private: &[u8], psk: &[u8]) -> AppResult<HandshakeState> {
+    let psk = psk_bytes(psk)?;
     Builder::new(params()?)
         .local_private_key(local_private)
-        .psk(3, psk)
-        .build_responder()
+        .and_then(|b| b.psk(3, psk))
+        .and_then(|b| b.build_responder())
         .map_err(|e| AppError::Other(format!("build responder: {e}")))
 }
 
 /// Initiator (phone) handshake state: its own static key + the PSK from the QR.
 pub fn build_initiator(local_private: &[u8], psk: &[u8]) -> AppResult<HandshakeState> {
+    let psk = psk_bytes(psk)?;
     Builder::new(params()?)
         .local_private_key(local_private)
-        .psk(3, psk)
-        .build_initiator()
+        .and_then(|b| b.psk(3, psk))
+        .and_then(|b| b.build_initiator())
         .map_err(|e| AppError::Other(format!("build initiator: {e}")))
 }
 
@@ -317,8 +326,8 @@ pub fn build_responder_known(
 ) -> AppResult<HandshakeState> {
     Builder::new(parse_params(NOISE_PARAMS_RECONNECT)?)
         .local_private_key(local_private)
-        .remote_public_key(remote_public)
-        .build_responder()
+        .and_then(|b| b.remote_public_key(remote_public))
+        .and_then(|b| b.build_responder())
         .map_err(|e| AppError::Other(format!("build KK responder: {e}")))
 }
 
@@ -328,8 +337,8 @@ pub fn build_initiator_known(
 ) -> AppResult<HandshakeState> {
     Builder::new(parse_params(NOISE_PARAMS_RECONNECT)?)
         .local_private_key(local_private)
-        .remote_public_key(remote_public)
-        .build_initiator()
+        .and_then(|b| b.remote_public_key(remote_public))
+        .and_then(|b| b.build_initiator())
         .map_err(|e| AppError::Other(format!("build KK initiator: {e}")))
 }
 
