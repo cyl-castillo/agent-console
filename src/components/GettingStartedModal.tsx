@@ -10,6 +10,8 @@ import { useSchedulerStore } from "../stores/schedulerStore";
 import { usePreflightStore, enginesFound } from "../stores/preflightStore";
 import { SetupDoctor } from "./SetupDoctor";
 import type { WorkbenchTab } from "../lib/workbenchTabs";
+import { moduleForTab } from "../lib/modules";
+import { useModulesStore } from "../stores/modulesStore";
 
 interface Props {
   onClose: () => void;
@@ -49,6 +51,12 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
   const requirementsReady = enginesFound(preflight).length > 0;
 
   const jump = (tab: WorkbenchTab) => () => {
+    // The guide points at panels a new install starts without (Advisor,
+    // Skills, Schedule). Following its button is asking for that module: switch
+    // it on, so the panel is in the list and not only on screen this once.
+    const mod = moduleForTab(tab);
+    if (mod && !useModulesStore.getState().isEnabled(mod))
+      useModulesStore.getState().setEnabled(mod, true);
     onJumpToTab(tab);
     onClose();
   };
