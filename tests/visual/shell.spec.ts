@@ -473,6 +473,19 @@ const termOut = (page: Page, id: string, data: string) =>
     [id, data],
   );
 
+/// How many agent launches the terminal has typed so far.
+const launchesTyped = (page: Page) =>
+  page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog.filter(
+        (e) => e.cmd === "term_write" && /^(claude|codex|opencode)\b/.test(String(e.args.data)),
+      ).length,
+  );
+
 test("F4 gate in Sessions: the folder-trust card holds the launch in the conversation, answering it starts the agent", async ({
   page,
 }) => {
@@ -521,6 +534,14 @@ test("F3: the trust question, a login ask and a missing CLI surface as cards wit
   await expect(page.getByTestId("terminal-drawer")).toContainText("Welcome back", {
     timeout: 10_000,
   });
+  // The banner is not the last thing the terminal does on its own: about
+  // 600 ms after the spawn it types the agent launch, and a launch starts a
+  // new boot, which resets the session's signals (markBooting). A question
+  // fed before that point raises its card and loses it when the launch
+  // lands, which is what failed on loaded runners: the trust card gone
+  // before its button was clicked, or the login card never found. Feed the
+  // terminal only once the launch is out.
+  await expect.poll(() => launchesTyped(page), { timeout: 10_000 }).toBeGreaterThan(0);
   // The story's drawer is open by default; hide it so the cards' CTA is tested.
   await page.keyboard.press("Control+`");
   await expect(page.getByTestId("terminal-drawer")).not.toHaveAttribute("data-open", "true");
@@ -532,12 +553,7 @@ test("F3: the trust question, a login ask and a missing CLI surface as cards wit
   );
   const trust = page.getByTestId("card-trust");
   await expect(trust).toContainText("trust this folder");
-  // The card mounts inside the virtualised thread while the terminal output
-  // is still streaming in: under CI load its box keeps moving past
-  // Playwright's stability window and the row can be re-measured (detached).
-  // A dispatched click asserts the button exists and acts on it without
-  // waiting for a layout that never settles in time.
-  await trust.getByRole("button", { name: "Answer in the terminal" }).dispatchEvent("click");
+  await trust.getByRole("button", { name: "Answer in the terminal" }).click();
   await expect(page.getByTestId("terminal-drawer")).toHaveAttribute("data-open", "true");
   // The CLI comes up: the question is behind us.
   await termOut(page, "term-sess-auth", "✻ Welcome to Claude Code\r\n❯ ");
@@ -551,10 +567,7 @@ test("F3: the trust question, a login ask and a missing CLI surface as cards wit
 
   await termOut(page, "term-sess-auth", "bash: claude: command not found\r\n");
   await expect(page.getByTestId("card-notfound")).toContainText("not installed");
-  await page
-    .getByTestId("card-notfound")
-    .getByRole("button", { name: "Open setup" })
-    .dispatchEvent("click");
+  await page.getByTestId("card-notfound").getByRole("button", { name: "Open setup" }).click();
   await expect(page.getByText("Welcome to Agent Console")).toBeVisible();
 });
 
@@ -1179,4 +1192,93 @@ test("F2 Interrupt is taken at its word: the turn reads cut short and the queue 
     )
     .toEqual(["\x1b", "After that, the docs", "\r"]);
   await expect(page.getByTestId("prompt-queue")).toHaveCount(0);
+});
+
+// The doctor's Install opens a terminal. A modal covers the terminal, and
+// closing the wizard to reach it marks the wizard done for good: the wizard
+// steps aside instead, and a toast that stays brings it back.
+const withMissing = (page: Page, missing: string, fixCommand: string) =>
+  page.evaluate(
+    ([name, cmd]) => {
+      const w = window as unknown as {
+        __fixtures: {
+          getFixture: (c: string) => unknown;
+          setFixture: (c: string, v: unknown) => void;
+        };
+      };
+      const base = w.__fixtures.getFixture("preflight_check") as {
+        tools: { name: string }[];
+        auth: { engine: string }[];
+      };
+      w.__fixtures.setFixture("preflight_check", {
+        tools: base.tools.map((t) =>
+          t.name === name
+            ? { name, found: false, version: null, fixCommand: cmd, fixNote: null }
+            : t,
+        ),
+        auth: base.auth.filter((a) => a.engine !== name),
+      });
+    },
+    [missing, fixCommand],
+  );
+
+test("the setup wizard steps aside for the install terminal and comes back", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await withMissing(page, "claude", "curl -fsSL https://claude.ai/install.sh | bash");
+  await fire(page, "ac:open-wizard");
+  const wizard = page.getByRole("dialog", { name: "Welcome" });
+  await wizard.getByRole("button", { name: /Claude Code/ }).click();
+  await expect(wizard).toContainText("Step 3 of 4");
+
+  await wizard.getByRole("button", { name: "Install" }).click();
+  // Out of the way, with the installer typed in a session that is in front.
+  await expect(wizard).toBeHidden();
+  await expect(page.getByTestId("sessions-list")).toContainText("install claude");
+  const back = page.getByRole("button", { name: "Back to setup" });
+  await expect(back).toBeVisible();
+  // It stays: an install outlasts a transient toast.
+  await page.waitForTimeout(3500);
+  await expect(back).toBeVisible();
+
+  await back.click();
+  // Same step, same engine: nothing was finished by stepping aside.
+  await expect(wizard).toContainText("Step 3 of 4");
+  await expect(back).toHaveCount(0);
+
+  // The install finished: the re-check finds the engine and the wizard moves
+  // on to the login step. (Stories run with the guide already seen, so that
+  // the guide stays shut on a first run is covered by the unit test.)
+  await page.evaluate(() => {
+    const w = window as unknown as {
+      __fixtures: {
+        getFixture: (c: string) => unknown;
+        setFixture: (c: string, v: unknown) => void;
+      };
+    };
+    const now = w.__fixtures.getFixture("preflight_check") as {
+      tools: { name: string }[];
+      auth: unknown[];
+    };
+    w.__fixtures.setFixture("preflight_check", {
+      tools: now.tools.map((t) =>
+        t.name === "claude"
+          ? { name: "claude", found: true, version: "2.1.296", fixCommand: null, fixNote: null }
+          : t,
+      ),
+      auth: [...now.auth, { engine: "claude", loggedIn: false, detail: null }],
+    });
+  });
+  await wizard.getByRole("button", { name: /re-check/ }).click();
+  await expect(wizard).toContainText("Step 4 of 4");
+  await expect(page.getByRole("dialog")).toHaveCount(1);
+});
+
+test("the guide closes when its doctor opens an install terminal", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await withMissing(page, "codex", "npm install -g @openai/codex");
+  await fire(page, "ac:open-getting-started");
+  const guide = page.getByRole("dialog");
+  await guide.getByRole("button", { name: "Install" }).click();
+  await expect(guide).toBeHidden();
+  await expect(page.getByTestId("sessions-list")).toContainText("install codex");
 });
