@@ -1,10 +1,12 @@
 import { cn } from "@/lib/cn";
 import { Badge } from "../../ui/Chip";
 import { Tooltip } from "../../ui/Tooltip";
-import { useShellStore } from "../../stores/shellStore";
+import { useModulesStore } from "../../stores/modulesStore";
+import { destinationVisible, useShellStore } from "../../stores/shellStore";
 import { DESTINATIONS, type Destination } from "./destinations";
 
-/// The five destinations, as a vertical nav. Each is a real link-like button
+/// The destinations, as a vertical nav (Work only while one of its modules
+/// is on). Each is a real link-like button
 /// with its label visible (no 8 px captions), aria-current on the active one,
 /// and a count where there is something to act on.
 export function Rail({
@@ -18,13 +20,16 @@ export function Rail({
 }) {
   const destination = useShellStore((s) => s.destination);
   const goTo = useShellStore((s) => s.goTo);
+  // Re-render when a module is switched: a destination with no panel left
+  // (Work on a new install) is not offered.
+  useModulesStore((s) => s.disabled);
   return (
     <nav
       aria-label="Destinations"
       data-testid="rail"
       className="flex h-full w-14 shrink-0 flex-col items-stretch gap-0.5 border-r border-border bg-surface-1 px-1 py-2"
     >
-      {DESTINATIONS.map((d) => {
+      {DESTINATIONS.filter((d) => destinationVisible(d.key)).map((d) => {
         const active = d.key === destination;
         const count = counts[d.key] ?? 0;
         const Icon = d.icon;

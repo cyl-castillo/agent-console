@@ -30,7 +30,7 @@ import { useTerminalsStore } from "../stores/terminalsStore";
 import { useToastStore } from "../stores/toastStore";
 import { useUIStore } from "../stores/uiStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
-import { useModulesStore } from "../stores/modulesStore";
+import { defaultDisabled, useModulesStore } from "../stores/modulesStore";
 import { useWatchStore } from "../stores/watchStore";
 import { useAssistantStore } from "../stores/assistantStore";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../lib/workbenchTabs";
@@ -49,6 +49,9 @@ interface Opts {
   tab?: WorkbenchTab;
   centerTab?: "terminal" | "changes" | "preview";
   liveTerminal?: boolean;
+  /// A new install (core profile). Every other story is an install that was
+  /// already in use: nothing switched off except the experimental modules.
+  newInstall?: boolean;
   after?: () => Promise<void> | void;
 }
 
@@ -64,6 +67,8 @@ function scenario(opts: Opts = {}): StoryObj {
         useApprovalStore.setState({ queue: [] });
         usePaletteStore.getState().close();
         useToastStore.setState({ toasts: [] });
+        const profile = opts.newInstall ? "core" : "full";
+        useModulesStore.setState({ profile, disabled: defaultDisabled(profile) });
         if (opts.tab) localStorage.setItem(`agent-console:workbench-tab:${ROOT}`, opts.tab);
         await useSessionStore.getState().openProject(ROOT);
         return {};
@@ -323,6 +328,9 @@ export const ProofTurnSelected = scenario({
   tab: "proof",
   after: () => useShellStore.getState().selectTurn("turn-001"),
 });
+/// U2: what a new install shows — four destinations, the core panels, and
+/// Modules as the way to the rest.
+export const NewInstall = scenario({ newInstall: true, destination: "settings" });
 export const SettingsPermissions = scenario({ destination: "settings", tab: "permissions" });
 export const SettingsSkills = scenario({ destination: "settings", tab: "skills" });
 export const SettingsMcp = scenario({ destination: "settings", tab: "mcp" });

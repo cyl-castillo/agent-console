@@ -1359,3 +1359,56 @@ test("the guide closes when its doctor opens an install terminal", async ({ page
   await expect(guide).toBeHidden();
   await expect(page.getByTestId("sessions-list")).toContainText("install codex");
 });
+
+test("U2: a new install shows four destinations and the core; Modules brings the rest", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--new-install");
+  const rail = page.getByTestId("rail");
+  await expect(rail.getByRole("button")).toHaveCount(4);
+  await expect(page.getByTestId("rail-work")).toHaveCount(0);
+  // Settings lists the core panels and the way to the rest: at most seven
+  // panels plus Modules.
+  const panels = page.getByTestId("list-pane").locator('[data-testid^="list-"]');
+  expect(await panels.count()).toBeLessThanOrEqual(8);
+  await expect(page.getByTestId("list-skills")).toHaveCount(0);
+  await page.getByTestId("list-modules").click();
+  const dialog = page.getByRole("dialog", { name: "Modules" });
+  await expect(dialog).toContainText("Core");
+  await expect(dialog).toContainText("Labs");
+  await expect(dialog.getByRole("switch", { name: "Notes module" })).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
+  await dialog.getByRole("switch", { name: "Notes module" }).click();
+  await page.keyboard.press("Escape");
+  // Work exists once one of its modules is on, and leaves with the last one.
+  await page.getByTestId("rail-work").click();
+  await expect(page.getByTestId("list-notes")).toBeVisible();
+  await page.evaluate(() => window.__agentConsole.invoke("modules.configure"));
+  await page
+    .getByRole("dialog", { name: "Modules" })
+    .getByRole("switch", { name: "Notes module" })
+    .click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("rail-work")).toHaveCount(0);
+  // The shell does not rest on a destination with nothing in it: the open
+  // panel moves to the first one still on (Proof → Turns).
+  await expect(page.getByTestId("shell-v2")).not.toHaveAttribute("data-destination", "work");
+});
+
+test("U2: the guide's button switches on the module it points at", async ({ page }) => {
+  await openV2(page, "app-v2--new-install");
+  await expect(page.getByTestId("list-advisor")).toHaveCount(0);
+  await page.evaluate(() => window.__agentConsole.invoke("help.getting_started"));
+  await page.getByRole("button", { name: "Open Advisor →" }).click();
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-destination", "settings");
+  await expect(page.getByTestId("list-advisor")).toBeVisible();
+});
+
+test("U2: an install already in use keeps Work and every panel it had", async ({ page }) => {
+  await openV2(page, "app-v2--settings-skills");
+  await expect(page.getByTestId("rail").getByRole("button")).toHaveCount(5);
+  await expect(page.getByTestId("list-skills")).toBeVisible();
+  await expect(page.getByTestId("list-modules")).toBeVisible();
+});

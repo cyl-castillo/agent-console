@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { isTabEnabled } from "./modulesStore";
+import { isTabEnabled, useModulesStore } from "./modulesStore";
 import { useWorkbenchStore } from "./workbenchStore";
 import {
   destinationForTab,
@@ -175,6 +175,13 @@ export const useShellStore = create<ShellState>((set, get) => ({
   },
 }));
 
+/// A destination whose panels are all switched off has nothing to show: the
+/// rail leaves it out (Work, on a new install) and the shell never rests there.
+export function destinationVisible(d: Destination): boolean {
+  const { sections } = destinationDef(d);
+  return sections.length === 0 || sections.some((s) => s.tabs.some(isTabEnabled));
+}
+
 /// Keep destination ↔ tab coherent when the tab changes from outside (palette,
 /// Getting Started deep links, onOpenRoom).
 export function attachShellListeners(): () => void {
@@ -195,8 +202,17 @@ export function attachShellListeners(): () => void {
     if (tab && isTabEnabled(tab)) follow(tab);
   };
   window.addEventListener("ac:open-workbench-tab", onOpen);
+  // The last module of the destination on screen was switched off (or it was
+  // remembered from before): fall back to the Inbox instead of an empty pane.
+  const leaveEmpty = () => {
+    if (!destinationVisible(useShellStore.getState().destination))
+      useShellStore.getState().goTo("inbox");
+  };
+  leaveEmpty();
+  const unsubModules = useModulesStore.subscribe(leaveEmpty);
   return () => {
     unsub();
+    unsubModules();
     window.removeEventListener("ac:open-workbench-tab", onOpen);
   };
 }

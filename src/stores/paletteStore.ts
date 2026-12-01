@@ -246,7 +246,7 @@ const ACTIONS: PaletteAction[] = [
   {
     id: "modules.configure",
     label: "Configure Modules",
-    hint: "Switch workbench modules on or off",
+    hint: "Settings → Modules: switch parts of the console on or off",
     keywords: ["modules", "enable", "disable", "hide", "toggle", "features"],
     run: () => emit("ac:open-modules", null),
   },

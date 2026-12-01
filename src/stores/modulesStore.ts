@@ -1,35 +1,54 @@
 import { create } from "zustand";
 
-import { MODULES, moduleForTab } from "../lib/modules";
+import { INSTALL_PROFILE, type InstallProfile } from "../lib/installProfile";
+import { MODULES, NEW_INSTALL_ON, moduleForTab } from "../lib/modules";
 import { WORKBENCH_GROUPS, type WorkbenchGroupKey, type WorkbenchTab } from "../lib/workbenchTabs";
 
 const STORAGE_KEY = "agent-console.modules.v1";
-/// Experimental modules are born off, so for them the ENABLED set is what
-/// persists: the ones the user switched on.
+/// Modules that are born off persist as an ENABLED set: the ones the user
+/// switched on.
 const OPT_IN_KEY = "agent-console.modules.optin.v1";
 
-const isExperimental = (k: WorkbenchGroupKey) => MODULES.some((m) => m.key === k && m.experimental);
+/// Born off: experimental modules on every install, and on a new install
+/// (the core profile) everything outside NEW_INSTALL_ON. An existing install
+/// keeps what it had: nothing is switched off behind the user's back.
+const bornOff = (k: WorkbenchGroupKey, profile: InstallProfile) =>
+  MODULES.some(
+    (m) =>
+      m.key === k &&
+      !m.locked &&
+      (m.experimental || (profile === "core" && !NEW_INSTALL_ON.includes(k))),
+  );
 
-function loadOptIn(): WorkbenchGroupKey[] {
+function loadOptIn(profile: InstallProfile): WorkbenchGroupKey[] {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(OPT_IN_KEY) ?? "[]");
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
       (k): k is WorkbenchGroupKey =>
-        typeof k === "string" && isExperimental(k as WorkbenchGroupKey),
+        typeof k === "string" && bornOff(k as WorkbenchGroupKey, profile),
     );
   } catch {
     return [];
   }
 }
 
-/// What is hidden right now: what the user switched off, plus every
-/// experimental module they have not switched on.
-function effective(off: WorkbenchGroupKey[], optIn: WorkbenchGroupKey[]): WorkbenchGroupKey[] {
-  const stay = off.filter((k) => !isExperimental(k));
-  const dormant = MODULES.filter((m) => m.experimental && !optIn.includes(m.key)).map((m) => m.key);
+/// What is hidden right now: what the user switched off, plus every born-off
+/// module they have not switched on.
+function effective(
+  off: WorkbenchGroupKey[],
+  optIn: WorkbenchGroupKey[],
+  profile: InstallProfile,
+): WorkbenchGroupKey[] {
+  const stay = off.filter((k) => !bornOff(k, profile));
+  const dormant = MODULES.filter((m) => bornOff(m.key, profile) && !optIn.includes(m.key)).map(
+    (m) => m.key,
+  );
   return [...stay, ...dormant];
 }
+
+/// The hidden set of an install that has touched nothing (stories and tests).
+export const defaultDisabled = (profile: InstallProfile) => effective([], [], profile);
 
 /// The DISABLED set is what persists (not the enabled one) so a module added
 /// in a future version is born enabled for existing users.
@@ -59,26 +78,30 @@ function persist(key: string, value: WorkbenchGroupKey[]) {
 }
 
 interface ModulesState {
+  /// The defaults this install was born with (see lib/installProfile.ts).
+  profile: InstallProfile;
   disabled: WorkbenchGroupKey[];
   setEnabled: (key: WorkbenchGroupKey, enabled: boolean) => void;
   isEnabled: (key: WorkbenchGroupKey) => boolean;
 }
 
 export const useModulesStore = create<ModulesState>((set, get) => ({
-  disabled: effective(load(), loadOptIn()),
+  profile: INSTALL_PROFILE,
+  disabled: effective(load(), loadOptIn(INSTALL_PROFILE), INSTALL_PROFILE),
   setEnabled: (key, enabled) => {
     const mod = MODULES.find((m) => m.key === key);
     if (!mod || mod.locked) return;
+    const { profile } = get();
     const disabled = get().disabled.filter((k) => k !== key);
     if (!enabled) disabled.push(key);
-    if (mod.experimental) {
-      const optIn = loadOptIn().filter((k) => k !== key);
+    if (bornOff(key, profile)) {
+      const optIn = loadOptIn(profile).filter((k) => k !== key);
       if (enabled) optIn.push(key);
       persist(OPT_IN_KEY, optIn);
     } else {
       persist(
         STORAGE_KEY,
-        disabled.filter((k) => !isExperimental(k)),
+        disabled.filter((k) => !bornOff(k, profile)),
       );
     }
     set({ disabled });
