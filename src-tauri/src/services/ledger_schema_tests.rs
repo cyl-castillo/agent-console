@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::services::aat_export;
 use crate::services::testigo_export::export_with_seed;
 use crate::services::testigo_service::{
     recompute_line_hash, ProofEvent, TestigoService, LEDGER_SCHEMA_VERSION,
@@ -128,7 +129,7 @@ fn ledgers_of_every_line_format_verify_and_a_newer_one_is_left_alone() {
     let path = seed_ledger(future_root, &future);
     let svc = TestigoService::new();
     let rep = svc.verify(future_root).unwrap();
-    assert!(rep.ok, "the bytes still hash and link");
+    assert!(rep.ok && !rep.torn_tail, "the bytes still hash and link");
     assert_eq!(rep.newer_schema_at_seq, Some(tail.seq + 1));
     let err = svc
         .on_prompt(future_root, 9500, Some("t1"), None, Some("x"), None, None)
@@ -150,6 +151,20 @@ fn ledgers_of_every_line_format_verify_and_a_newer_one_is_left_alone() {
         .on_prompt(odd_root, 9500, Some("t1"), None, Some("x"), None, None)
         .is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), odd, "nothing truncated");
+    // Nor is it verified: nothing hashed or linked that line, and the readers
+    // drop it, so "chain ok" would vouch for a ledger with its tail missing.
+    let rep = svc.verify(odd_root).unwrap();
+    assert!(!rep.ok && !rep.torn_tail, "{rep:?}");
+    assert_eq!(rep.newer_schema_at_seq, Some(tail.seq + 1));
+    assert_eq!(rep.broken_at_seq, Some(tail.seq + 1));
+    assert_eq!(rep.total, V1.lines().count());
+    let err = aat_export::export(&svc, odd_root, None, &base.join("aat-odd"), "0.0.0-test")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("newer Agent Console"), "{err}");
+    // The parsable newer ledger of step 4 still exports: its lines were checked.
+    let svc = TestigoService::new();
+    assert!(svc.verify(future_root).unwrap().ok);
 
     let _ = fs::remove_dir_all(&base);
 }

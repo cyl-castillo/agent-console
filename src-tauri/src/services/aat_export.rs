@@ -331,6 +331,17 @@ fn principal_for(actor: &str) -> Value {
 pub fn refuse_broken_ledger(testigo: &TestigoService, project_root: &str) -> AppResult<()> {
     let report = testigo.verify(project_root)?;
     if !report.ok {
+        // Not tampering: a line this build cannot read, so cannot check.
+        if let Some(seq) = report
+            .newer_schema_at_seq
+            .filter(|s| report.broken_at_seq == Some(*s))
+        {
+            return Err(AppError::Other(format!(
+                "This ledger was written by a newer Agent Console from seq {seq} on, in a line \
+                 format this build cannot read — refusing to export it as an audit trail. Update \
+                 the app to export it."
+            )));
+        }
         return Err(AppError::Other(format!(
             "The ledger's own hash chain is broken at seq {:?} — refusing to export it as an audit trail",
             report.broken_at_seq

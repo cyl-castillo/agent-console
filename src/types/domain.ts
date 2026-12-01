@@ -324,8 +324,10 @@ export interface TestigoVerifyReport {
   total: number;
   brokenAtSeq?: number;
   tornTail: boolean;
-  /// First line written in a format newer than this build knows: the bytes
-  /// hash and link, but this build cannot vouch for what they mean.
+  /// First line written in a format newer than this build knows. With `ok`
+  /// the bytes hash and link, but this build cannot vouch for what they
+  /// mean; with `ok` false and `brokenAtSeq` equal to it, the line could not
+  /// be read at all (see `unreadableNewerFormatSeq`).
   newerSchemaAtSeq?: number;
 }
 

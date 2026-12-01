@@ -155,9 +155,11 @@ pub struct VerifyReport {
     pub broken_at_seq: Option<u64>,
     /// A crash-torn final line exists. Tolerated (the chain up to it is intact).
     pub torn_tail: bool,
-    /// First line written in a format newer than this build knows. Its
-    /// bytes still hash and link (that is what `ok` says); what it means is
-    /// not something this build can vouch for.
+    /// First line written in a format newer than this build knows. With `ok`
+    /// true, that line still parsed and its bytes hash and link; what it
+    /// means is not something this build can vouch for. A newer line this
+    /// build cannot parse was not checked at all: `ok` is false and
+    /// `broken_at_seq` is this same seq, never a tolerated torn tail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newer_schema_at_seq: Option<u64>,
 }
@@ -1973,7 +1975,8 @@ impl TestigoService {
 
     /// Walk the whole chain recomputing hashes and links. A torn final line
     /// (crash mid-append) is tolerated and reported; anything else
-    /// inconsistent marks the chain broken at that seq.
+    /// inconsistent marks the chain broken at that seq — including a final
+    /// line that declares a newer format and does not parse.
     pub fn verify(&self, project_root: &str) -> AppResult<VerifyReport> {
         let _g = self.inner.lock();
         let path = Self::ledger_path(project_root)?;
@@ -1999,7 +2002,12 @@ impl TestigoService {
                 newer_schema_at_seq = Some(prev.as_ref().map(|(s, _)| s + 1).unwrap_or(0));
             }
             let Ok(ev) = parsed else {
-                if i == lines.len() - 1 {
+                // A crash tears the last line; a newer build writing a shape
+                // this one cannot read does not. That line was neither hashed
+                // nor linked here, so it must not pass as verified.
+                let declares_newer =
+                    declared_schema(line).is_some_and(|v| v > LEDGER_SCHEMA_VERSION);
+                if i == lines.len() - 1 && !declares_newer {
                     return Ok(VerifyReport {
                         ok: true,
                         total,
