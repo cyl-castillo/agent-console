@@ -1412,3 +1412,17 @@ test("U2: an install already in use keeps Work and every panel it had", async ({
   await expect(page.getByTestId("list-skills")).toBeVisible();
   await expect(page.getByTestId("list-modules")).toBeVisible();
 });
+
+test("U3: the draft belongs to the session it was written for", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  const prompt = page.getByLabel("Prompt for the agent");
+  await page.getByTestId("session-sess-auth").click();
+  await prompt.fill("only for the first agent");
+  await page.getByTestId("session-sess-retry").click();
+  await expect(prompt).toHaveValue("");
+  await prompt.fill("and this for the second");
+  await page.getByTestId("session-sess-auth").click();
+  await expect(prompt).toHaveValue("only for the first agent");
+  await page.getByTestId("session-sess-retry").click();
+  await expect(prompt).toHaveValue("and this for the second");
+});

@@ -10,6 +10,7 @@ import { attachAssistantListeners } from "../stores/assistantStore";
 import { attachInjectListener } from "../stores/injectStore";
 import { attachHooksHealthListeners } from "../stores/hooksHealthStore";
 import { attachLiveStatusListener } from "../stores/liveStatusStore";
+import { attachPromptQueueDrain } from "../lib/promptQueueDrain";
 import { attachProofListeners } from "../stores/proofStore";
 import { attachTranscriptListeners } from "../stores/transcriptStore";
 import { attachWorkbenchListeners } from "../stores/workbenchStore";
@@ -74,6 +75,7 @@ export function useAppLifecycle(): void {
     adopt(attachInjectListener());
     adopt(attachHooksHealthListeners());
     adopt(attachLiveStatusListener());
+    adopt(Promise.resolve(attachPromptQueueDrain()));
     adopt(attachProofListeners());
     adopt(attachTranscriptListeners());
     // The console as an MCP server: answer the Rust side's roundtrips.

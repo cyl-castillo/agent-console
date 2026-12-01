@@ -2,6 +2,7 @@ import { useEffect, useMemo } from "react";
 import { buildTimeline, useProofStore, type TimelineTurn } from "../../../stores/proofStore";
 import { useSessionStore } from "../../../stores/sessionStore";
 import { useTerminalsStore, type TerminalSession } from "../../../stores/terminalsStore";
+import { sessionEvents } from "../../../lib/promptQueueDrain";
 
 /// The active session's turns in chronological order, from the witnessed
 /// ledger (the same events the Turns panel reads). Events bound to this
@@ -23,13 +24,7 @@ export function useSessionTimeline(): { session: TerminalSession | null; turns: 
 
   const turns = useMemo(() => {
     if (!session) return [];
-    const turnIds = new Set(
-      events.filter((e) => e.termId === session.id && e.turnId).map((e) => e.turnId as string),
-    );
-    const mine = events.filter(
-      (e) => e.termId === session.id || (!e.termId && !!e.turnId && turnIds.has(e.turnId)),
-    );
-    return buildTimeline(mine);
+    return buildTimeline(sessionEvents(events, session.id));
   }, [events, session]);
 
   return { session, turns };
