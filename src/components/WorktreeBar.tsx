@@ -7,7 +7,7 @@ import { ipc } from "../ipc/tauri";
 import { Modal } from "./Modal";
 import type { MergeOutcome, WorktreeStatusInfo } from "../types/domain";
 
-/// Lifecycle bar for worktree sessions, shown above the terminal: where the
+/// Lifecycle bar for worktree sessions, shown on top of the Sessions centre: where the
 /// session branch stands vs its base, plus the two exits — merge back or
 /// discard. Renders nothing for sessions that run in the project checkout.
 export function WorktreeBar() {

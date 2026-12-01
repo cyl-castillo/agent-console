@@ -820,6 +820,21 @@ test("F4: the composer on a stopped session resumes it and the prompt goes out w
     return w.__fixtures.emit("term://exit", { id: "term-sess-retry", code: 0 });
   });
   await expect(page.getByTestId("resume-banner")).toBeVisible();
+  // One Resume on screen: the drawer keeps its own only while the
+  // conversation is hidden (chat collapsed, focus mode).
+  await expect(page.getByRole("button", { name: "Resume session" })).toHaveCount(1);
+  await page.getByTestId("toggle-focus").click();
+  await expect(
+    page.getByRole("button", { name: "Resume session" }).filter({ visible: true }),
+  ).toHaveCount(1);
+  await expect(page.getByTestId("drawer-resume")).toBeVisible();
+  await page.getByTestId("toggle-focus").click();
+  await expect(page.getByTestId("drawer-resume")).toHaveCount(0);
+  // On Changes the conversation's banner is not on screen: the drawer's is.
+  await page.getByRole("tab", { name: /Changes/ }).click();
+  await expect(page.getByTestId("drawer-resume")).toBeVisible();
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  await expect(page.getByTestId("drawer-resume")).toHaveCount(0);
   const prompt = page.getByLabel("Prompt for the agent");
   await expect(prompt).toHaveAttribute("placeholder", /resumes the session/);
   await prompt.fill("Pick up where we left off");

@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import { ChangesView } from "../../components/ChangesView";
+import { WorktreeBar } from "../../components/WorktreeBar";
 import { Preview } from "../../components/Preview";
 import { FileTree } from "../../components/FileTree";
 import { useSessionStore } from "../../stores/sessionStore";
@@ -40,6 +41,9 @@ export function SessionsCenter({
   const containerRef = useRef<HTMLDivElement>(null);
   return (
     <div ref={containerRef} className="flex h-full min-h-0 flex-col" data-testid="sessions-center">
+      {/* Where the session's branch stands and its two exits (merge, discard):
+          above everything, so closing the terminal drawer does not hide them. */}
+      <WorktreeBar />
       <Tabs<CenterTab>
         label="Session views"
         value={tab}
