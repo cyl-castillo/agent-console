@@ -95,6 +95,10 @@ export const AgentConsoleWitness = async ({ directory }) => {
       const command = input?.args?.command;
       // Same rule as the hook-bridge: a cut command says so and carries the
       // digest of the whole line, so a prefix never reads as all of it.
+      // Known limitation (TESTIGO.md, "Digests sin sal"): like outputSha256,
+      // this is an unsalted digest of the unredacted text — a guessing oracle
+      // for someone who knows every other byte when the secret is
+      // low-entropy. Tracked as a follow-up.
       const setCommand = (line) => {
         const [shown, cut] = cap(line, COMMAND_MAX);
         e.command = shown;

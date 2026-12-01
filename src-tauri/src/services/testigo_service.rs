@@ -2030,12 +2030,15 @@ pub fn anchor_head(repo: &Path, seq: u64, hash: &str, ts: i64) -> AppResult<()> 
 
 /// Bound a tool input to MAX_INPUT_BYTES of serialized JSON, replacing it with
 /// a marked preview when it's larger — approvals must never balloon the ledger.
-/// The preview is not the request: `sha256` and `bytes` are of the input as
-/// the hook sent it (its compact JSON, before redaction), so whoever holds
-/// the real input can show it is the one that was asked about, and nobody
-/// can pass the first 4 KB off as all of it.
+/// The preview is not the request: `sha256` and `bytes` are of the whole
+/// input in the form the ledger would have kept had it fit — its compact
+/// JSON after `digest_file_bodies` and `redact_value`, never the input as
+/// the hook sent it. An unsalted digest of the unredacted input would let a
+/// reader of the ledger test guesses of a secret the redaction just removed.
+/// Whoever holds the real input applies the same two steps and hashes the
+/// result to show it is the one that was asked about; nobody can pass the
+/// first 4 KB off as all of it.
 fn bounded_input(input: Value) -> Value {
-    let original = input.to_string();
     // SEGURIDAD-MOVIL F5 (M2): file bodies become a digest (the diff lives
     // in the snapshot, not here) and every string is redacted before the
     // line is written — the ledger is what proof packets hand to reviewers.
@@ -2052,8 +2055,8 @@ fn bounded_input(input: Value) -> Value {
     json!({
         "truncated": true,
         "preview": &s[..end],
-        "sha256": format!("{:x}", Sha256::digest(original.as_bytes())),
-        "bytes": original.len(),
+        "sha256": format!("{:x}", Sha256::digest(s.as_bytes())),
+        "bytes": s.len(),
     })
 }
 
@@ -2112,6 +2115,35 @@ mod tests {
         // An input that fits is kept as it is, with no digest.
         let small = bounded_input(json!({ "command": "ls" }));
         assert_eq!(small, json!({ "command": "ls" }));
+    }
+
+    /// The digest of an oversized input is of its redacted form: an unsalted
+    /// hash of the original would be an oracle for the secret just masked.
+    #[test]
+    fn an_oversized_input_is_digested_after_redaction_not_before() {
+        use sha2::{Digest, Sha256};
+        let input = json!({
+            "command": format!("deploy --password hunter2 {}", "a".repeat(5000)),
+            "content": "const token = 'abc';",
+        });
+        let original = input.to_string();
+        let kept =
+            crate::services::redact::redact_value(digest_file_bodies(input.clone())).to_string();
+        assert!(original.contains("hunter2"));
+        assert!(!kept.contains("hunter2"), "the secret is masked");
+        assert!(!kept.contains("const token"), "the file body is a digest");
+        let v = bounded_input(input);
+        assert_eq!(v["truncated"], true);
+        assert!(!v["preview"].as_str().unwrap().contains("hunter2"));
+        assert_eq!(
+            v["sha256"],
+            format!("{:x}", Sha256::digest(kept.as_bytes()))
+        );
+        assert_ne!(
+            v["sha256"],
+            format!("{:x}", Sha256::digest(original.as_bytes()))
+        );
+        assert_eq!(v["bytes"], kept.len());
     }
 
     #[test]

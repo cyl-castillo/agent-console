@@ -103,6 +103,12 @@ fn append_event(dir: &Path, event: &Value) {
 /// characters, and when that is not all of it, a flag and the SHA-256 of
 /// the whole line. A cut command with no mark reads as the complete one,
 /// and whatever came after the cut left no trace at all.
+///
+/// Known limitation (TESTIGO.md, "Digests sin sal"): the hook has no
+/// redaction rules, so `commandSha256` — like `outputSha256` — is an
+/// unsalted digest of the unredacted text. It reveals nothing by itself,
+/// but someone who knows every other byte can test guesses of a
+/// low-entropy secret against it. Tracked as a follow-up.
 fn insert_command(e: &mut Map<String, Value>, cmd: &str) {
     let (shown, truncated) = cap(cmd, COMMAND_MAX);
     e.insert("command".into(), json!(shown));
