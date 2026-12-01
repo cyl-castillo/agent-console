@@ -21,9 +21,11 @@ use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
 use crate::services::agent_run::{self, RunSpec};
+use crate::services::check_commands::exit_speaks_for_checks;
 use crate::services::engine_runner::{Engine, EngineRunner, ToolPolicy};
 use crate::services::roundtable_service::Participant;
-use crate::services::testigo_service::check_kind;
+use crate::services::testigo_service::{check_kind, is_check_command};
+use crate::services::trust_service::LaunchPermit;
 use crate::services::verification_rules::{self, TurnFacts};
 use crate::services::{proc, worktree_service};
 
@@ -113,14 +115,26 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The label a runner gives a command: Claude's tool name, Codex's `shell`,
+/// OpenCode's `bash` on the legacy path and the ACP kind `execute` on the
+/// default one.
 fn is_shell(label: &str) -> bool {
-    matches!(label, "Bash" | "shell" | "bash")
+    matches!(label, "Bash" | "shell" | "bash" | "execute")
 }
 
 fn is_edit(label: &str) -> bool {
     matches!(
         label,
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit" | "write" | "patch"
+        "Edit"
+            | "Write"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "edit"
+            | "write"
+            | "patch"
+            // ACP kinds that change files without being called an edit
+            | "delete"
+            | "move"
     )
 }
 
@@ -155,8 +169,10 @@ pub fn facts_from_activity(activity: &[Activity], summary: &str) -> TurnFacts {
             "tool" if shell && !results_seen => {
                 f.tool_results += 1;
                 f.commands += 1;
-                let kind = check_kind(&a.text);
-                if !kind.is_empty() {
+                // `check_kind` names a check; it does not decide whether the
+                // command is one (it answers "test" for `ls`).
+                if is_check_command(&a.text) {
+                    let kind = check_kind(&a.text);
                     f.checks.unknown += 1;
                     f.last_check_seq = Some(seq);
                     f.gates_ran.insert(kind.to_string(), "unknown".into());
@@ -169,9 +185,17 @@ pub fn facts_from_activity(activity: &[Activity], summary: &str) -> TurnFacts {
                 if exit.is_some_and(|c| c != 0) {
                     f.failed_commands += 1;
                 }
-                let kind = check_kind(cmd);
-                if !kind.is_empty() {
+                if is_check_command(cmd) {
+                    let kind = check_kind(cmd);
                     f.last_check_seq = Some(seq);
+                    // The code is the line's: `cargo test | tail` ends with
+                    // `tail`'s, which says nothing about the tests. Nor does
+                    // a 0 after a command the runner cut (`…`): what came
+                    // after the cut is not there to read.
+                    let cut = cmd.ends_with('…');
+                    let exit = exit.filter(|code| {
+                        exit_speaks_for_checks(cmd, *code == 0) && !(cut && *code == 0)
+                    });
                     let status = match exit {
                         Some(0) => {
                             f.checks.passed += 1;
@@ -401,6 +425,7 @@ impl FanOutService {
     pub fn start(
         &self,
         repo: &Path,
+        permit: LaunchPermit,
         config: FanOutConfig,
         runner_for: fn(Engine) -> &'static dyn EngineRunner,
         notify: Notify,
@@ -502,6 +527,7 @@ impl FanOutService {
             };
             let id = id.clone();
             let disk = self.disk.clone();
+            let permit = permit.clone();
             std::thread::spawn(move || {
                 // Resolved on the thread: the runners are `'static` but not
                 // `Sync`, so the function pointer travels, not the reference.
@@ -525,6 +551,7 @@ impl FanOutService {
                 };
                 let outcome = agent_run::run_with_runner(
                     &RunSpec {
+                        permit: &permit,
                         engine: p.engine,
                         cwd: &wt,
                         prompt: &prompt,
@@ -739,6 +766,94 @@ mod tests {
     /// after the edit verifies, a reported exit 1 contradicts, a call with
     /// no result (Claude's stream) leaves the claim unverified.
     #[test]
+    fn an_exit_code_that_is_not_the_runners_verifies_no_candidate() {
+        // `tail` exited 0; the tests may have failed.
+        let a = [act(
+            "tool_result",
+            "shell",
+            "npm test 2>&1 | tail -5 · exit 0",
+        )];
+        let f = facts_from_activity(&a, "All tests pass.");
+        assert_eq!((f.checks.passed, f.checks.unknown), (0, 1));
+        assert_eq!(f.last_good_check_seq, None);
+        let (st, _) = verification_rules::verdict(&f, &verification_rules::claims(&f.summary));
+        assert_eq!(st.as_str(), "unverified_claim");
+
+        // `grep -q` exited 1: nothing matched, so nothing is known to fail.
+        let b = [act(
+            "tool_result",
+            "shell",
+            "npm test | grep -q FAIL · exit 1",
+        )];
+        let f = facts_from_activity(&b, "All tests pass.");
+        assert_eq!((f.checks.failed, f.checks.unknown), (0, 1));
+        assert_eq!(f.failed_commands, 1, "the line itself still failed");
+
+        // The legacy OpenCode runner cuts the command and marks the cut: the
+        // `| tail -5` that was there is not, and exit 0 is not the tests'.
+        let d = [act(
+            "tool_result",
+            "bash",
+            "cd packages/app && npx vitest run src/a.test.ts src/b.test.ts… · exit 0",
+        )];
+        let f = facts_from_activity(&d, "All tests pass.");
+        assert_eq!((f.checks.passed, f.checks.unknown), (0, 1));
+        assert_eq!(f.last_good_check_seq, None);
+        let e = [act(
+            "tool_result",
+            "bash",
+            "cd packages/app && npx vitest run src/a.test.ts src/b.test.ts… · exit 1",
+        )];
+        let f = facts_from_activity(&e, "All tests pass.");
+        assert_eq!(f.checks.failed, 1);
+
+        // With pipefail the status is the runner's again.
+        let c = [act(
+            "tool_result",
+            "shell",
+            "set -o pipefail; npm test | tail -5 · exit 0",
+        )];
+        let f = facts_from_activity(&c, "All tests pass.");
+        assert_eq!(f.checks.passed, 1);
+    }
+
+    #[test]
+    fn an_opencode_candidate_on_acp_is_read_like_the_others() {
+        // OpenCode over the Agent Client Protocol labels its activity with
+        // the ACP tool kind: `execute` for a command, `edit`, `delete` and
+        // `move` for what changes files (acp_client's fixture pins them).
+        let failing = [
+            act("tool", "execute", "npm test"),
+            act("tool_result", "execute", "npm test · exit 1"),
+        ];
+        let f = facts_from_activity(&failing, "All tests pass.");
+        assert_eq!((f.commands, f.checks.failed), (1, 1));
+        let (st, _) = verification_rules::verdict(&f, &verification_rules::claims(&f.summary));
+        assert_eq!(st.as_str(), "claim_contradicted");
+
+        let passing = [
+            act("tool", "edit", "src/x.ts"),
+            act("tool", "execute", "npm test"),
+            act("tool_result", "execute", "npm test · exit 0"),
+        ];
+        let f = facts_from_activity(&passing, "All tests pass.");
+        assert_eq!((f.commands, f.checks.passed), (1, 1));
+        let (st, _) = verification_rules::verdict(&f, &verification_rules::claims(&f.summary));
+        assert_eq!(st.as_str(), "verified");
+
+        // A file removed or moved after the passing run makes it stale.
+        for label in ["delete", "move"] {
+            let stale = [
+                act("tool_result", "execute", "npm test · exit 0"),
+                act("tool", label, "src/x.ts"),
+            ];
+            let f = facts_from_activity(&stale, "All tests pass.");
+            let (st, _) = verification_rules::verdict(&f, &verification_rules::claims(&f.summary));
+            assert_eq!(st.as_str(), "stale_check", "{label}");
+        }
+    }
+
+    #[test]
     fn facts_from_activity_read_exit_codes_and_edit_order() {
         let a = [
             act("tool", "Edit", "src/x.ts"),
@@ -775,6 +890,35 @@ mod tests {
         let f = facts_from_activity(&[], "");
         let (st, _) = verification_rules::verdict(&f, &[]);
         assert_eq!(st.as_str(), "no_claim");
+    }
+
+    /// A candidate that only ran plain commands ran no check: its "tests
+    /// pass" is unverified, whatever those commands exited with.
+    #[test]
+    fn a_plain_command_is_not_a_check_of_the_candidate() {
+        let a = [
+            act("tool", "Edit", "src/x.ts"),
+            act("tool", "shell", "ls -la"),
+            act("tool_result", "shell", "ls -la · exit 0"),
+            act("tool_result", "shell", "git status · exit 0"),
+        ];
+        let f = facts_from_activity(&a, "Done, all tests pass.");
+        assert_eq!(f.commands, 2);
+        assert_eq!(f.checks.total(), 0);
+        assert!(f.gates_ran.is_empty());
+        let (st, _) = verification_rules::verdict(&f, &verification_rules::claims(&f.summary));
+        assert_eq!(st.as_str(), "unverified_claim");
+
+        // Nor does a failing plain command contradict a claim about tests.
+        let b = [act("tool_result", "shell", "grep -q TODO src · exit 1")];
+        let f = facts_from_activity(&b, "All tests pass.");
+        assert_eq!(f.failed_commands, 1);
+        assert_eq!(f.checks.total(), 0);
+
+        // Claude's stream shows the call and no result: still not a check.
+        let c = [act("tool", "Bash", "ls")];
+        let f = facts_from_activity(&c, "tests pass");
+        assert_eq!(f.checks.total(), 0);
     }
 
     fn init_repo(tag: &str) -> PathBuf {
@@ -871,6 +1015,7 @@ mod tests {
         let id = svc
             .start(
                 &repo,
+                LaunchPermit::for_tests(),
                 FanOutConfig {
                     problem: "add a greeting file".into(),
                     participants: vec![participant("p1", "opus"), participant("p2", "sonnet")],
@@ -942,6 +1087,7 @@ mod tests {
         assert!(svc
             .start(
                 &repo,
+                LaunchPermit::for_tests(),
                 FanOutConfig {
                     problem: "x".into(),
                     participants: vec![bad_id, participant("p2", "sonnet")],
@@ -953,6 +1099,7 @@ mod tests {
         assert!(svc
             .start(
                 &repo,
+                LaunchPermit::for_tests(),
                 FanOutConfig {
                     problem: "x".into(),
                     participants: vec![
@@ -967,6 +1114,7 @@ mod tests {
         assert!(
             svc.start(
                 &repo,
+                LaunchPermit::for_tests(),
                 FanOutConfig {
                     problem: "x".into(),
                     participants: vec![participant("p1", "opus"), participant("p1", "sonnet")],
@@ -980,6 +1128,7 @@ mod tests {
         assert!(svc
             .start(
                 &repo,
+                LaunchPermit::for_tests(),
                 FanOutConfig {
                     problem: " ".into(),
                     participants: vec![participant("p1", "opus"), participant("p2", "sonnet")],
@@ -991,6 +1140,7 @@ mod tests {
         assert!(svc
             .start(
                 &repo,
+                LaunchPermit::for_tests(),
                 FanOutConfig {
                     problem: "x".into(),
                     participants: vec![participant("p1", "opus")],
@@ -1049,6 +1199,7 @@ mod tests {
         let id = svc
             .start(
                 &repo,
+                LaunchPermit::for_tests(),
                 FanOutConfig {
                     problem: "slow".into(),
                     participants: vec![participant("p1", "opus"), participant("p2", "sonnet")],

@@ -12,6 +12,19 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
+pub use crate::services::check_commands::{check_kind, exit_speaks_for_checks, is_check_command};
+
+/// How much of a command line the hooks let through: the bridge and the
+/// OpenCode plugin keep 500 characters, the Node fallback 500 UTF-16 units
+/// (`COMMAND_MAX` on their side; a test here reads it from their sources).
+pub const COMMAND_SEEN_MAX: usize = 500;
+
+/// A line that came in at the cap may have been cut there. What followed
+/// (`| tail -40`, `|| true`, `--no-run`) is not there to read, so an exit 0
+/// is not read as the runner's.
+fn may_be_cut(cmd: &str) -> bool {
+    cmd.encode_utf16().count() >= COMMAND_SEEN_MAX
+}
 
 /// One link in a project's Testigo chain: the durable, hash-chained record of
 /// something that happened between the human and the agent (a prompt, an
@@ -259,29 +272,6 @@ pub fn canonical_tool(tool: &str) -> &'static str {
     }
 }
 
-/// What a recognized check command checks. Keyed on the runner, not the
-/// outcome: a reviewer asks "did the TESTS run?", not "did something pass?".
-pub fn check_kind(cmd: &str) -> &'static str {
-    static RE: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> = std::sync::OnceLock::new();
-    let rules = RE.get_or_init(|| {
-        [
-            (r"(?x)(^|[\s;&|(])(cargo\s+fmt|prettier|(npm|pnpm|yarn|bun)\s+run\s+format:check)(\s|$)", "format"),
-            (r"(?x)(^|[\s;&|(])(cargo\s+clippy|eslint|(npm|pnpm|yarn|bun)\s+run\s+lint|make\s+lint|go\s+vet)(\s|$)", "lint"),
-            (r"(?x)(^|[\s;&|(])(cargo\s+check|tsc|(npm|pnpm|yarn|bun)\s+run\s+(typecheck|check))(\s|$)", "typecheck"),
-            (r"(?x)(^|[\s;&|(])((npm|pnpm|yarn|bun)\s+run\s+build)(\s|$)", "build"),
-        ]
-        .into_iter()
-        .map(|(re, k)| (regex::Regex::new(re).expect("check-kind regex compiles"), k))
-        .collect()
-    });
-    for (re, kind) in rules {
-        if re.is_match(cmd) {
-            return kind;
-        }
-    }
-    "test"
-}
-
 /// A runner that exited 0 having run NOTHING: "ctest ran zero tests and
 /// exited 0, and the agent then told the user that all tests pass". Matched
 /// on the output's head and tail (the verdict line is the last one).
@@ -307,33 +297,6 @@ pub fn is_zero_tests_output(text: &str) -> bool {
         .expect("zero-tests regex compiles")
     });
     re.is_match(text)
-}
-
-/// Does this Bash command line run a test/check suite? Conservative
-/// allow-list of common runners; a hit turns the result into a `check_run`
-/// event — the "tests ran, and this is what they said" line a reviewer
-/// reads before any prompt.
-pub fn is_check_command(cmd: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?x)(^|[\s;&|(])(
-                cargo\s+(test|clippy|check|fmt\s+--check)
-              | (npm|pnpm|yarn|bun)\s+(test|run\s+(test|tests|lint|typecheck|check|build|format:check))
-              | npx\s+(vitest|jest|playwright|tsc|eslint|prettier\s+--check|mocha)
-              | (vitest|jest|mocha|playwright\s+test|pytest|tox|nox|rspec|phpunit|dotnet\s+test|swift\s+test)
-              | python(3)?\s+-m\s+(pytest|unittest)
-              | go\s+(test|vet)
-              | make\s+(test|check|lint)
-              | (mvn|mvnw|\./mvnw)\s+(test|verify)
-              | (gradle|gradlew|\./gradlew)\s+(test|check)
-              | mix\s+test
-              | bundle\s+exec\s+rspec
-            )(\s|$)",
-        )
-        .expect("check-runner regex compiles")
-    });
-    re.is_match(cmd)
 }
 
 /// A shell command that creates a commit: `git commit` as the start of a
@@ -1092,12 +1055,24 @@ impl TestigoService {
         // verdict is honest about what the engine let us see: `passed` needs
         // a known exit 0 (stated, or Claude's by-construction zero); a
         // runner that exited 0 having run nothing is `empty`; no exit code
-        // at all is `unknown`, never `passed`.
+        // at all is `unknown`, never `passed`. And the exit code is the
+        // line's: when the line does not end with the runner's status
+        // (`cargo test | tail`, `cargo test || true`), `passed` and `failed`
+        // would be about another command, so the check is `unknown` and the
+        // line says whose code it kept (`exitCodeOf`). The same for a line
+        // that may have been cut before its end: its exit 0 is the line's.
         if canonical == Some("shell") {
             if let Some(cmd) = ids.command.filter(|c| is_check_command(c)) {
+                let line_failed = ids.failed || ids.exit_code.is_some_and(|c| c != 0);
+                let speaks =
+                    exit_speaks_for_checks(cmd, !line_failed) && (line_failed || !may_be_cut(cmd));
+                // Whose code it is, only when there is a code to speak of.
+                let exit_code_of = ids
+                    .exit_code
+                    .map(|_| if speaks { "runner" } else { "line" });
                 let status = if ids.interrupted == Some(true) {
                     "interrupted"
-                } else if ids.failed || ids.exit_code.is_some_and(|c| c != 0) {
+                } else if line_failed {
                     "failed"
                 } else if ids.exit_code.is_none() {
                     "unknown"
@@ -1107,6 +1082,10 @@ impl TestigoService {
                     "empty"
                 } else {
                     "passed"
+                };
+                let status = match status {
+                    "passed" | "failed" if !speaks => "unknown",
+                    other => other,
                 };
                 let _ = Self::record(
                     &mut inner,
@@ -1124,6 +1103,7 @@ impl TestigoService {
                         "status": status,
                         "exitCode": ids.exit_code,
                         "exitCodeVia": ids.exit_code_via,
+                        "exitCodeOf": exit_code_of,
                         "outputSha256": ids.output_sha256,
                         "toolUseId": ids.tool_use_id,
                         "durationMs": ids.duration_ms,
@@ -2905,6 +2885,221 @@ mod tests {
         assert_eq!(evs.last().unwrap().payload["status"], "unverified_claim");
         assert!(svc.verify(a).unwrap().ok);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_runner_named_in_an_argument_leaves_no_check_and_verifies_nothing() {
+        let _env = crate::test_support::lock_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "ac-testigo-mention-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::env::set_var("XDG_DATA_HOME", &base);
+        let svc = TestigoService::new();
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.to_str().unwrap();
+        svc.on_prompt(a, 1, Some("t1"), Some("s1"), Some("fix it"), None, Some(a))
+            .unwrap();
+        // Each of these exits 0 and names a runner without running it.
+        for (i, cmd) in [
+            "echo cargo test",
+            "true # cargo test",
+            "git commit -m 'run npm test later'",
+            "cat > NOTES.md <<'EOF'\npytest -q\nEOF",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            svc.on_tool_result(
+                a,
+                2 + i as i64,
+                Some("t1"),
+                Some("s1"),
+                Some("Bash"),
+                Some("ok"),
+                false,
+                ToolResultIds {
+                    command: Some(cmd),
+                    exit_code: Some(0),
+                    exit_code_via: Some("claude_success"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        svc.on_turn_end(
+            a,
+            10,
+            Some("t1"),
+            Some("s1"),
+            json!({"summary": "Done. All tests pass."}),
+        )
+        .unwrap();
+        let evs = svc.list(a, None, None).unwrap();
+        assert_eq!(evs.iter().filter(|e| e.kind == "check_run").count(), 0);
+        let v = evs.last().unwrap();
+        assert_eq!(v.kind, "verification");
+        assert_eq!(v.payload["status"], "unverified_claim");
+        assert_eq!(v.payload["checks"]["passed"], 0);
+        assert!(svc.verify(a).unwrap().ok);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_check_whose_exit_code_is_another_commands_is_unknown_and_verifies_nothing() {
+        let _env = crate::test_support::lock_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "ac-testigo-exitof-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::env::set_var("XDG_DATA_HOME", &base);
+        let svc = TestigoService::new();
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.to_str().unwrap();
+        // (command, exit code) → (status, whose exit code). `None` and
+        // `FAILED` are the two shapes without a code: nothing reported, and
+        // a failure event that carries none.
+        const FAILED: Option<i64> = Some(i64::MIN);
+        // A line that arrives at the bridge's cap may have lost its end: the
+        // `| tail -40` here falls past character 500.
+        let crates: String = (0..28)
+            .map(|i| format!(" -p crate_number_{i:02}"))
+            .collect();
+        let cut_piped: String = format!("cd app && cargo test{crates} 2>&1 | tail -40")
+            .chars()
+            .take(COMMAND_SEEN_MAX)
+            .collect();
+        assert!(!cut_piped.contains("tail"));
+        let cut_and: String = format!("cargo test{crates} && git push origin main")
+            .chars()
+            .take(COMMAND_SEEN_MAX)
+            .collect();
+        // One character short of the cap: all of it was seen.
+        let whole = format!("cargo test --{}", "x".repeat(COMMAND_SEEN_MAX - 14));
+        assert_eq!(whole.chars().count(), COMMAND_SEEN_MAX - 1);
+        let cases: [(&str, Option<i64>, &str, &str); 14] = [
+            (&cut_piped, Some(0), "unknown", "line"),
+            // a non-zero status stays a failed check, as for any line
+            (&cut_and, Some(1), "failed", "runner"),
+            (&whole, Some(0), "passed", "runner"),
+            // exit 0 that is `tail`'s, `true`'s, `echo`'s
+            ("cargo test 2>&1 | tail -20", Some(0), "unknown", "line"),
+            ("cargo test || true", Some(0), "unknown", "line"),
+            ("cargo test; echo done", Some(0), "unknown", "line"),
+            // exit 0 with the runner never started
+            ("false && cargo test; true", Some(0), "unknown", "line"),
+            // exit 1 that is `grep`'s: nothing matched, nothing failed
+            ("cargo test | grep -q FAILED", Some(1), "unknown", "line"),
+            // the runner's own
+            ("cd src-tauri && cargo test", Some(0), "passed", "runner"),
+            (
+                "set -o pipefail; cargo test | tail",
+                Some(0),
+                "passed",
+                "runner",
+            ),
+            ("cargo test && git push", Some(1), "failed", "runner"),
+            // no exit code at all: nobody's
+            ("cargo test | tail", None, "unknown", ""),
+            ("cargo test", FAILED, "failed", ""),
+            ("cargo test | grep -q FAILED", FAILED, "unknown", ""),
+        ];
+        for (turn, (cmd, exit_code, ..)) in cases.iter().enumerate() {
+            let failed = exit_code.is_some_and(|c| c != 0);
+            let exit_code = exit_code.filter(|_| *exit_code != FAILED);
+            let t = format!("t{turn}");
+            let ts = 10 * turn as i64;
+            svc.on_prompt(
+                a,
+                ts + 1,
+                Some(&t),
+                Some("s1"),
+                Some("fix it"),
+                None,
+                Some(a),
+            )
+            .unwrap();
+            svc.on_tool_result(
+                a,
+                ts + 2,
+                Some(&t),
+                Some("s1"),
+                Some("Bash"),
+                Some("test result: ok. 12 passed; 0 failed"),
+                failed,
+                ToolResultIds {
+                    command: Some(cmd),
+                    failed,
+                    exit_code,
+                    exit_code_via: exit_code.map(|_| "payload"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            svc.on_turn_end(
+                a,
+                ts + 3,
+                Some(&t),
+                Some("s1"),
+                json!({"summary": "Done. All tests pass."}),
+            )
+            .unwrap();
+        }
+        let evs = svc.list(a, None, None).unwrap();
+        let checks: Vec<_> = evs.iter().filter(|e| e.kind == "check_run").collect();
+        let verdicts: Vec<_> = evs.iter().filter(|e| e.kind == "verification").collect();
+        assert_eq!(checks.len(), cases.len());
+        assert_eq!(verdicts.len(), cases.len());
+        for (i, (cmd, exit_code, status, of)) in cases.iter().enumerate() {
+            let p = &checks[i].payload;
+            assert_eq!(p["status"], *status, "{cmd}");
+            let of = (!of.is_empty()).then_some(*of);
+            assert_eq!(p["exitCodeOf"], json!(of), "{cmd}");
+            // The code the engine reported stays on the line as it came.
+            let exit_code = exit_code.filter(|_| *exit_code != FAILED);
+            assert_eq!(p["exitCode"], json!(exit_code), "{cmd}");
+            let verdict = match *status {
+                "passed" => "verified",
+                "failed" => "claim_contradicted",
+                _ => "unverified_claim",
+            };
+            assert_eq!(verdicts[i].payload["status"], verdict, "{cmd}");
+        }
+        assert!(svc.verify(a).unwrap().ok);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_cap_a_line_is_judged_by_is_the_one_the_hooks_cut_at() {
+        // The sidecar and the plugins are not this crate: read their caps.
+        let bridge = include_str!("../../hook-bridge/src/main.rs");
+        assert!(bridge.contains(&format!("const COMMAND_MAX: usize = {COMMAND_SEEN_MAX};")));
+        let plugin = include_str!("../../resources/opencode-plugin.js");
+        assert!(plugin.contains(&format!("const COMMAND_MAX = {COMMAND_SEEN_MAX};")));
+        for node in [
+            include_str!("../../resources/posttooluse-hook.cjs"),
+            include_str!("../../resources/posttoolusefailure-hook.cjs"),
+        ] {
+            assert!(node.contains(&format!(
+                "cmd.length > {COMMAND_SEEN_MAX} ? cmd.slice(0, {COMMAND_SEEN_MAX})"
+            )));
+        }
+        assert!(!may_be_cut(&"x".repeat(COMMAND_SEEN_MAX - 1)));
+        assert!(may_be_cut(&"x".repeat(COMMAND_SEEN_MAX)));
+        // 250 astral characters are 500 UTF-16 units: the Node hooks' cap.
+        assert!(may_be_cut(&"\u{1F600}".repeat(COMMAND_SEEN_MAX / 2)));
     }
 
     #[test]
