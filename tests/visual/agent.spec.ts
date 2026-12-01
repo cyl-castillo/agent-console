@@ -67,7 +67,9 @@ test("an agent drives the console by roles, names and the bridge", async ({ page
 
   // Start a session from the Inbox header.
   const before = (await state(page)).sessions.length;
+  // "New session" asks which agent, model and folder; Enter takes the last used.
   await page.getByRole("button", { name: "New session" }).click();
+  await page.keyboard.press("Enter");
   await expect.poll(async () => (await state(page)).sessions.length).toBe(before + 1);
 
   // Go to Proof through the contract, not the mouse; export the case's packet.

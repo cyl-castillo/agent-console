@@ -101,15 +101,17 @@ export function useAppLifecycle(): void {
     const ui = () => useUIStore.getState();
     const onOpenTab = (e: Event) => {
       const d = (e as CustomEvent).detail;
-      if (d === "terminal" || d === "changes" || d === "preview") ui().setTab(d);
+      if (d === "terminal" || d === "changes" || d === "preview") {
+        ui().setTab(d);
+        // The three centre tabs live in Sessions: from the Inbox, Proof or
+        // Settings the tab alone would change nothing on screen.
+        useShellStore.getState().goTo("sessions");
+      }
     };
     const onToggleSidebar = () => ui().toggleLeft();
     const onToggleRight = () => ui().toggleRight();
     const onNewSession = () => newSession();
-    const onNewSessionChooser = () => {
-      useShellStore.getState().goTo("sessions");
-      useShellStore.getState().setChooserOpen(true);
-    };
+    const onNewSessionChooser = () => newSession();
     const onCopyProjectPath = () => copyProjectPath();
     const onToggleComposer = () => ui().toggleComposer();
     window.addEventListener("ac:toggle-composer", onToggleComposer);

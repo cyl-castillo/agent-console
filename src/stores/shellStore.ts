@@ -38,6 +38,10 @@ interface ShellState {
   /// The new-session chooser (the "+" and Ctrl+T open the same one); not persisted.
   chooserOpen: boolean;
   setChooserOpen: (v: boolean) => void;
+  /// Every "new session" entry (the "+", Ctrl+T, the palette, the Inbox and
+  /// the empty states) lands here: Sessions up, the list pane showing, the
+  /// chooser open. Enter in it starts with the agent and model used last.
+  openChooser: () => void;
   /// Turn selected in the ledger minimap (Proof destination); not persisted.
   selectedTurnId: string | null;
   selectTurn: (id: string | null) => void;
@@ -111,6 +115,12 @@ export const useShellStore = create<ShellState>((set, get) => ({
   selectTurn: (selectedTurnId) => set({ selectedTurnId }),
   chooserOpen: false,
   setChooserOpen: (chooserOpen) => set({ chooserOpen }),
+  openChooser: () => {
+    // The chooser lives in the list pane: a closed pane or focus mode would
+    // open it where nobody can see it.
+    set({ destination: "sessions", listOpen: true, focus: false, chooserOpen: true });
+    save(get());
+  },
   focus: false,
   toggleFocus: () => {
     const entering = !get().focus;

@@ -11,6 +11,9 @@ palette registry and to this document.
 
 | id | opens |
 | --- | --- |
+| `nav.inbox` | the Inbox (what is waiting on the human) |
+| `nav.sessions` | Sessions (the list and the active conversation) |
+| `nav.turns` | Proof → Turns |
 | `nav.terminal` | the Conversation tab of Sessions (the terminal is its drawer) |
 | `nav.changes` | the Changes tab |
 | `nav.preview` | the Preview tab |
@@ -49,7 +52,7 @@ palette registry and to this document.
 
 | id | does |
 | --- | --- |
-| `session.new` | start a new session in this project |
+| `session.new` | open the new-session chooser (agent, model, folder, worktree); Enter starts with the agent and model used last. To start one without a human, the MCP server's `new_session` tool |
 | `session.close` | close the active session (confirms when live) |
 | `prompt.rerun_last` | type the last prompt again |
 | `prompt.composer` | toggle the prompt composer |

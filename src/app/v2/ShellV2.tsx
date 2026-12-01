@@ -91,6 +91,12 @@ export function ShellV2({
       }),
     [toggleList, narrow],
   );
+  // The chooser lives in the list pane; on a narrow window that pane is
+  // closed until summoned, so summon it with the chooser.
+  const chooserOpen = useShellStore((s) => s.chooserOpen);
+  useEffect(() => {
+    if (chooserOpen && narrow) setNarrowListOpen(true);
+  }, [chooserOpen, narrow]);
   // The inbox counts jobs that need a human; fetch the board once per project.
   useEffect(() => {
     void initJobListeners();
