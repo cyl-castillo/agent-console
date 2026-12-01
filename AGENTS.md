@@ -52,6 +52,28 @@ A change to one side without the others is a bug even when everything compiles.
   `src-tauri/src/services/engine_runner.rs`). "Not supported on X" is an
   acceptable answer only when written down in the PR and visible in the UI.
 
+## Close the contract before you finish
+
+A task usually names one side ("add a command", "add an action", "record an
+event"). The other sides are part of the same task: do them without being
+asked, in the same change. Before you say done, run `git diff --stat` and
+check each row that applies; `<name>` is the thing you added or changed.
+
+| You touched | Every one of these must also show `<name>` |
+| --- | --- |
+| a Tauri command `<name>` (snake_case) | `grep -rn "<name>" src-tauri/src/lib.rs src/ipc/tauri.ts src/dev/fixtures/defaults.ts` — three hits: `commands::<area>::<name>,` inside `generate_handler!`, a camelCase wrapper `invoke<T>("<name>", { camelCaseArgs })` in the `ipc` object, and a `<name>:` key in `defaultFixtures` (`undefined` for a `void` command; an unknown command returns `null` in stories). A new argument or return shape is a type in `src/types/domain.ts` that mirrors the Rust struct's serde names. Then `scripts/check-ipc-sync.sh`. |
+| an action id `<name>` | `grep -rn '"<name>"\|`<name>`' src/actions/ids.ts src/stores/paletteStore.ts docs/ACTIONS.md src/voice/grammar.ts` — the id in `ACTION_IDS`, an entry `{ id, label, hint, keywords, run }` in `ACTIONS`, a table row with the id in backticks in the matching section of `docs/ACTIONS.md`, and spoken aliases (Spanish and English) in `ALIASES`. `npx vitest run src/actions/ids.test.ts` fails when the first three disagree. |
+| a ledger event kind `<name>` | `grep -n '"<name>"\|^| <name> ' src-tauri/src/services/aat_export.rs` — an arm in `map_kind` and a row in the mapping table of the README the export writes; the kind is recorded only through `TestigoService`; it is described in `TESTIGO.md`; and the Proof timeline (`src/app/v2/proof/`, `src/stores/proofStore.ts`) labels it instead of showing a raw string. |
+| anything that launches or talks to an agent | the same behaviour, or a visible "not supported", for `claude`, `codex` and `opencode` in `src/agents/profiles.ts` and `src-tauri/src/services/engine_runner.rs`. |
+| a persisted shape, a setting or a store field | the Rust struct (`#[serde(default)]` on a new field so old files still load), the type in `src/types/domain.ts`, and the fixture in `src/dev/fixtures/defaults.ts`. |
+| behaviour | a test next to the code (`*.test.ts` beside the file; `#[cfg(test)] mod tests` in the Rust file) that fails without your change. |
+
+Then run the gates from "Verify before you say done" for every area in the
+diff, each as its own command so you see its exit code. Fix what fails and
+run it again — `npm run format` and `cargo fmt` (in `src-tauri/`) repair
+formatting; never weaken a lint rule, an allowlist or a test to get green.
+A gate you did not run is reported as "not run", with the reason.
+
 ## Rules that are not negotiable
 
 - **Secrets** live in the OS keychain (`vault_service`, `keyring`). Never in
