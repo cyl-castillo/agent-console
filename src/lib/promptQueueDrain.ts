@@ -59,17 +59,11 @@ export interface DrainGate {
   now: number;
 }
 
-/// The rule, in one place: a queued prompt goes out when the human has not
-/// held it, the session can take it, and it will land as its own turn.
+/// The rule, in one place: a queued prompt goes out when the session can take
+/// it and it will land as its own turn.
 export function readyToSend(g: DrainGate): boolean {
   return (
-    !!g.next &&
-    !g.next.held &&
-    g.live &&
-    !g.booting &&
-    !g.liveTurn &&
-    !g.budgetPaused &&
-    !holdsQueue(g.sent, g.now)
+    !!g.next && g.live && !g.booting && !g.liveTurn && !g.budgetPaused && !holdsQueue(g.sent, g.now)
   );
 }
 

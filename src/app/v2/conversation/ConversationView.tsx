@@ -334,8 +334,6 @@ export function ConversationView() {
   // period when nothing witnesses it (hooks off). Sending the queue is the
   // drain's job (lib/promptQueueDrain.ts), for this session and the others.
   const queueHeld = holdsQueue(pending, now);
-  const release = usePromptQueueStore((s) => s.release);
-  const heldCount = queued.filter((q) => q.held).length;
   const interrupt = () => {
     if (!session) return;
     const detail: TermInputDetail = { sessionId: session.id, data: "\x1b" };
@@ -582,21 +580,6 @@ export function ConversationView() {
         />
         {queued.length > 0 && (
           <ul className="m-0 flex list-none flex-col gap-1 p-0" data-testid="prompt-queue">
-            {heldCount > 0 && session && (
-              <li
-                className="flex items-center gap-2 font-sans text-small text-muted-foreground"
-                data-testid="prompt-queue-held"
-                role="status"
-              >
-                <span className="min-w-0 flex-1">
-                  {heldCount === 1 ? "1 prompt was" : `${heldCount} prompts were`} queued before the
-                  app closed. Nothing is sent until you say so.
-                </span>
-                <Button size="sm" variant="primary" onClick={() => release(session.id)}>
-                  Resume queue
-                </Button>
-              </li>
-            )}
             {queued.map((q, i) => (
               <li
                 key={q.id}
@@ -605,17 +588,15 @@ export function ConversationView() {
                 <Clock size={14} className="mt-0.5 shrink-0" aria-hidden />
                 <span className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{q.text}</span>
                 <span className="shrink-0 text-caption text-faint-foreground">
-                  {q.held
-                    ? "held"
-                    : i !== 0
-                      ? `#${i + 1}`
-                      : !sessionLive
-                        ? "waiting for the session to resume"
-                        : liveTurn
-                          ? "next, when this turn ends"
-                          : queueHeld
-                            ? "next, after the last send"
-                            : "sending…"}
+                  {i !== 0
+                    ? `#${i + 1}`
+                    : !sessionLive
+                      ? "waiting for the session to resume"
+                      : liveTurn
+                        ? "next, when this turn ends"
+                        : queueHeld
+                          ? "next, after the last send"
+                          : "sending…"}
                 </span>
                 <IconButton
                   size="sm"

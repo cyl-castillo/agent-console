@@ -67,7 +67,6 @@ describe("when a queued prompt may go out", () => {
     ["a turn is running", { liveTurn: true }],
     ["the budget stopped the session", { budgetPaused: true }],
     ["the last send is not witnessed yet", { sent: [{ text: "x", ts: 100_000 - 1000 }] }],
-    ["it came back from a previous run", { next: { id: "q", text: "go", ts: 0, held: true } }],
     ["there is nothing queued", { next: undefined }],
   ] as [string, Partial<DrainGate>][])("waits while %s", (_why, change) => {
     expect(readyToSend({ ...open, ...change })).toBe(false);
@@ -144,19 +143,6 @@ describe("the drain serves every session, not only the one on screen", () => {
     drainOnce();
     await delivered();
     expect(typed).toEqual([]);
-  });
-
-  it("a prompt restored from a previous run is sent only after the human releases it", async () => {
-    usePromptQueueStore.setState({
-      bySession: { a: [{ id: "old", text: "from yesterday", ts: Date.now(), held: true }] },
-    });
-    drainOnce();
-    await delivered();
-    expect(typed).toEqual([]);
-    usePromptQueueStore.getState().release("a");
-    drainOnce();
-    await delivered();
-    expect(typed[0]).toEqual({ sessionId: "a", data: "from yesterday" });
   });
 
   it("forgets what belonged to a session that was removed", () => {

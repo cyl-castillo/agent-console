@@ -7,15 +7,14 @@ import type { PendingPrompt } from "../app/v2/conversation/pendingPrompts";
 /// a draft or a queue to the wrong agent, and the drain
 /// (`lib/promptQueueDrain.ts`) can serve a session that is not on screen.
 ///
-/// Only the queue is persisted. After a restart its prompts come back HELD:
-/// nothing goes to an agent because the app opened — the human releases them
-/// or removes them. Drafts and echoes are for this sitting.
+/// Nothing here is persisted. A prompt is free text and may carry a pasted
+/// credential: it does not go to plain storage (secrets live in the OS
+/// keychain only), and a restart must not fire prompts nobody is watching.
+/// Keeping the queue across restarts needs an encrypted store first.
 export interface QueuedPrompt {
   id: string;
   text: string;
   ts: number;
-  /// Restored from a previous run: waits for the human's "Resume queue".
-  held?: boolean;
 }
 
 export interface InterruptMark {
@@ -33,56 +32,12 @@ interface PromptQueueState {
   /// Take the oldest queued prompt of a session, if any.
   shift: (sessionId: string) => QueuedPrompt | undefined;
   clear: (sessionId: string) => void;
-  /// Let a queue restored from a previous run go out.
-  release: (sessionId: string) => void;
   setDraft: (sessionId: string, text: string) => void;
   markSent: (sessionId: string, text: string, ts: number) => void;
   setSent: (sessionId: string, list: PendingPrompt[]) => void;
   setInterrupted: (sessionId: string, mark: InterruptMark | null) => void;
   /// A session that no longer exists keeps nothing here.
   forget: (sessionId: string) => void;
-}
-
-export const QUEUE_KEY = "agent-console:prompt-queue";
-/// A queued prompt older than this is an intention nobody came back to.
-export const QUEUE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-function load(now: number): Record<string, QueuedPrompt[]> {
-  try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const out: Record<string, QueuedPrompt[]> = {};
-    for (const [sessionId, list] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!Array.isArray(list)) continue;
-      const items = list
-        .filter(
-          (q): q is QueuedPrompt =>
-            !!q &&
-            typeof q === "object" &&
-            typeof (q as QueuedPrompt).id === "string" &&
-            typeof (q as QueuedPrompt).text === "string" &&
-            typeof (q as QueuedPrompt).ts === "number" &&
-            now - (q as QueuedPrompt).ts < QUEUE_MAX_AGE_MS,
-        )
-        .map((q) => ({ id: q.id, text: q.text, ts: q.ts, held: true }));
-      if (items.length > 0) out[sessionId] = items;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function persist(bySession: Record<string, QueuedPrompt[]>) {
-  try {
-    const out: Record<string, { id: string; text: string; ts: number }[]> = {};
-    for (const [sessionId, list] of Object.entries(bySession)) {
-      if (list.length > 0) out[sessionId] = list.map(({ id, text, ts }) => ({ id, text, ts }));
-    }
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(out));
-  } catch {
-    /* ignore */
-  }
 }
 
 let seq = 0;
@@ -94,12 +49,10 @@ const without = <T>(map: Record<string, T>, key: string): Record<string, T> => {
 };
 
 export const usePromptQueueStore = create<PromptQueueState>((set, get) => {
-  const setQueue = (sessionId: string, list: QueuedPrompt[]) => {
+  const setQueue = (sessionId: string, list: QueuedPrompt[]) =>
     set((s) => ({ bySession: { ...s.bySession, [sessionId]: list } }));
-    persist(get().bySession);
-  };
   return {
-    bySession: load(Date.now()),
+    bySession: {},
     drafts: {},
     sent: {},
     interrupted: {},
@@ -120,11 +73,6 @@ export const usePromptQueueStore = create<PromptQueueState>((set, get) => {
       return first;
     },
     clear: (sessionId) => setQueue(sessionId, []),
-    release: (sessionId) =>
-      setQueue(
-        sessionId,
-        (get().bySession[sessionId] ?? []).map(({ id, text, ts }) => ({ id, text, ts })),
-      ),
     setDraft: (sessionId, text) => set((s) => ({ drafts: { ...s.drafts, [sessionId]: text } })),
     markSent: (sessionId, text, ts) =>
       set((s) => ({
@@ -137,15 +85,13 @@ export const usePromptQueueStore = create<PromptQueueState>((set, get) => {
           ? { ...s.interrupted, [sessionId]: mark }
           : without(s.interrupted, sessionId),
       })),
-    forget: (sessionId) => {
+    forget: (sessionId) =>
       set((s) => ({
         bySession: without(s.bySession, sessionId),
         drafts: without(s.drafts, sessionId),
         sent: without(s.sent, sessionId),
         interrupted: without(s.interrupted, sessionId),
-      }));
-      persist(get().bySession);
-    },
+      })),
   };
 });
 
