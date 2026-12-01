@@ -156,6 +156,10 @@ pub struct TickOutcome {
     pub changed: Vec<String>,
 }
 
+/// Version of this store's file on disk (its top-level `schemaVersion`).
+/// Raise it only together with a migration from every earlier version.
+const STORE_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct WatchFile {
@@ -200,39 +204,23 @@ impl WatchService {
     }
 
     fn load_file() -> AppResult<WatchFile> {
-        let path = Self::path("json")?;
-        if !path.exists() {
-            return Ok(WatchFile::default());
-        }
-        let txt = fs::read_to_string(&path)
-            .map_err(|e| AppError::Other(format!("read watch.json: {e}")))?;
-        if txt.trim().is_empty() {
-            return Ok(WatchFile::default());
-        }
-        match serde_json::from_str::<WatchFile>(&txt) {
-            Ok(file) => Ok(file),
-            Err(e) => {
-                if let Ok(btxt) = fs::read_to_string(Self::path("json.bak")?) {
-                    if let Ok(file) = serde_json::from_str::<WatchFile>(&btxt) {
-                        return Ok(file);
-                    }
-                }
-                Err(AppError::Other(format!("parse watch.json: {e}")))
-            }
-        }
+        crate::services::persistence::load_json_store(
+            &Self::path("json")?,
+            &Self::path("json.bak")?,
+            "watch.json",
+            Some(STORE_SCHEMA_VERSION),
+        )
     }
 
     fn write_file(file: &WatchFile) -> AppResult<()> {
-        let path = Self::path("json")?;
-        let json = serde_json::to_string_pretty(file)
-            .map_err(|e| AppError::Other(format!("serialize watch.json: {e}")))?;
-        let tmp = Self::path("json.tmp")?;
-        fs::write(&tmp, json.as_bytes())?;
-        if path.exists() {
-            let _ = fs::copy(&path, Self::path("json.bak")?);
-        }
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        crate::services::persistence::save_json_store(
+            &Self::path("json")?,
+            &Self::path("json.bak")?,
+            &Self::path("json.tmp")?,
+            "watch.json",
+            Some(STORE_SCHEMA_VERSION),
+            file,
+        )
     }
 
     /// Read-modify-write one goal under the lock.
