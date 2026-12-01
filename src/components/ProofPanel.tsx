@@ -200,6 +200,32 @@ export function ProofPanel() {
           </section>
         )}
 
+        {signingKey?.state === "mismatch" && (
+          <section className="wb-section" role="alert">
+            <p className="wb-hint wb-error">
+              The key in the system keychain is not the one this install signed with
+              {signingKey.keyId && signingKey.recordedKeyId && (
+                <>
+                  {" "}
+                  (keychain <code title={signingKey.keyId}>{signingKey.keyId.slice(0, 16)}…</code>,
+                  packets so far{" "}
+                  <code title={signingKey.recordedKeyId}>
+                    {signingKey.recordedKeyId.slice(0, 16)}…
+                  </code>
+                  )
+                </>
+              )}
+              . Nothing is signed until you say which one stands. If the keychain was restored or
+              synced by mistake, put the earlier key back and re-verify.
+            </p>
+            <p>
+              <button className="wb-link" onClick={() => setConfirmNewKey(true)}>
+                sign with the key in the keychain…
+              </button>
+            </p>
+          </section>
+        )}
+
         {review && (
           <section className="wb-section">
             <p className="wb-hint">
@@ -627,16 +653,25 @@ export function ProofPanel() {
           <Modal
             onClose={() => setConfirmNewKey(false)}
             className="wt-modal"
-            ariaLabel="Create a new signing key"
+            ariaLabel={
+              signingKey?.state === "mismatch"
+                ? "Sign with the key in the keychain"
+                : "Create a new signing key"
+            }
           >
-            <h3>Create a new signing key?</h3>
+            <h3>
+              {signingKey?.state === "mismatch"
+                ? "Sign with the key in the keychain?"
+                : "Create a new signing key?"}
+            </h3>
             <p className="wt-modal-line">
               Packets you already handed out stay valid, but they carry the old key id. New packets
               will carry a different one, so whoever verifies them needs the new id from you.
             </p>
             <p className="wt-modal-line">
               The change is recorded in this project's ledger with both ids. It cannot be undone
-              from here: if the old key comes back later, the new one stays in use.
+              from here: if the old key comes back later, the new one stays in use. Witnessing must
+              be on for this project, or the change is refused.
             </p>
             <div className="wt-modal-actions">
               <button
@@ -646,7 +681,7 @@ export function ProofPanel() {
                   void replaceSigningKey();
                 }}
               >
-                Create new key
+                {signingKey?.state === "mismatch" ? "Use this key" : "Create new key"}
               </button>
               <span className="spacer" />
               <button className="btn btn-ghost" onClick={() => setConfirmNewKey(false)}>

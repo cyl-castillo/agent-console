@@ -209,8 +209,11 @@ pub fn testigo_signing_key_status() -> AppResult<testigo_export::SigningKeyStatu
     testigo_export::signing_key_status()
 }
 
-/// The human's answer to a signing key the keychain lost: a new one, recorded
-/// in this project's ledger. Refused while the old key is still there.
+/// The human's answer to a signing identity that needs one, recorded in this
+/// project's ledger: a new key when the keychain lost it, or acceptance of
+/// the key the keychain holds when it is not the one this install announced.
+/// Refused while the recorded key is still there, and when the project
+/// cannot record the change.
 #[tauri::command(async)]
 pub fn testigo_signing_key_create(
     project_root: String,

@@ -60,6 +60,10 @@ type SeedSet<'a> = &'a dyn Fn(&str) -> AppResult<()>;
 /// Marks an error as "the key this install signed with is gone".
 pub const SIGNING_KEY_MISSING: &str = "signing key is no longer in the system keychain";
 
+/// Marks an error as "the keychain holds a key this install never announced".
+pub const SIGNING_KEY_MISMATCH: &str =
+    "signing key in the system keychain is not the one this install signed with";
+
 /// The public half of the install's signing identity, kept next to the rest
 /// of the app's state. It holds no secret: it exists so a keychain that comes
 /// back empty is told apart from an install that never had a key.
@@ -75,7 +79,9 @@ struct KeyRecord {
 #[serde(rename_all = "camelCase")]
 pub struct SigningKeyStatus {
     /// `ready` (key in the keychain), `none` (never had one — the first
-    /// export creates it) or `missing` (had one, the keychain no longer does).
+    /// export creates it), `missing` (had one, the keychain no longer does)
+    /// or `mismatch` (the keychain holds a different key than the one this
+    /// install signed with; nothing is signed until the human says which).
     pub state: String,
     /// The key in the keychain, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,8 +106,42 @@ fn key_record_path() -> AppResult<std::path::PathBuf> {
     Ok(dir.join("signing-key.json"))
 }
 
-fn read_key_record(path: &Path) -> Option<KeyRecord> {
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+fn key_record_bak(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
+}
+
+fn parse_key_record(path: &Path) -> Result<Option<KeyRecord>, String> {
+    match fs::read_to_string(path) {
+        Ok(txt) => serde_json::from_str(&txt)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The recorded identity. `None` only when there has never been one: a record
+/// that exists and cannot be read is NOT "first use" — that would let a lost
+/// keychain entry mint a fresh key with no previous id. It is answered from
+/// the `.bak`, and failing that it is an error.
+fn read_key_record(path: &Path) -> AppResult<Option<KeyRecord>> {
+    match parse_key_record(path) {
+        Ok(rec) => Ok(rec),
+        Err(why) => match parse_key_record(&key_record_bak(path)) {
+            Ok(Some(rec)) => {
+                tracing::warn!("signing key record unreadable ({why}); using its backup");
+                Ok(Some(rec))
+            }
+            _ => Err(AppError::Other(format!(
+                "signing key record {} is unreadable ({why}); it was left untouched. \
+                 It names the key this install signed with, so nothing is signed or \
+                 created until it is restored or removed by hand.",
+                path.display()
+            ))),
+        },
+    }
 }
 
 fn write_key_record(path: &Path, key_id: &str) -> AppResult<()> {
@@ -112,6 +152,10 @@ fn write_key_record(path: &Path, key_id: &str) -> AppResult<()> {
     };
     let bytes = serde_json::to_vec_pretty(&rec)
         .map_err(|e| AppError::Other(format!("signing key record: {e}")))?;
+    // Keep the record being replaced, when it is a good one.
+    if matches!(parse_key_record(path), Ok(Some(_))) {
+        let _ = fs::copy(path, key_record_bak(path));
+    }
     crate::services::persistence::write_atomic(path, &bytes)?;
     Ok(())
 }
@@ -158,13 +202,26 @@ fn resolve_seed(
         Some(b64) => {
             let seed = decode_seed(&b64)?;
             let kid = seed_key_id(&seed);
-            // An install from before the record existed adopts its key here.
-            if read_key_record(record).map(|r| r.key_id) != Some(kid.clone()) {
-                write_key_record(record, &kid)?;
+            match read_key_record(record)? {
+                Some(rec) if rec.key_id == kid => {}
+                // A different key than the one announced (a restored or
+                // synced keychain, a data dir from another machine, a key
+                // whose record never got written): signing with it would be
+                // the silent replacement this record exists to prevent.
+                Some(rec) => {
+                    return Err(AppError::Other(format!(
+                        "{SIGNING_KEY_MISMATCH} (keychain holds {kid}, packets signed so far \
+                         carry {}). Restore the earlier key, or accept the one in the \
+                         keychain from Proof.",
+                        rec.key_id
+                    )))
+                }
+                // An install from before the record existed adopts its key.
+                None => write_key_record(record, &kid)?,
             }
             Ok((seed, None))
         }
-        None => match read_key_record(record) {
+        None => match read_key_record(record)? {
             Some(rec) => Err(AppError::Other(format!(
                 "{SIGNING_KEY_MISSING} (key id {}). Packets signed so far carry that id. \
                  Unlock or restore the keychain, or create a new signing key from Proof.",
@@ -183,13 +240,19 @@ fn resolve_seed(
 }
 
 fn status_of(get: SeedGet, record: &Path) -> AppResult<SigningKeyStatus> {
-    let recorded = read_key_record(record).map(|r| r.key_id);
+    let recorded = read_key_record(record)?.map(|r| r.key_id);
     Ok(match get()? {
         Some(b64) => {
             let kid = seed_key_id(&decode_seed(&b64)?);
+            let recorded = recorded.filter(|r| *r != kid);
             SigningKeyStatus {
-                state: "ready".into(),
-                recorded_key_id: recorded.filter(|r| *r != kid),
+                state: if recorded.is_some() {
+                    "mismatch"
+                } else {
+                    "ready"
+                }
+                .into(),
+                recorded_key_id: recorded,
                 key_id: Some(kid),
             }
         }
@@ -206,20 +269,60 @@ fn status_of(get: SeedGet, record: &Path) -> AppResult<SigningKeyStatus> {
     })
 }
 
-/// Replace a key the keychain lost. Refuses while a key is still there: this
-/// is the answer to `missing`, not a way to rotate a working identity.
-fn replace_missing_seed(get: SeedGet, set: SeedSet, record: &Path) -> AppResult<KeyCreated> {
-    if get()?.is_some() {
-        return Err(AppError::Other(
-            "the signing key is in the keychain; nothing to replace".into(),
-        ));
+/// Writes the ledger line for a key change; an `Err` means it was not written.
+type KeyWitness<'a> = &'a dyn Fn(&KeyCreated, &str) -> AppResult<()>;
+
+/// The human's word on a signing identity that needs one. Two cases, and no
+/// other: the keychain lost the key (`missing` → a new key, reason
+/// `replaced_missing`), or it holds a key this install never announced
+/// (`mismatch` → that key is accepted, reason `adopted_keychain_key`).
+/// Refused while the key in the keychain is the recorded one: this is not a
+/// way to rotate a working identity.
+///
+/// Either way the change is only worth making if the ledger says so. An
+/// adoption writes the line first, so a refused line changes nothing. A new
+/// key has to exist before its id can be written; if the line then fails the
+/// error names the new key, because it is in the keychain and unrecorded.
+fn settle_signing_key(
+    get: SeedGet,
+    set: SeedSet,
+    record: &Path,
+    witness: KeyWitness,
+) -> AppResult<KeyCreated> {
+    let recorded = read_key_record(record)?.map(|r| r.key_id);
+    match get()? {
+        Some(b64) => {
+            let kid = seed_key_id(&decode_seed(&b64)?);
+            match recorded {
+                Some(prev) if prev != kid => {
+                    let created = KeyCreated {
+                        key_id: kid.clone(),
+                        previous_key_id: Some(prev),
+                    };
+                    witness(&created, "adopted_keychain_key")?;
+                    write_key_record(record, &kid)?;
+                    Ok(created)
+                }
+                _ => Err(AppError::Other(
+                    "the signing key is in the keychain; nothing to replace".into(),
+                )),
+            }
+        }
+        None => {
+            let seed = mint_seed(set, record)?;
+            let created = KeyCreated {
+                key_id: seed_key_id(&seed),
+                previous_key_id: recorded,
+            };
+            witness(&created, "replaced_missing").map_err(|e| {
+                AppError::Other(format!(
+                    "a new signing key ({}) was created but NOT recorded in the ledger: {e}",
+                    created.key_id
+                ))
+            })?;
+            Ok(created)
+        }
     }
-    let previous_key_id = read_key_record(record).map(|r| r.key_id);
-    let seed = mint_seed(set, record)?;
-    Ok(KeyCreated {
-        key_id: seed_key_id(&seed),
-        previous_key_id,
-    })
 }
 
 fn keychain_entry() -> AppResult<Entry> {
@@ -258,19 +361,28 @@ pub fn signing_key_status() -> AppResult<SigningKeyStatus> {
     status_of(&keychain_get, &key_record_path()?)
 }
 
-/// The human's explicit answer to a lost key: a new one, recorded in the
-/// project's ledger with the id it replaces.
+/// The human's explicit answer to a lost or unannounced key, recorded in the
+/// project's ledger with the id it replaces. Refused when the project cannot
+/// record it: a key change nobody can look up later is the silent
+/// replacement all over again.
 pub fn create_signing_key(testigo: &TestigoService, project_root: &str) -> AppResult<KeyCreated> {
-    let created = replace_missing_seed(&keychain_get, &keychain_set, &key_record_path()?)?;
-    // A project with witnessing off refuses the line; the key still exists.
-    let _ = testigo.on_signing_key(
-        project_root,
-        now_ms(),
-        &created,
-        "replaced_missing",
-        "human",
-    );
-    Ok(created)
+    if !testigo.settings(project_root).witness {
+        return Err(AppError::InvalidArgument(
+            "Witnessing is off for this project, so the key change could not be recorded. \
+             Turn it on, or do this from a project that has it on."
+                .into(),
+        ));
+    }
+    settle_signing_key(
+        &keychain_get,
+        &keychain_set,
+        &key_record_path()?,
+        &|created, reason| {
+            testigo
+                .on_signing_key(project_root, now_ms(), created, reason, "human")
+                .map(|_| ())
+        },
+    )
 }
 
 /// keyid = sha256 hex of the raw public key — the short string publishers
@@ -343,7 +455,10 @@ pub fn export(
 ) -> AppResult<ExportSummary> {
     let (seed, created) = load_seed()?;
     if let Some(created) = &created {
-        // Before the segment is selected, so the packet carries the line.
+        // Before the segment is selected: a full-ledger packet carries the
+        // line. A case packet does not (the line belongs to no case); it is
+        // in the ledger for the next full export. Best effort on purpose —
+        // there is no earlier key for this line to tie back to.
         let _ = testigo.on_signing_key(project_root, now_ms(), created, "first_export", "console");
     }
     let tsa = testigo.settings(project_root).timestamp_tsa;
@@ -886,7 +1001,14 @@ mod tests {
         assert_eq!(seed_key_id(&again), first);
         assert!(created.is_none());
         // A working key cannot be replaced.
-        assert!(replace_missing_seed(&get, &set, &record).is_err());
+        let lines = std::cell::RefCell::new(Vec::<String>::new());
+        let witness = |c: &KeyCreated, reason: &str| {
+            lines.borrow_mut().push(format!("{reason}:{}", c.key_id));
+            Ok(())
+        };
+        let refuse = |_: &KeyCreated, _: &str| Err(AppError::Other("ledger refused".into()));
+        assert!(settle_signing_key(&get, &set, &record, &witness).is_err());
+        assert!(lines.borrow().is_empty());
 
         // The keychain comes back empty (reinstalled OS, another user, a
         // locked collection). The install does NOT quietly sign as someone else.
@@ -902,9 +1024,13 @@ mod tests {
         assert_eq!(st.recorded_key_id.as_deref(), Some(first.as_str()));
 
         // The human asks for a new one: it names the key it replaces.
-        let created = replace_missing_seed(&get, &set, &record).unwrap();
+        let created = settle_signing_key(&get, &set, &record, &witness).unwrap();
         assert_eq!(created.previous_key_id.as_deref(), Some(first.as_str()));
         assert_ne!(created.key_id, first);
+        assert_eq!(
+            *lines.borrow(),
+            vec![format!("replaced_missing:{}", created.key_id)]
+        );
         let (seed, none) = resolve_seed(&get, &set, &record).unwrap();
         assert_eq!(seed_key_id(&seed), created.key_id);
         assert!(none.is_none());
@@ -912,7 +1038,65 @@ mod tests {
         // An install from before the record existed adopts the key it has.
         fs::remove_file(&record).unwrap();
         resolve_seed(&get, &set, &record).unwrap();
-        assert_eq!(read_key_record(&record).unwrap().key_id, created.key_id);
+        assert_eq!(
+            read_key_record(&record).unwrap().unwrap().key_id,
+            created.key_id
+        );
+
+        // The keychain holds a key nobody announced (restored keychain, a
+        // data dir from another machine). It is not signed with, and the
+        // record still names the announced one.
+        let announced = created.key_id.clone();
+        let mut other = [7u8; 32];
+        other[0] = 9;
+        let other_id = seed_key_id(&other);
+        *kc.borrow_mut() = Some(B64.encode(other));
+        let err = resolve_seed(&get, &set, &record).unwrap_err().to_string();
+        assert!(
+            err.contains(SIGNING_KEY_MISMATCH)
+                && err.contains(&announced)
+                && err.contains(&other_id),
+            "{err}"
+        );
+        assert_eq!(read_key_record(&record).unwrap().unwrap().key_id, announced);
+        let st = status_of(&get, &record).unwrap();
+        assert_eq!(st.state, "mismatch");
+        assert_eq!(st.recorded_key_id.as_deref(), Some(announced.as_str()));
+        // Accepting it needs the ledger line: a refused line changes nothing.
+        assert!(settle_signing_key(&get, &set, &record, &refuse).is_err());
+        assert_eq!(status_of(&get, &record).unwrap().state, "mismatch");
+        // With the line written, the key is adopted and names the one it follows.
+        let adopted = settle_signing_key(&get, &set, &record, &witness).unwrap();
+        assert_eq!(adopted.key_id, other_id);
+        assert_eq!(adopted.previous_key_id.as_deref(), Some(announced.as_str()));
+        assert_eq!(
+            lines.borrow().last().unwrap(),
+            &format!("adopted_keychain_key:{other_id}")
+        );
+        assert_eq!(status_of(&get, &record).unwrap().state, "ready");
+
+        // A new key whose ledger line fails says so, and names the key.
+        *kc.borrow_mut() = None;
+        let err = settle_signing_key(&get, &set, &record, &refuse)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOT recorded"), "{err}");
+        let unrecorded = seed_key_id(&decode_seed(kc.borrow().as_deref().unwrap()).unwrap());
+        assert!(err.contains(&unrecorded), "{err}");
+
+        // A record that exists but cannot be read is not "never had a key":
+        // with the keychain empty, nothing is minted. Its backup answers…
+        *kc.borrow_mut() = None;
+        fs::write(&record, "{garbage").unwrap();
+        let st = status_of(&get, &record).unwrap();
+        assert_eq!(st.state, "missing", "answered from the .bak");
+        assert!(resolve_seed(&get, &set, &record).is_err());
+        assert!(kc.borrow().is_none());
+        // …and without one it is an error, never a first use.
+        fs::remove_file(key_record_bak(&record)).unwrap();
+        assert!(status_of(&get, &record).is_err());
+        assert!(resolve_seed(&get, &set, &record).is_err());
+        assert!(kc.borrow().is_none(), "nothing was minted");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -753,7 +753,7 @@ Mapping from the Testigo ledger (the console's native chain):
 | verification_decision | decision | post_execution | success (accept) / escalated (evidence_requested) |
 | trust_decision | decision | pre_execution | success (trusted) / denied (declined) |
 | policy_set | decision | pre_execution | success (the approval policy in force; its hash rides on later approval_decision lines) |
-| signing_key_created | lifecycle (first key) / decision (the human replaced a key the keychain lost) | pre_execution | success (key ids only; `previousKeyId` names the key earlier packets carry) |
+| signing_key_created | lifecycle (first key) / decision (the human replaced a key the keychain lost, or accepted one the keychain holds that this install had not announced: `reason` says which) | pre_execution | success (key ids only; `previousKeyId` names the key earlier packets carry) |
 | pr_link | lifecycle | post_execution | success (the PR bound to the branch's commits, turns and verdicts) |
 | fanout_result | lifecycle | post_execution | success (N agents on the same prompt in twin worktrees: each one's diff, checks and verdict) |
 | fanout_decision | decision | post_execution | success (the human applied one candidate, or discarded all) |

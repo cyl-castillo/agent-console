@@ -342,8 +342,10 @@ export interface TestigoExportSummary {
 
 /// Whether this install can sign packets (mirrors the Rust SigningKeyStatus).
 /// `missing`: it signed before and the keychain no longer has that key.
+/// `mismatch`: the keychain holds `keyId`, but this install signed with
+/// `recordedKeyId`; nothing is signed until the human accepts the change.
 export interface SigningKeyStatus {
-  state: "ready" | "none" | "missing";
+  state: "ready" | "none" | "missing" | "mismatch";
   keyId?: string;
   /// The key this install last signed with, when it is not `keyId`.
   recordedKeyId?: string;
