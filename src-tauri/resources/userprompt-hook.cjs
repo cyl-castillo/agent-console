@@ -115,6 +115,11 @@ process.stdin.on("end", () => {
   const sid = input.session_id ?? input.sessionId;
   if (typeof sid === "string" && sid.length > 0) event.sessionId = sid;
 
+  // The permission mode the engine reports for this prompt (same rule as the
+  // native bridge: a short run of ASCII letters, or nothing).
+  const mode = input.permission_mode;
+  if (typeof mode === "string" && /^[A-Za-z]{1,32}$/.test(mode)) event.permissionMode = mode;
+
   // The PTY that launched this claude tags itself via AGENT_CONSOLE_TERM_ID.
   // Carrying it back lets the UI bind the claude session id to the exact
   // terminal that emitted the prompt — instead of guessing "whatever is

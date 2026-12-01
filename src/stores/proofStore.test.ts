@@ -144,7 +144,7 @@ describe("buildTimeline", () => {
         ts: 10,
         kind: "prompt",
         turnId: "T1",
-        payload: { prompt: "do it", skill: "deploy" },
+        payload: { prompt: "do it", skill: "deploy", permissionMode: "plan" },
       }),
       ev({
         seq: 2,
@@ -167,6 +167,7 @@ describe("buildTimeline", () => {
     const t1 = turns[0];
     expect(t1.prompt).toBe("do it");
     expect(t1.skill).toBe("deploy");
+    expect(t1.permissionMode).toBe("plan");
     expect(t1.approvals).toEqual([{ tool: "Bash", decision: "allow", reason: "ok" }]);
     expect(t1.toolResults).toBe(1);
     expect(t1.files).toEqual([{ status: "M", path: "a.ts" }]);

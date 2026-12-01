@@ -844,7 +844,10 @@ export const watchEvidence: ProofEvent[] = [
     kind: "prompt",
     termId: "sess-auth",
     actor: "human",
-    payload: { prompt: "Apply the discount before tax instead of after" },
+    payload: {
+      prompt: "Apply the discount before tax instead of after",
+      permissionMode: "acceptEdits",
+    },
     prevHash: "f".repeat(64),
     hash: "a".repeat(64),
   },

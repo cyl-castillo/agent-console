@@ -1101,6 +1101,10 @@ export interface HookUserPromptEvent {
   /// Frontend terminal-session id the prompt came from (from AGENT_CONSOLE_TERM_ID).
   /// When present, the claude session id is bound to exactly this terminal.
   termId?: string;
+  /// The permission mode the engine reported with this prompt (Claude:
+  /// `default`, `acceptEdits`, `plan`, `auto`…; Codex only `default` or
+  /// `bypassPermissions`; OpenCode never sends it).
+  permissionMode?: string;
 }
 
 export type FeedbackCategory = "bug" | "feature" | "ux" | "other";

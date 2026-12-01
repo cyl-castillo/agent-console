@@ -466,6 +466,13 @@ ProofEvent {
   caída = export falla (nunca packet silenciosamente sin lo pedido). El verificador declara
   el token (imprint ✓, genTime escaneado) y entrega el .tsr + comandos `openssl ts -verify`
   — sin fingir verificación CMS en el browser. E2E real contra freetsa en test `#[ignore]`.
+- **U3c-1 — Modo vigente en el prompt (aditivo)** 2026-12-01: el evento `prompt` lleva
+  `payload.permissionMode` cuando el engine lo informa en su hook `UserPromptSubmit`
+  (`permission_mode`). Es lo que el engine DICE, no algo que la consola fije ni haga cumplir.
+  Claude informa el modo real (`default`, `acceptEdits`, `plan`, `auto`…; fixtures reales de
+  2.1.333). Codex 0.172 solo emite `default` o `bypassPermissions`: no distingue su modo Plan
+  ni sus perfiles de permisos. OpenCode no lo informa y el campo queda ausente. Solo se acepta
+  una palabra de letras ASCII (≤ 32); cualquier otra cosa se descarta. Sin bump de formato.
 - **V2-E — Process context (spec v0.2, additive)** ✅ HECHO 2026-09-15 (working tree, sin
   commitear): `on_prompt` graba en el evento `prompt` los digests de los archivos de
   instrucciones presentes en el cwd al momento del prompt (`payload.context`, spec §1.7);
