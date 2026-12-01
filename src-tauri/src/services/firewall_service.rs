@@ -241,41 +241,122 @@ fn unsupported(reason: String) -> FirewallStatus {
     }
 }
 
+/// Symlinks one path may go through before the walk gives up (the kernel's
+/// own limit is 40).
+#[cfg(unix)]
+const MAX_SYMLINK_HOPS: usize = 40;
+
 /// Can anyone but `admin_uid` change `path` — by writing it, or by
 /// replacing it through a directory between it and `anchor`? Also rejects
 /// a symlink at `path` itself (its target is a second thing to trust).
+///
+/// The walk follows the path the way the kernel resolves it, one component
+/// at a time: a symlinked directory on the way is allowed (some distros
+/// link `/opt`), but the link must belong to the administrator and every
+/// directory that leads to the link *and* to its target is audited. The
+/// lexical parent of a link says nothing about who can replace what the
+/// link points at.
 #[cfg(unix)]
 fn ownership_problems(path: &Path, anchor: &Path, admin_uid: u32) -> Vec<String> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
     let mut out = Vec::new();
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
             out.push(format!("{} is a symlink", path.display()));
         }
         Ok(_) => {}
-        Err(e) => out.push(format!("{}: {e}", path.display())),
+        Err(e) => {
+            out.push(format!("{}: {e}", path.display()));
+            return out;
+        }
     }
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if let Ok(m) = std::fs::metadata(p) {
-            if m.uid() != admin_uid {
-                out.push(format!(
-                    "{} is owned by uid {}, not the administrator",
-                    p.display(),
-                    m.uid()
-                ));
+    // The resolved names are compared against the anchor, so resolve it too.
+    let anchor = std::fs::canonicalize(anchor).unwrap_or_else(|_| anchor.to_path_buf());
+    let audit = |p: &Path, m: &std::fs::Metadata, out: &mut Vec<String>| {
+        if !p.starts_with(&anchor) {
+            return;
+        }
+        if m.uid() != admin_uid {
+            out.push(format!(
+                "{} is owned by uid {}, not the administrator",
+                p.display(),
+                m.uid()
+            ));
+        }
+        // A symlink's own mode bits mean nothing; its owner and the
+        // directory that holds it do.
+        if !m.file_type().is_symlink() && m.mode() & 0o022 != 0 {
+            out.push(format!(
+                "{} is writable by its group or by everyone",
+                p.display()
+            ));
+        }
+    };
+
+    let parts = |p: &Path| -> Vec<Option<OsString>> {
+        // `None` = the root, `Some("..")` = up, `Some(name)` = down.
+        p.components()
+            .filter_map(|c| match c {
+                Component::RootDir => Some(None),
+                Component::ParentDir => Some(Some(OsString::from(".."))),
+                Component::Normal(n) => Some(Some(n.to_os_string())),
+                Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    };
+    let mut pending: VecDeque<Option<OsString>> = parts(path).into();
+    let mut cur = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        let name = match part {
+            None => {
+                cur = PathBuf::from("/");
+                if let Ok(m) = std::fs::symlink_metadata(&cur) {
+                    audit(&cur, &m, &mut out);
+                }
+                continue;
             }
-            if m.mode() & 0o022 != 0 {
-                out.push(format!(
-                    "{} is writable by its group or by everyone",
-                    p.display()
-                ));
+            Some(n) if n == ".." => {
+                cur.pop();
+                continue;
+            }
+            Some(n) => n,
+        };
+        let next = cur.join(&name);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(m) => m,
+            Err(e) => {
+                out.push(format!("{}: {e}", next.display()));
+                return out;
+            }
+        };
+        audit(&next, &meta, &mut out);
+        if !meta.file_type().is_symlink() {
+            cur = next;
+            continue;
+        }
+        hops += 1;
+        if hops > MAX_SYMLINK_HOPS {
+            out.push(format!("{} goes through too many symlinks", path.display()));
+            return out;
+        }
+        match std::fs::read_link(&next) {
+            // Relative targets resolve from the directory holding the link
+            // (`cur`); an absolute one restarts at the root.
+            Ok(target) => {
+                for p in parts(&target).into_iter().rev() {
+                    pending.push_front(p);
+                }
+            }
+            Err(e) => {
+                out.push(format!("{}: {e}", next.display()));
+                return out;
             }
         }
-        if p == anchor {
-            break;
-        }
-        cur = p.parent();
     }
     out
 }
@@ -582,6 +663,69 @@ mod tests {
         std::fs::remove_file(&dropin).unwrap();
         std::os::unix::fs::symlink(&real, &dropin).unwrap();
         assert_eq!(look(me).state, "unsafe");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The bridge reached through a symlinked directory: the directories on
+    /// the way to the link's *target* decide who can swap the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_is_audited_along_its_target() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = temp();
+        let me = std::fs::metadata(&root).unwrap().uid();
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&root, 0o755);
+        let dir = root.join("managed-settings.d");
+        let outside = root.join("outside");
+        let target = outside.join("target");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        for d in [&dir, &outside, &target] {
+            mode(d, 0o755);
+        }
+        let link = root.join("opt-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let dropin = dir.join(DROPIN_NAME);
+        let bridge = link.join("hook-bridge");
+        let bundled = root.join("bundled-bridge");
+        std::fs::write(&bundled, b"bridge v2").unwrap();
+        let expected = render(&settings());
+        std::fs::write(&dropin, &expected).unwrap();
+        mode(&dropin, 0o644);
+        std::fs::write(&bridge, b"bridge v2").unwrap();
+        mode(&bridge, 0o755);
+        let look = || inspect(&dropin, &bridge, &expected, Some(&bundled), &root, me);
+
+        // A linked directory is not a problem by itself (some distros link /opt).
+        let s = look();
+        assert_eq!(s.state, "enforced", "{:?}", s.problems);
+
+        // Anyone can rename `target` away and put their own in its place.
+        mode(&outside, 0o777);
+        let s = look();
+        assert_eq!(s.state, "unsafe", "{:?}", s.problems);
+        assert!(
+            s.problems.iter().any(|p| p.contains("outside")),
+            "{:?}",
+            s.problems
+        );
+        mode(&outside, 0o755);
+
+        // The link itself sits in a directory others can write: it can be
+        // pointed somewhere else.
+        let loose = root.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        mode(&loose, 0o777);
+        let link2 = loose.join("opt-link");
+        std::os::unix::fs::symlink(&target, &link2).unwrap();
+        let bridge2 = link2.join("hook-bridge");
+        let s = inspect(&dropin, &bridge2, &expected, Some(&bundled), &root, me);
+        assert_eq!(s.state, "unsafe", "{:?}", s.problems);
 
         let _ = std::fs::remove_dir_all(&root);
     }
