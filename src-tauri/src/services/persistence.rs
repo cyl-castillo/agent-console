@@ -131,8 +131,40 @@ fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_whitespace)
 }
 
+#[cfg(test)]
 fn parses_as_json(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
+}
+
+/// Marker inside the error a store returns for a file written by a newer
+/// build. Callers that recover from unreadable files (quarantine, start
+/// fresh) must not do so for this one: see `is_newer_schema`.
+pub const NEWER_SCHEMA: &str = "was written by a newer Agent Console";
+
+/// True when `e` is the "written by a newer build" refusal.
+pub fn is_newer_schema(e: &AppError) -> bool {
+    e.to_string().contains(NEWER_SCHEMA)
+}
+
+/// The top-level `schemaVersion` of a store file, without building the whole
+/// document. Absent in files written before stores were versioned: those
+/// are schema 1 by definition.
+fn schema_version_of(txt: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Peek {
+        #[serde(default, rename = "schemaVersion")]
+        schema_version: Option<u64>,
+    }
+    serde_json::from_str::<Peek>(txt).ok()?.schema_version
+}
+
+/// The store's own fields with `schemaVersion` written first.
+#[derive(serde::Serialize)]
+struct Stamped<'a, T: serde::Serialize> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(flatten)]
+    store: &'a T,
 }
 
 /// Load a JSON store that keeps a `.bak` of its last good state.
@@ -147,19 +179,45 @@ pub fn load_json_store<T: DeserializeOwned + Default>(
     path: &Path,
     bak: &Path,
     name: &str,
+    schema: Option<u32>,
 ) -> AppResult<T> {
     if !path.exists() {
         return Ok(T::default());
     }
     let txt = fs::read_to_string(path).map_err(|e| AppError::Other(format!("read {name}: {e}")))?;
-    let from_bak = || {
-        fs::read_to_string(bak)
+    // A file from a NEWER version may hold fields this build would drop on
+    // the next save. Refuse it — and do not fall back to the .bak, which
+    // would bring older data forward and then overwrite the newer file.
+    if let (Some(supported), Some(found)) = (schema, schema_version_of(&txt)) {
+        if found > u64::from(supported) {
+            return Err(AppError::Other(format!(
+                "{name} {NEWER_SCHEMA} (schema {found}, this build reads up to {supported}); \
+                 it was left untouched"
+            )));
+        }
+    }
+    // The same refusal holds for the backup: reading a newer `.bak` as this
+    // schema would drop its fields, and the saves that follow would then
+    // write the older projection over it.
+    let from_bak = || -> AppResult<Option<T>> {
+        let Some(b) = fs::read_to_string(bak)
             .ok()
             .filter(|b| !b.trim().is_empty())
-            .and_then(|b| serde_json::from_str::<T>(&b).ok())
+        else {
+            return Ok(None);
+        };
+        if let (Some(supported), Some(found)) = (schema, schema_version_of(&b)) {
+            if found > u64::from(supported) {
+                return Err(AppError::Other(format!(
+                    "{name}.bak {NEWER_SCHEMA} (schema {found}, this build reads up to \
+                     {supported}) and {name} itself is unreadable; both were left untouched"
+                )));
+            }
+        }
+        Ok(serde_json::from_str::<T>(&b).ok())
     };
     if txt.trim().is_empty() {
-        return Ok(match from_bak() {
+        return Ok(match from_bak()? {
             Some(file) => {
                 tracing::warn!("{name} was blank; recovered from its backup");
                 file
@@ -169,7 +227,7 @@ pub fn load_json_store<T: DeserializeOwned + Default>(
     }
     match serde_json::from_str::<T>(&txt) {
         Ok(file) => Ok(file),
-        Err(e) => match from_bak() {
+        Err(e) => match from_bak()? {
             Some(file) => {
                 tracing::warn!("{name} did not parse ({e}); recovered from its backup");
                 Ok(file)
@@ -180,19 +238,38 @@ pub fn load_json_store<T: DeserializeOwned + Default>(
 }
 
 /// Save a JSON store atomically, keeping the previous state as `.bak`.
+/// With `schema`, the file carries that number as its top-level
+/// `schemaVersion`.
 ///
 /// The `.bak` is the last resort of `load_json_store`, so it is only ever
-/// replaced by a main file that is itself good: a blank or unparseable main
-/// (the very thing the backup exists for) is never copied over it. No-op
-/// when nothing changed, so a periodic save does not rewrite the file.
-pub fn save_json_store(path: &Path, bak: &Path, tmp: &Path, json: &str) -> AppResult<()> {
+/// replaced by a main file that is itself good — one that reads as this
+/// store. A blank main, an unparseable one, or valid JSON of another shape
+/// (`null`, a field of the wrong type: exactly the files `load_json_store`
+/// answers from the backup) is never copied over it. No-op when nothing
+/// changed, so a periodic save does not rewrite the file.
+pub fn save_json_store<T: serde::Serialize + DeserializeOwned>(
+    path: &Path,
+    bak: &Path,
+    tmp: &Path,
+    name: &str,
+    schema: Option<u32>,
+    store: &T,
+) -> AppResult<()> {
+    let json = match schema {
+        Some(schema_version) => serde_json::to_string_pretty(&Stamped {
+            schema_version,
+            store,
+        }),
+        None => serde_json::to_string_pretty(store),
+    }
+    .map_err(|e| AppError::Other(format!("serialize {name}: {e}")))?;
     let current = fs::read(path).ok();
     if current.as_deref() == Some(json.as_bytes()) {
         return Ok(());
     }
     write_synced(tmp, json.as_bytes())?;
     if let Some(cur) = &current {
-        if !is_blank(cur) && parses_as_json(cur) {
+        if !is_blank(cur) && serde_json::from_slice::<T>(cur).is_ok() {
             let _ = fs::copy(path, bak);
         }
     }
@@ -274,23 +351,30 @@ mod tests {
         )
     }
 
-    fn store(items: &[&str]) -> String {
-        serde_json::to_string_pretty(&Store {
+    fn store(items: &[&str]) -> Store {
+        Store {
             items: items.iter().map(|s| s.to_string()).collect(),
-        })
-        .unwrap()
+        }
     }
 
     #[test]
     fn a_blank_main_file_is_recovered_from_the_backup_and_never_replaces_it() {
         let dir = scratch("blank");
         let (path, bak, tmp) = paths(&dir);
-        save_json_store(&path, &bak, &tmp, &store(&["one"])).unwrap();
-        save_json_store(&path, &bak, &tmp, &store(&["one", "two"])).unwrap();
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["one"])).unwrap();
+        save_json_store(
+            &path,
+            &bak,
+            &tmp,
+            "s.json",
+            Some(1),
+            &store(&["one", "two"]),
+        )
+        .unwrap();
         // A crash truncated the main file.
         fs::write(&path, "").unwrap();
 
-        let loaded: Store = load_json_store(&path, &bak, "s.json").unwrap();
+        let loaded: Store = load_json_store(&path, &bak, "s.json", Some(1)).unwrap();
         assert_eq!(
             loaded.items,
             vec!["one"],
@@ -298,10 +382,18 @@ mod tests {
         );
 
         // The next save must not push the blank file over the good backup.
-        save_json_store(&path, &bak, &tmp, &store(&["one", "three"])).unwrap();
+        save_json_store(
+            &path,
+            &bak,
+            &tmp,
+            "s.json",
+            Some(1),
+            &store(&["one", "three"]),
+        )
+        .unwrap();
         let kept: Store = serde_json::from_str(&fs::read_to_string(&bak).unwrap()).unwrap();
         assert_eq!(kept.items, vec!["one"], ".bak still holds the good state");
-        let now: Store = load_json_store(&path, &bak, "s.json").unwrap();
+        let now: Store = load_json_store(&path, &bak, "s.json", Some(1)).unwrap();
         assert_eq!(now.items, vec!["one", "three"]);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -310,13 +402,13 @@ mod tests {
     fn a_corrupt_main_file_never_replaces_the_backup_either() {
         let dir = scratch("corrupt");
         let (path, bak, tmp) = paths(&dir);
-        save_json_store(&path, &bak, &tmp, &store(&["a"])).unwrap();
-        save_json_store(&path, &bak, &tmp, &store(&["a", "b"])).unwrap();
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["a"])).unwrap();
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["a", "b"])).unwrap();
         fs::write(&path, "{ half a wri").unwrap();
 
-        let loaded: Store = load_json_store(&path, &bak, "s.json").unwrap();
+        let loaded: Store = load_json_store(&path, &bak, "s.json", Some(1)).unwrap();
         assert_eq!(loaded.items, vec!["a"]);
-        save_json_store(&path, &bak, &tmp, &store(&["a", "c"])).unwrap();
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["a", "c"])).unwrap();
         assert!(
             parses_as_json(&fs::read(&bak).unwrap()),
             ".bak is still good JSON"
@@ -330,19 +422,19 @@ mod tests {
         let (path, bak, _tmp) = paths(&dir);
         // Never written: empty store.
         assert_eq!(
-            load_json_store::<Store>(&path, &bak, "s.json").unwrap(),
+            load_json_store::<Store>(&path, &bak, "s.json", Some(1)).unwrap(),
             Store::default()
         );
         // Blank, no backup: empty store.
         fs::write(&path, "  \n").unwrap();
         assert_eq!(
-            load_json_store::<Store>(&path, &bak, "s.json").unwrap(),
+            load_json_store::<Store>(&path, &bak, "s.json", Some(1)).unwrap(),
             Store::default()
         );
         // Corrupt, no usable backup: an error, never a silent empty store.
         fs::write(&path, "{ nope").unwrap();
         fs::write(&bak, "also nope").unwrap();
-        assert!(load_json_store::<Store>(&path, &bak, "s.json").is_err());
+        assert!(load_json_store::<Store>(&path, &bak, "s.json", Some(1)).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -350,10 +442,10 @@ mod tests {
     fn saving_the_same_content_does_not_touch_the_file() {
         let dir = scratch("same");
         let (path, bak, tmp) = paths(&dir);
-        save_json_store(&path, &bak, &tmp, &store(&["x"])).unwrap();
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["x"])).unwrap();
         assert!(!bak.exists(), "first save has nothing to back up");
         let before = fs::metadata(&path).unwrap().modified().unwrap();
-        save_json_store(&path, &bak, &tmp, &store(&["x"])).unwrap();
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["x"])).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
         assert!(!bak.exists(), "an unchanged save makes no backup");
         assert!(!tmp.exists());
@@ -382,6 +474,87 @@ mod tests {
         assert!(write_atomic(&path, b"new").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"good");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_store_carries_its_schema_version_and_old_files_read_as_schema_one() {
+        let dir = scratch("schema");
+        let (path, bak, tmp) = paths(&dir);
+        // A file from before stores were versioned: no schemaVersion at all.
+        fs::write(&path, r#"{"items":["from 0.90"]}"#).unwrap();
+        let old: Store = load_json_store(&path, &bak, "s.json", Some(1)).unwrap();
+        assert_eq!(old.items, vec!["from 0.90"]);
+
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &old).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["schemaVersion"], 1);
+        assert_eq!(
+            raw["items"][0], "from 0.90",
+            "the store's own fields stay top-level"
+        );
+        let again: Store = load_json_store(&path, &bak, "s.json", Some(1)).unwrap();
+        assert_eq!(again, old);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_from_a_newer_build_is_refused_and_left_untouched() {
+        let dir = scratch("newer");
+        let (path, bak, tmp) = paths(&dir);
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["old"])).unwrap();
+        save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["old", "er"])).unwrap();
+        let newer = r#"{"schemaVersion":2,"items":["x"],"fieldThisBuildDoesNotKnow":true}"#;
+        fs::write(&path, newer).unwrap();
+
+        let err = load_json_store::<Store>(&path, &bak, "s.json", Some(1)).unwrap_err();
+        assert!(is_newer_schema(&err), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer, "not rewritten");
+        // An ordinary parse failure is NOT mistaken for a newer file.
+        fs::write(&path, "{ nope").unwrap();
+        fs::write(&bak, "nope").unwrap();
+        let plain = load_json_store::<Store>(&path, &bak, "s.json", Some(1)).unwrap_err();
+        assert!(!is_newer_schema(&plain));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_main_file_of_another_shape_never_replaces_the_backup() {
+        for wrong in ["null", r#"{"items":7}"#] {
+            let dir = scratch("shape");
+            let (path, bak, tmp) = paths(&dir);
+            save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["a"])).unwrap();
+            save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["a", "b"])).unwrap();
+            // Valid JSON, but not this store: load answers from the backup…
+            fs::write(&path, wrong).unwrap();
+            let loaded: Store = load_json_store(&path, &bak, "s.json", Some(1)).unwrap();
+            assert_eq!(loaded.items, vec!["a"], "{wrong}");
+            // …and the save that follows must not copy that file over it.
+            save_json_store(&path, &bak, &tmp, "s.json", Some(1), &loaded).unwrap();
+            let kept: Store = serde_json::from_str(&fs::read_to_string(&bak).unwrap()).unwrap();
+            assert_eq!(kept.items, vec!["a"], "{wrong}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_backup_from_a_newer_build_is_refused_when_the_main_file_is_damaged() {
+        let newer = r#"{"schemaVersion":2,"items":["x"],"fieldThisBuildDoesNotKnow":true}"#;
+        for damaged in ["", "{ half"] {
+            let dir = scratch("newer-bak");
+            let (path, bak, _tmp) = paths(&dir);
+            fs::write(&path, damaged).unwrap();
+            fs::write(&bak, newer).unwrap();
+            let err = load_json_store::<Store>(&path, &bak, "s.json", Some(1)).unwrap_err();
+            assert!(is_newer_schema(&err), "{damaged:?}: {err}");
+            assert_eq!(fs::read_to_string(&bak).unwrap(), newer, "backup untouched");
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                damaged,
+                "main untouched"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[cfg(unix)]
