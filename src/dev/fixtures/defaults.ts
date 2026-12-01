@@ -264,6 +264,7 @@ function ev(
   seq += 1;
   const hash = (seq * 2654435761).toString(16).padStart(8, "0").repeat(8).slice(0, 64);
   const e: ProofEvent = {
+    schemaVersion: 2,
     seq,
     ts,
     caseId: CASE,
