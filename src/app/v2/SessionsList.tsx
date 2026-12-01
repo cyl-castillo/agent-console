@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
-import { AgentModelChooser } from "../../components/SessionList";
+import { AgentModelChooser } from "../../components/AgentModelChooser";
 import { createSession } from "../../lib/createSession";
 import { copyText } from "../../lib/clipboard";
 import { useToastStore } from "../../stores/toastStore";

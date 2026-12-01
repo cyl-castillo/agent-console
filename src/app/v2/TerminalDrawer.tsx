@@ -1,7 +1,6 @@
 import { useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { Maximize2, Minimize2, PanelBottomClose, PanelBottomOpen } from "lucide-react";
 import { Terminal } from "../../components/Terminal";
-import { WorktreeBar } from "../../components/WorktreeBar";
 import { cn } from "@/lib/cn";
 import { DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
@@ -152,16 +151,25 @@ export function TerminalDrawer({
           </span>
         </Tooltip>
       </div>
-      <WorktreeBar />
       {activeStopped && activeTerminal && (
         <div className="flex items-center gap-3 px-3 py-2 font-sans text-small text-muted-foreground">
           <span>
-            “{activeTerminal.name}” exited. Resume relaunches its shell and agent with the saved
-            scrollback.
+            “{activeTerminal.name}” exited.
+            {chatCollapsed
+              ? " Resume relaunches its shell and agent with the saved scrollback."
+              : " Its scrollback comes back when you resume it above."}
           </span>
-          <Button size="sm" variant="primary" onClick={() => resume(activeTerminal.id)}>
-            Resume session
-          </Button>
+          {/* One Resume per screen: the conversation has it when it shows. */}
+          {chatCollapsed && (
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => resume(activeTerminal.id)}
+              data-testid="drawer-resume"
+            >
+              Resume session
+            </Button>
+          )}
         </div>
       )}
       <div className="terminals-stack" style={{ display: activeStopped ? "none" : undefined }}>
