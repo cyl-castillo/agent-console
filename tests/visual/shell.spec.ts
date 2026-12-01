@@ -555,6 +555,19 @@ test("U1: Ctrl+1/2/3 and the palette's tabs bring Sessions up from another desti
   await expect(shell).toHaveAttribute("data-destination", "sessions");
 });
 
+test("U1: on a narrow window the chooser is on screen however it was left", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await openV2(page, "app-v2--sessions");
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+t");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+  // Leave without cancelling it, then ask again from the Inbox.
+  await page.getByTestId("rail-inbox").click();
+  await page.getByRole("button", { name: "New session" }).first().click();
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+});
+
 test("U1: Ctrl+K puts the cursor in the prompt, from any destination", async ({ page }) => {
   await openV2(page, "app-v2--sessions");
   await page.getByTestId("rail-inbox").click();
