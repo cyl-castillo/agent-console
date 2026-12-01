@@ -777,6 +777,15 @@ export async function pickFolder(): Promise<string | null> {
   return result ?? null;
 }
 
+/// Open-file picker for the composer's "Attach": any files, several at once.
+/// Returns their absolute paths (empty when cancelled). Nothing is read or
+/// copied — the paths go into the prompt for the human to review and send.
+export async function pickAttachFiles(): Promise<string[]> {
+  const result = await openDialog({ multiple: true, directory: false });
+  if (!result) return [];
+  return Array.isArray(result) ? result : [result];
+}
+
 /// Save-file picker for an export archive. Defaults the name and `.acwork`
 /// extension; returns the chosen path or null if cancelled.
 export async function pickSaveFile(defaultName: string): Promise<string | null> {

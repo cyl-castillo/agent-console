@@ -1426,3 +1426,66 @@ test("U3: the draft belongs to the session it was written for", async ({ page })
   await page.getByTestId("session-sess-retry").click();
   await expect(prompt).toHaveValue("and this for the second");
 });
+
+test("U3: @ finds a project file and writes its quoted path; Enter picks, it does not send", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.evaluate(() => {
+    const w = window as unknown as { __termInputs: { data: string }[] };
+    w.__termInputs = [];
+    window.addEventListener("ac:term-input", (e) =>
+      w.__termInputs.push((e as CustomEvent<{ data: string }>).detail),
+    );
+  });
+  await page.getByTestId("session-sess-auth").click();
+  const prompt = page.getByLabel("Prompt for the agent");
+  await prompt.click();
+  await page.keyboard.type("look at @retry");
+  const list = page.getByTestId("composer-suggest");
+  await expect(list.getByRole("option")).toHaveCount(2);
+  await expect(list.getByRole("option").first()).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowDown");
+  await expect(list.getByRole("option").nth(1)).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  await expect(prompt).toHaveValue('look at "src/retry.ts" ');
+  await expect(list).toHaveCount(0);
+  // Nothing went to the terminal: Enter was for the list.
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __termInputs: unknown[] }).__termInputs.length,
+    ),
+  ).toBe(0);
+  // Esc closes the list and keeps what was typed.
+  await page.keyboard.type("@ap");
+  await expect(list).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(list).toHaveCount(0);
+  await expect(prompt).toHaveValue('look at "src/retry.ts" @ap');
+});
+
+test("U3: / lists the installed skills and commands for Claude, and says so for another engine", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.getByTestId("session-sess-auth").click();
+  const prompt = page.getByLabel("Prompt for the agent");
+  await prompt.click();
+  await page.keyboard.type("/rel");
+  await expect(page.getByTestId("composer-suggest").getByRole("option")).toContainText([
+    "/release-notes",
+  ]);
+  await page.keyboard.press("Tab");
+  await expect(prompt).toHaveValue("/release-notes ");
+  // A path is not a command.
+  await prompt.fill("");
+  await page.keyboard.type("open src/app");
+  await expect(page.getByTestId("composer-suggest")).toHaveCount(0);
+  // The Codex session: no list, and the reason on screen.
+  await page.getByTestId("session-sess-retry").click();
+  await prompt.click();
+  await page.keyboard.type("/");
+  await expect(page.getByTestId("composer-suggest-note")).toContainText("not listed here yet");
+  await expect(page.getByTestId("composer-attach")).toBeVisible();
+});
