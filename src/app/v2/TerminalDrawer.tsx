@@ -4,6 +4,7 @@ import { Terminal } from "../../components/Terminal";
 import { cn } from "@/lib/cn";
 import { DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
+import { useUIStore } from "../../stores/uiStore";
 import { Button } from "../../ui/Button";
 import { Kbd } from "../../ui/Kbd";
 import { Tooltip } from "../../ui/Tooltip";
@@ -35,6 +36,9 @@ export function TerminalDrawer({
   const toggleFocus = useShellStore((s) => s.toggleFocus);
   const chatCollapsed = useShellStore((s) => s.chatCollapsed || s.focus);
   const toggleChat = useShellStore((s) => s.toggleChat);
+  // The conversation carries its own Resume, but only its tab shows it: on
+  // Changes or Preview, or with the chat folded away, this drawer's is the one.
+  const conversationShown = useUIStore((s) => s.tab === "terminal") && !chatCollapsed;
   const setDrawerPct = useShellStore((s) => s.setDrawerPct);
   const activeId = useTerminalsStore((s) => s.activeId);
   const resume = useTerminalsStore((s) => s.resume);
@@ -155,12 +159,12 @@ export function TerminalDrawer({
         <div className="flex items-center gap-3 px-3 py-2 font-sans text-small text-muted-foreground">
           <span>
             “{activeTerminal.name}” exited.
-            {chatCollapsed
-              ? " Resume relaunches its shell and agent with the saved scrollback."
-              : " Its scrollback comes back when you resume it above."}
+            {conversationShown
+              ? " Its scrollback comes back when you resume it above."
+              : " Resume relaunches its shell and agent with the saved scrollback."}
           </span>
           {/* One Resume per screen: the conversation has it when it shows. */}
-          {chatCollapsed && (
+          {!conversationShown && (
             <Button
               size="sm"
               variant="primary"

@@ -768,6 +768,11 @@ test("F4: the composer on a stopped session resumes it and the prompt goes out w
   await expect(page.getByTestId("drawer-resume")).toBeVisible();
   await page.getByTestId("toggle-focus").click();
   await expect(page.getByTestId("drawer-resume")).toHaveCount(0);
+  // On Changes the conversation's banner is not on screen: the drawer's is.
+  await page.getByRole("tab", { name: /Changes/ }).click();
+  await expect(page.getByTestId("drawer-resume")).toBeVisible();
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  await expect(page.getByTestId("drawer-resume")).toHaveCount(0);
   const prompt = page.getByLabel("Prompt for the agent");
   await expect(prompt).toHaveAttribute("placeholder", /resumes the session/);
   await prompt.fill("Pick up where we left off");
