@@ -207,8 +207,11 @@ export const ipc = {
       "semantic_reindex",
       { projectRoot },
     ),
-  paletteIndexFiles: (limit?: number) =>
-    invoke<string[]>("palette_index_files", { limit: limit ?? null }),
+  /// Files under the project root, or under `root` when given: a checkout the
+  /// backend already allows reading (a worktree of this project, a linked
+  /// folder). Paths come back relative to that root.
+  paletteIndexFiles: (limit?: number, root?: string) =>
+    invoke<string[]>("palette_index_files", { limit: limit ?? null, root: root ?? null }),
 
   // Returns the "pre-restore" snapshot sha (a backup of the tree taken right
   // before the destructive restore), or null if the repo couldn't be snapshotted.
@@ -775,6 +778,15 @@ export async function pickFolder(): Promise<string | null> {
   const result = await openDialog({ directory: true, multiple: false });
   if (Array.isArray(result)) return result[0] ?? null;
   return result ?? null;
+}
+
+/// Open-file picker for the composer's "Attach": any files, several at once.
+/// Returns their absolute paths (empty when cancelled). Nothing is read or
+/// copied — the paths go into the prompt for the human to review and send.
+export async function pickAttachFiles(): Promise<string[]> {
+  const result = await openDialog({ multiple: true, directory: false });
+  if (!result) return [];
+  return Array.isArray(result) ? result : [result];
 }
 
 /// Save-file picker for an export archive. Defaults the name and `.acwork`

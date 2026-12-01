@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { ArrowDown, Clock, MessageSquare, Square, TerminalSquare, X } from "lucide-react";
+import {
+  ArrowDown,
+  Clock,
+  MessageSquare,
+  Paperclip,
+  Square,
+  TerminalSquare,
+  X,
+} from "lucide-react";
 import { typeIntoActiveSession } from "../../../lib/termInput";
 import { cn } from "@/lib/cn";
 import type { TermInputDetail } from "../../../components/Terminal";
 import { useChangesStore } from "../../../stores/changesStore";
-import { ipc } from "../../../ipc/tauri";
+import { ipc, pickAttachFiles } from "../../../ipc/tauri";
 import { useBudgetStore } from "../../../stores/budgetStore";
 import { useSessionStore } from "../../../stores/sessionStore";
 import { useTerminalsStore } from "../../../stores/terminalsStore";
@@ -30,6 +38,8 @@ import { useTranscriptWatch } from "./useTranscriptWatch";
 import { saidText, streamFor } from "./stream";
 import { draftWithDropped } from "./dropPaths";
 import { SessionCards } from "./SessionCards";
+import { ComposerSuggest } from "./ComposerSuggest";
+import { useComposerSuggest } from "./useComposerSuggest";
 import { useApprovalStore } from "../../../stores/approvalStore";
 import { useHooksHealthStore } from "../../../stores/hooksHealthStore";
 import { isBooting, signalsFor, useTermSignalsStore } from "../../../stores/termSignalsStore";
@@ -334,6 +344,45 @@ export function ConversationView() {
   // period when nothing witnesses it (hooks off). Sending the queue is the
   // drain's job (lib/promptQueueDrain.ts), for this session and the others.
   const queueHeld = holdsQueue(pending, now);
+  // U3b: `@` finds a project file, `/` an installed skill or command.
+  const projectRoot = useSessionStore((s) => s.project?.root ?? null);
+  const suggest = useComposerSuggest({ draft, setDraft, box: draftRef, session, projectRoot });
+  // Attach: the same quoted paths a drop writes, from a file dialog or from an
+  // image on the clipboard (saved to a temp file, as the terminal's paste does).
+  // Both wait (a dialog, a file being written): what comes back goes to the
+  // session it was asked for, not to whichever one is on screen by then.
+  const appendTo = (key: string, paths: string[]) => {
+    const store = usePromptQueueStore.getState();
+    store.setDraft(key, draftWithDropped(store.drafts[key] ?? "", paths));
+  };
+  const attach = async () => {
+    const key = sessionKey;
+    try {
+      const paths = await pickAttachFiles();
+      if (paths.length > 0) appendTo(key, paths);
+    } catch (e) {
+      showToast(`Couldn't open the file dialog: ${String(e)}`, "error");
+    }
+    draftRef.current?.focus();
+  };
+  const pasteImage = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    // Text wins, like a native field: only an image-only clipboard is ours.
+    if (dt.getData("text/plain")) return;
+    const file = Array.from(dt.items)
+      .find((it) => it.type.startsWith("image/"))
+      ?.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    const subtype = file.type.split("/")[1] ?? "png";
+    const ext = subtype === "jpeg" ? "jpg" : subtype;
+    const key = sessionKey;
+    file
+      .arrayBuffer()
+      .then((buf) => ipc.termSavePasteImage(new Uint8Array(buf), ext))
+      .then((path) => appendTo(key, [path]))
+      .catch((err) => showToast(`Couldn't attach the image: ${String(err)}`, "error"));
+  };
   const interrupt = () => {
     if (!session) return;
     const detail: TermInputDetail = { sessionId: session.id, data: "\x1b" };
@@ -548,9 +597,23 @@ export function ConversationView() {
         }}
         data-testid="composer"
       >
+        {suggest.open && suggest.trigger && (
+          <ComposerSuggest
+            id={suggest.listId}
+            trigger={suggest.trigger}
+            items={suggest.items}
+            index={suggest.index}
+            note={suggest.note}
+            onPick={suggest.pick}
+            onHover={suggest.setIndex}
+          />
+        )}
         <Textarea
           ref={draftRef}
           aria-label="Prompt for the agent"
+          aria-autocomplete="list"
+          aria-controls={suggest.open && suggest.items.length > 0 ? suggest.listId : undefined}
+          aria-activedescendant={suggest.activeId}
           disabled={budgetPaused}
           placeholder={
             budgetPaused
@@ -562,9 +625,15 @@ export function ConversationView() {
                   : "Tell the agent what to do next…"
           }
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            suggest.onCaret(e.target.selectionStart);
+          }}
+          onSelect={(e) => suggest.onCaret(e.currentTarget.selectionStart)}
+          onPaste={pasteImage}
           rows={2}
           onKeyDown={(e) => {
+            if (suggest.onKeyDown(e)) return;
             if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
             // Enter sends, like the terminal it stands in for. Ctrl/Cmd+Enter
             // queues for later (sent when the turn ends). Shift/Alt+Enter
@@ -618,6 +687,15 @@ export function ConversationView() {
               active={drawerOpen}
               onClick={toggleDrawer}
               data-testid="toggle-drawer"
+            />
+          </Tooltip>
+          <Tooltip content="Attach files — their paths go into the prompt. Type @ to find a project file, / for a skill or command">
+            <IconButton
+              label="Attach files"
+              icon={<Paperclip size={16} />}
+              onClick={() => void attach()}
+              disabled={budgetPaused}
+              data-testid="composer-attach"
             />
           </Tooltip>
           {liveTurn && (
