@@ -1620,6 +1620,8 @@ mod tests {
                 agent_session_id: None,
                 name_suggested: None,
                 model: None,
+                mode: None,
+                effort: None,
                 worktree: None,
                 agent_id: None,
                 runs_in: None,

@@ -629,6 +629,8 @@ mod tests {
             agent_session_id: Some("resume-handle-xyz".into()),
             name_suggested: Some(true),
             model: Some("opus".into()),
+            mode: None,
+            effort: None,
             worktree: None,
             agent_id: None,
             runs_in: None,

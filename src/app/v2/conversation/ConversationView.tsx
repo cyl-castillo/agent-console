@@ -39,6 +39,7 @@ import { saidText, streamFor } from "./stream";
 import { draftWithDropped } from "./dropPaths";
 import { SessionCards } from "./SessionCards";
 import { ComposerSuggest } from "./ComposerSuggest";
+import { ComposerSettings } from "./ComposerSettings";
 import { useComposerSuggest } from "./useComposerSuggest";
 import { useApprovalStore } from "../../../stores/approvalStore";
 import { useHooksHealthStore } from "../../../stores/hooksHealthStore";
@@ -346,6 +347,13 @@ export function ConversationView() {
   const queueHeld = holdsQueue(pending, now);
   // U3b: `@` finds a project file, `/` an installed skill or command.
   const projectRoot = useSessionStore((s) => s.project?.root ?? null);
+  // U3c: what the engine said its mode was on the latest witnessed prompt.
+  const lastTurn = turns[turns.length - 1];
+  const lastReportedMode = useMemo(
+    () =>
+      lastTurn?.permissionMode ? { mode: lastTurn.permissionMode, ts: lastTurn.ts } : undefined,
+    [lastTurn?.permissionMode, lastTurn?.ts],
+  );
   const suggest = useComposerSuggest({ draft, setDraft, box: draftRef, session, projectRoot });
   // Attach: the same quoted paths a drop writes, from a file dialog or from an
   // image on the clipboard (saved to a temp file, as the terminal's paste does).
@@ -698,6 +706,14 @@ export function ConversationView() {
               data-testid="composer-attach"
             />
           </Tooltip>
+          {session && (
+            <ComposerSettings
+              session={session}
+              projectRoot={projectRoot}
+              lastReportedMode={lastReportedMode}
+              turnRunning={liveTurn}
+            />
+          )}
           {liveTurn && (
             <Button
               size="sm"
