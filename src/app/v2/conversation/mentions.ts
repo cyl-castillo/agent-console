@@ -39,10 +39,9 @@ export interface Suggestion {
 
 export const SUGGESTION_LIMIT = 8;
 
-/// Project files for an `@` query, best first. `prefix` is put in front of
-/// the relative path when the session does not run in the project's own tree
-/// (a linked folder): the agent then gets a path it can open from where it is.
-export function fileSuggestions(files: string[], query: string, prefix = ""): Suggestion[] {
+/// Files of the session's checkout for an `@` query, best first. The paths are
+/// relative to that checkout, which is where the agent runs.
+export function fileSuggestions(files: string[], query: string): Suggestion[] {
   const scored: { path: string; score: number }[] = [];
   for (const path of files) {
     const score = query ? scoreFile(query, path) : 0;
@@ -55,7 +54,7 @@ export function fileSuggestions(files: string[], query: string, prefix = ""): Su
     hint: path,
     // Quoted, exactly as a dropped file: the form every agent CLI reads as
     // "this file", with no engine-specific mention syntax to get wrong.
-    insert: `${quotePath(prefix + path)} `,
+    insert: `${quotePath(path)} `,
   }));
 }
 
@@ -97,6 +96,8 @@ export function applySuggestion(
   insert: string,
 ): { text: string; caret: number } {
   const head = text.slice(0, trigger.start);
-  const tail = text.slice(caret).replace(/^\s+/, "");
+  // The insert ends in a space: drop only the spaces that would double it.
+  // A line break after the token is the draft's own structure and stays.
+  const tail = text.slice(caret).replace(/^[ \t]+/, "");
   return { text: `${head}${insert}${tail}`, caret: head.length + insert.length };
 }

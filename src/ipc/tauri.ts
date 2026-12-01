@@ -207,8 +207,11 @@ export const ipc = {
       "semantic_reindex",
       { projectRoot },
     ),
-  paletteIndexFiles: (limit?: number) =>
-    invoke<string[]>("palette_index_files", { limit: limit ?? null }),
+  /// Files under the project root, or under `root` when given: a checkout the
+  /// backend already allows reading (a worktree of this project, a linked
+  /// folder). Paths come back relative to that root.
+  paletteIndexFiles: (limit?: number, root?: string) =>
+    invoke<string[]>("palette_index_files", { limit: limit ?? null, root: root ?? null }),
 
   // Returns the "pre-restore" snapshot sha (a backup of the tree taken right
   // before the destructive restore), or null if the repo couldn't be snapshotted.

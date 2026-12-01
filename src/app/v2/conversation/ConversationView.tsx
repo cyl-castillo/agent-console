@@ -349,10 +349,17 @@ export function ConversationView() {
   const suggest = useComposerSuggest({ draft, setDraft, box: draftRef, session, projectRoot });
   // Attach: the same quoted paths a drop writes, from a file dialog or from an
   // image on the clipboard (saved to a temp file, as the terminal's paste does).
+  // Both wait (a dialog, a file being written): what comes back goes to the
+  // session it was asked for, not to whichever one is on screen by then.
+  const appendTo = (key: string, paths: string[]) => {
+    const store = usePromptQueueStore.getState();
+    store.setDraft(key, draftWithDropped(store.drafts[key] ?? "", paths));
+  };
   const attach = async () => {
+    const key = sessionKey;
     try {
       const paths = await pickAttachFiles();
-      if (paths.length > 0) setDraft((d) => draftWithDropped(d, paths));
+      if (paths.length > 0) appendTo(key, paths);
     } catch (e) {
       showToast(`Couldn't open the file dialog: ${String(e)}`, "error");
     }
@@ -369,10 +376,11 @@ export function ConversationView() {
     e.preventDefault();
     const subtype = file.type.split("/")[1] ?? "png";
     const ext = subtype === "jpeg" ? "jpg" : subtype;
+    const key = sessionKey;
     file
       .arrayBuffer()
       .then((buf) => ipc.termSavePasteImage(new Uint8Array(buf), ext))
-      .then((path) => setDraft((d) => draftWithDropped(d, [path])))
+      .then((path) => appendTo(key, [path]))
       .catch((err) => showToast(`Couldn't attach the image: ${String(err)}`, "error"));
   };
   const interrupt = () => {

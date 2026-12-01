@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useState, type KeyboardEvent, type RefObject } from "react";
 import { DEFAULT_AGENT, profileFor } from "../../../agents/profiles";
-import { samePath } from "../../../lib/sessionCheckout";
-import { usePaletteStore } from "../../../stores/paletteStore";
+import { checkoutFiles } from "../../../lib/checkoutFiles";
+import { sessionCheckout } from "../../../lib/sessionCheckout";
 import { useSkillsStore } from "../../../stores/skillsStore";
 import type { TerminalSession } from "../../../stores/terminalsStore";
 import {
@@ -13,7 +13,9 @@ import {
   type Trigger,
 } from "./mentions";
 
-/// `@` finds a project file, `/` an installed skill or command. Arrows move,
+const EMPTY_FILES: string[] = [];
+
+/// `@` finds a file of the session's checkout, `/` an installed skill or command. Arrows move,
 /// Enter or Tab pick, Esc closes and leaves what was typed.
 export function useComposerSuggest({
   draft,
@@ -33,8 +35,13 @@ export function useComposerSuggest({
   const [index, setIndex] = useState(0);
   // Esc closes the list for the token it was opened on, not for the next one.
   const [dismissed, setDismissed] = useState<string | null>(null);
-  const files = usePaletteStore((s) => s.files);
-  const filesLoading = usePaletteStore((s) => s.filesLoading);
+  // The files of the checkout the session runs in (its worktree, a linked
+  // folder, or the project): what `@` offers must exist where the agent is.
+  const checkout = session && projectRoot ? sessionCheckout(session, projectRoot) : null;
+  const [listing, setListing] = useState<{ root: string | null; files: string[] } | null>(null);
+  const [filesError, setFilesError] = useState(false);
+  const files = listing && listing.root === checkout ? listing.files : EMPTY_FILES;
+  const filesLoading = !filesError && (!listing || listing.root !== checkout);
   const installed = useSkillsStore((s) => s.installed);
 
   const found = triggerAt(draft, Math.min(caret, draft.length));
@@ -42,10 +49,21 @@ export function useComposerSuggest({
   const trigger: Trigger | null = found && key !== dismissed ? found : null;
   const agent = session?.agent ?? DEFAULT_AGENT;
 
+  const wantsFiles = trigger?.kind === "file" && !!projectRoot;
+  const tokenStart = trigger?.start;
   useEffect(() => {
-    if (trigger?.kind === "file" && projectRoot)
-      void usePaletteStore.getState().ensureIndex(projectRoot);
-  }, [trigger?.kind, projectRoot]);
+    if (!wantsFiles) return;
+    let stale = false;
+    setFilesError(false);
+    // Asked again for every new `@` token; the listing itself is cached briefly.
+    checkoutFiles(checkout).then(
+      (list) => !stale && setListing({ root: checkout, files: list }),
+      () => !stale && setFilesError(true),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [wantsFiles, tokenStart, checkout]);
   useEffect(() => {
     if (key === null) setDismissed(null);
   }, [key]);
@@ -62,12 +80,8 @@ export function useComposerSuggest({
     if (trigger.kind === "command") {
       return agent === "claude" ? commandSuggestions(installed, trigger.query) : [];
     }
-    // The index is of the project's tree. A worktree session has the same
-    // tree; a linked folder does not, so it gets the absolute path.
-    const elsewhere =
-      !!session && !!projectRoot && !session.worktree && !samePath(session.cwd, projectRoot);
-    return fileSuggestions(files, trigger.query, elsewhere ? `${projectRoot}/` : "");
-  }, [trigger, agent, installed, files, session, projectRoot]);
+    return fileSuggestions(files, trigger.query);
+  }, [trigger, agent, installed, files]);
 
   const note = !trigger
     ? null
@@ -76,9 +90,11 @@ export function useComposerSuggest({
       : items.length > 0
         ? null
         : trigger.kind === "file"
-          ? filesLoading
-            ? "Indexing the project's files…"
-            : "No file matches."
+          ? filesError
+            ? "Couldn't list this session's files."
+            : filesLoading
+              ? "Listing this session's files…"
+              : "No file matches."
           : "No installed skill or command matches.";
 
   const active = Math.min(index, Math.max(0, items.length - 1));

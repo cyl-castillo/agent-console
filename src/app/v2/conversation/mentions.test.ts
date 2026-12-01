@@ -63,11 +63,7 @@ describe("what the lists offer", () => {
     expect(fileSuggestions(many, "f")).toHaveLength(SUGGESTION_LIMIT);
   });
 
-  it("a session outside the project's tree gets a path it can open", () => {
-    expect(fileSuggestions(files, "api", "/home/me/proj/")[0].insert).toBe(
-      '"/home/me/proj/src/api.ts" ',
-    );
-    // A double quote in the name switches to single quotes, as a drop does.
+  it("a double quote in the name switches to single quotes, as a drop does", () => {
     expect(fileSuggestions(files, "odd")[0].insert).toBe(`'odd "name".md' `);
   });
 
@@ -95,6 +91,14 @@ describe("picking a suggestion", () => {
       text: 'fix "src/retry.ts" please',
       caret: 19,
     });
+  });
+
+  it("keeps the lines that follow the token as they were", () => {
+    const text = "look at @ret\n  then run the tests";
+    const t = triggerAt(text, 12)!;
+    expect(applySuggestion(text, t, 12, '"src/retry.ts" ').text).toBe(
+      'look at "src/retry.ts" \n  then run the tests',
+    );
   });
 
   it("at the end of the draft the caret is where typing continues", () => {

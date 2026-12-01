@@ -37,7 +37,7 @@ export function ComposerSuggest({
     <ul
       id={id}
       role="listbox"
-      aria-label={trigger.kind === "file" ? "Project files" : "Skills and commands"}
+      aria-label={trigger.kind === "file" ? "Files of this session" : "Skills and commands"}
       className="m-0 flex max-h-56 list-none flex-col overflow-auto rounded-2 border border-border bg-surface-2 p-1"
       data-testid="composer-suggest"
     >
