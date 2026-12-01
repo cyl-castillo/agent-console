@@ -114,6 +114,20 @@ ProofEvent {
   calcado de `activity_service.rs` (atomic, crash-safe) pero **sin trim** (retención = valor).
 - Anclaje barato: head hash publicado como `refs/agent-console/proof-head` y como trailer en
   commits del agente.
+- **Digests sin sal en los payloads** (qué cubre cada uno):
+  - `approval_request.input.sha256` / `bytes` (sólo cuando el input supera 4 KB y queda como
+    `{truncated, preview, sha256, bytes}`): SHA-256 y largo del JSON compacto del input **ya
+    redactado** — cuerpos de archivo reemplazados por su digest y secretos enmascarados, la misma
+    forma que el ledger habría guardado si entraba. Quien tiene el input real aplica las mismas
+    reglas y hashea el resultado. No es el hash del input tal como lo mandó el hook.
+  - `tool_result.commandSha256` (sólo con `commandTruncated`) y `tool_result.outputSha256`:
+    SHA-256 del texto **sin redactar** (la línea de comando completa, la salida completa),
+    calculado en el hook, que no tiene reglas de redacción. **Limitación conocida:** el digest no
+    revela el texto, pero quien ya conoce todos los demás bytes puede probar candidatos contra él
+    cuando el secreto es de baja entropía (un password corto, un PIN); un token aleatorio largo no
+    queda expuesto. Lo mismo vale para el `sha256` de un cuerpo de archivo
+    (`{sha256, bytes, redacted: "file body"}`). Queda como follow-up (digest con clave o sobre la
+    forma redactada).
 
 ### Cambios concretos sobre lo existente
 1. `hooks_service.rs::respond()` — dejar de borrar req/res de approvals; emitir
