@@ -222,8 +222,11 @@ static ENV_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\.env\.(example|sample|template|dist)$").expect("static regex")
 });
 
+/// Windows separators are folded to `/` first: `C:\Users\u\.ssh\id_rsa` is
+/// the same secret as its POSIX spelling.
 fn secret_path(path: &str) -> bool {
-    SECRET_PATH.is_match(path) && !ENV_TEMPLATE.is_match(path)
+    let path = path.replace('\\', "/");
+    SECRET_PATH.is_match(&path) && !ENV_TEMPLATE.is_match(&path)
 }
 
 /// The first argument of a shell command that names a credential path.
@@ -1415,6 +1418,35 @@ mod tests {
         );
         assert_eq!(
             tier_for("Read", &json!({"file_path": "src/main.rs"}), None).0,
+            "medium"
+        );
+        // Windows separators name the same secrets.
+        for p in [
+            r"C:\Users\u\.ssh\id_rsa",
+            r"C:\Users\u\proj\.env",
+            r"C:\Users\u\.aws\credentials",
+        ] {
+            assert_eq!(
+                tier_for("Read", &json!({ "file_path": p }), None).0,
+                "high",
+                "{p}"
+            );
+        }
+        for c in [
+            r"cat 'C:\Users\u\.aws\credentials'",
+            r"type C:\Users\u\proj\.env",
+        ] {
+            let (t, label, _) = tier(c);
+            assert_eq!(t, "high", "{c}");
+            assert_eq!(label, "Reads or touches secrets", "{c}");
+        }
+        assert_eq!(
+            tier_for(
+                "Read",
+                &json!({"file_path": r"C:\Users\u\proj\.env.example"}),
+                None
+            )
+            .0,
             "medium"
         );
         // A destructive command keeps its own reason.

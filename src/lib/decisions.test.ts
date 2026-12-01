@@ -104,6 +104,20 @@ describe("tierFor", () => {
     expect(tierFor(req("Read", { file_path: "/home/u/proj/.env" })).tier).toBe("high");
     expect(tierFor(req("Grep", { pattern: "x", path: ".aws" })).tier).toBe("high");
     expect(tierFor(req("Read", { file_path: "src/main.rs" })).tier).toBe("low");
+    // Windows separators name the same secrets.
+    for (const p of [
+      "C:\\Users\\u\\.ssh\\id_rsa",
+      "C:\\Users\\u\\proj\\.env",
+      "C:\\Users\\u\\.aws\\credentials",
+    ])
+      expect(tierFor(req("Read", { file_path: p })).tier, p).toBe("high");
+    for (const c of ["cat 'C:\\Users\\u\\.aws\\credentials'", "type C:\\Users\\u\\proj\\.env"]) {
+      expect(tier(c).tier, c).toBe("high");
+      expect(tier(c).label, c).toBe("Reads or touches secrets");
+    }
+    expect(tierFor(req("Read", { file_path: "C:\\Users\\u\\proj\\.env.example" })).tier).toBe(
+      "low",
+    );
     expect(tier("rm -rf ~/.ssh").label).toBe("Irreversible");
   });
 

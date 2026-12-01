@@ -75,8 +75,11 @@ const SECRET_PATH =
   /(^|\/)(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.npmrc|\.netrc|\.git-credentials|\.env(\.[^/]+)?)(\/|$)|(^|\/)\.(claude|codex)\/[^/]*(credentials|auth)[^/]*$|\.(pem|key|p12|pfx)$/i;
 const ENV_TEMPLATE = /\.env\.(example|sample|template|dist)$/i;
 
+/// Windows separators are folded to `/` first: `C:\Users\u\.ssh\id_rsa` is
+/// the same secret as its POSIX spelling.
 function isSecretPath(path: string): boolean {
-  return SECRET_PATH.test(path) && !ENV_TEMPLATE.test(path);
+  const p = path.replace(/\\/g, "/");
+  return SECRET_PATH.test(p) && !ENV_TEMPLATE.test(p);
 }
 
 /// The first argument of a shell command that names a credential path.
