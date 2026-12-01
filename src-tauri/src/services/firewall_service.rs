@@ -18,6 +18,14 @@
 //!   agent's shell cannot write outside the project or reach loopback, which
 //!   is what keeps it away from the answer files and the pickup endpoint.
 //!
+//! What the status can and cannot say: `enforced` means the drop-in is
+//! installed, intact, owned by the administrator, and not overridden by a
+//! drop-in that sorts after it. It does *not* prove Claude Code applies it:
+//! Claude Code uses one managed source, and a higher-priority one
+//! (server-managed settings, or a policy delivered by MDM) makes it ignore
+//! the file tier altogether. Neither is visible from disk here, so the
+//! status says so and points at Claude Code's own `/status`.
+//!
 //! This module only *describes* that drop-in and *inspects* what is on
 //! disk. It never elevates and never writes outside the user's home:
 //! installing takes the administrator's password and is the user's own
@@ -189,7 +197,11 @@ pub struct FirewallStatus {
     /// `unsafe` = files are there but someone other than the administrator
     /// can change them (or Claude Code cannot read them, which makes it
     /// start without the policy). `drifted` = safe to trust, but not what
-    /// this version of the console would install.
+    /// this version of the console would install, or a drop-in that sorts
+    /// after it sets one of the locks to something else (or cannot be
+    /// read). `enforced` = installed and intact on disk; whether Claude
+    /// Code applies the file tier at all (no server-managed or MDM source
+    /// above it) is not checked — the Claude note says how to confirm.
     pub state: String,
     /// Why, in sentences a person can act on. Empty when `enforced` or `off`.
     pub problems: Vec<String>,
@@ -205,13 +217,113 @@ pub struct FirewallStatus {
     pub engines: Vec<EngineCoverage>,
 }
 
+/// Said when the drop-in checks out. Only what was verified, and where to
+/// verify the rest.
+const CLAUDE_INTACT_NOTE: &str = "The managed-settings drop-in is installed and intact. Claude Code applies it unless a higher-priority managed source (server-managed settings or MDM) exists; run /status in Claude Code to confirm which one is in use.";
+
+/// The single values the drop-in locks, as JSON pointers. A drop-in that
+/// sorts later replaces a scalar (arrays such as deny rules and hooks are
+/// merged, not replaced), so these are what a later file can undo.
+const LOCKS: &[&str] = &[
+    "/allowManagedHooksOnly",
+    "/allowManagedPermissionRulesOnly",
+    "/permissions/disableBypassPermissionsMode",
+    "/sandbox/enabled",
+    "/sandbox/allowUnsandboxedCommands",
+    "/sandbox/failIfUnavailable",
+];
+
+/// Drop-ins in the same directory that sort after ours and undo one of the
+/// [`LOCKS`], or that cannot be read or parsed (then what they set is
+/// unknown, which is not "nothing").
+fn later_dropin_problems(dropin: &Path, expected: &str) -> Vec<String> {
+    let (Some(dir), Some(own)) = (dropin.parent(), dropin.file_name()) else {
+        return Vec::new();
+    };
+    let own = own.to_string_lossy().to_string();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            return vec![format!(
+                "{}: {e}: cannot tell whether another drop-in overrides this one",
+                dir.display()
+            )]
+        }
+    };
+    let mut later: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.ends_with(".json") && name > own {
+                    later.push(name);
+                }
+            }
+            Err(e) => out.push(format!(
+                "{}: {e}: cannot tell whether another drop-in overrides this one",
+                dir.display()
+            )),
+        }
+    }
+    later.sort();
+    let ours: Value = serde_json::from_str(expected).unwrap_or(Value::Null);
+    for name in later {
+        let path = dir.join(&name);
+        let theirs: Value = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    out.push(format!(
+                        "{name} sorts after {own} and is not valid JSON ({e}): what it overrides is unknown"
+                    ));
+                    continue;
+                }
+            },
+            Err(e) => {
+                out.push(format!(
+                    "{name} sorts after {own} and cannot be read ({e}): what it overrides is unknown"
+                ));
+                continue;
+            }
+        };
+        if !theirs.is_object() {
+            out.push(format!(
+                "{name} sorts after {own} and is not a JSON object: what it overrides is unknown"
+            ));
+            continue;
+        }
+        // A parent replaced by something that is not an object takes every
+        // lock under it along.
+        for parent in ["permissions", "sandbox"] {
+            if theirs.get(parent).is_some_and(|v| !v.is_object()) {
+                out.push(format!(
+                    "{name} sorts after {own} and replaces `{parent}` with something that is not an object"
+                ));
+            }
+        }
+        for lock in LOCKS {
+            let Some(value) = theirs.pointer(lock) else {
+                continue;
+            };
+            if Some(value) != ours.pointer(lock) {
+                out.push(format!(
+                    "{name} sorts after {own} and sets `{}` to {value}",
+                    lock[1..].replace('/', ".")
+                ));
+            }
+        }
+    }
+    out
+}
+
 fn engines(claude_covered: bool) -> Vec<EngineCoverage> {
     vec![
         EngineCoverage {
             engine: "claude".into(),
             covered: claude_covered,
             note: if claude_covered {
-                "Hooks, permission rules and sandbox come from managed settings.".into()
+                CLAUDE_INTACT_NOTE.into()
             } else {
                 "Not enforced.".into()
             },
@@ -433,6 +545,7 @@ pub fn inspect(
         )),
         Err(e) => drift.push(format!("{}: {e}", dropin.display())),
     }
+    drift.extend(later_dropin_problems(dropin, expected));
     match std::fs::read(bridge) {
         Err(_) => drift.push(format!(
             "{} is missing: every approval would be denied",
@@ -663,6 +776,105 @@ mod tests {
         std::fs::remove_file(&dropin).unwrap();
         std::os::unix::fs::symlink(&real, &dropin).unwrap();
         assert_eq!(look(me).state, "unsafe");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A drop-in that sorts later replaces single values: ours being
+    /// byte-exact says nothing if `90-org.json` turns the sandbox off.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_dropin_that_undoes_a_lock_is_not_enforced() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = temp();
+        let me = std::fs::metadata(&root).unwrap().uid();
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&root, 0o755);
+        let dir = root.join("managed-settings.d");
+        let opt = root.join("opt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&opt).unwrap();
+        mode(&dir, 0o755);
+        mode(&opt, 0o755);
+        let dropin = dir.join(DROPIN_NAME);
+        let bridge = opt.join("hook-bridge");
+        let expected = render(&settings());
+        std::fs::write(&dropin, &expected).unwrap();
+        mode(&dropin, 0o644);
+        std::fs::write(&bridge, b"bridge").unwrap();
+        mode(&bridge, 0o755);
+        let look = || inspect(&dropin, &bridge, &expected, None, &root, me);
+        let org = dir.join("90-org.json");
+        let put = |body: &str| {
+            std::fs::write(&org, body).unwrap();
+            mode(&org, 0o644);
+        };
+        assert_eq!(look().state, "enforced");
+
+        put(r#"{"sandbox":{"enabled":false}}"#);
+        let s = look();
+        assert_eq!(s.state, "drifted", "{:?}", s.problems);
+        assert!(s.engines.iter().all(|e| !e.covered));
+        assert!(
+            s.problems
+                .iter()
+                .any(|p| p.contains("90-org.json") && p.contains("sandbox.enabled")),
+            "{:?}",
+            s.problems
+        );
+
+        put(
+            r#"{"permissions":{"disableBypassPermissionsMode":"allow"},"allowManagedHooksOnly":false}"#,
+        );
+        let s = look();
+        assert_eq!(s.state, "drifted");
+        assert_eq!(s.problems.len(), 2, "{:?}", s.problems);
+
+        // Unrelated keys, or the same values: nothing is undone.
+        put(r#"{"env":{"FOO":"1"},"permissions":{"deny":["Read(//secrets/**)"]}}"#);
+        let s = look();
+        assert_eq!(s.state, "enforced", "{:?}", s.problems);
+        put(
+            r#"{"sandbox":{"enabled":true,"failIfUnavailable":true},"allowManagedHooksOnly":true}"#,
+        );
+        let s = look();
+        assert_eq!(s.state, "enforced", "{:?}", s.problems);
+        let note = &s
+            .engines
+            .iter()
+            .find(|e| e.engine == "claude")
+            .unwrap()
+            .note;
+        assert!(note.contains("/status") && note.contains("higher-priority"));
+
+        // What cannot be parsed or read is reported, not skipped.
+        put("{ not json");
+        let s = look();
+        assert_eq!(s.state, "drifted");
+        assert!(s.problems[0].contains("90-org.json"), "{:?}", s.problems);
+        put(r#"{"sandbox":false}"#);
+        assert_eq!(look().state, "drifted");
+        put("[]");
+        assert_eq!(look().state, "drifted");
+        std::fs::remove_file(&org).unwrap();
+        std::fs::create_dir(&org).unwrap();
+        let s = look();
+        assert_eq!(s.state, "drifted");
+        assert!(s.problems[0].contains("cannot be read"), "{:?}", s.problems);
+        std::fs::remove_dir(&org).unwrap();
+
+        // A drop-in that sorts before ours cannot replace our values, and a
+        // file that is not `.json` is not a drop-in.
+        std::fs::write(dir.join("10-org.json"), r#"{"sandbox":{"enabled":false}}"#).unwrap();
+        std::fs::write(
+            dir.join("90-org.json.bak"),
+            r#"{"sandbox":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let s = look();
+        assert_eq!(s.state, "enforced", "{:?}", s.problems);
 
         let _ = std::fs::remove_dir_all(&root);
     }

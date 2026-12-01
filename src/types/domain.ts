@@ -638,6 +638,13 @@ export interface SandboxStatus {
 /// Firewall mode (mirrors Rust `FirewallStatus`): the console's hooks and a
 /// baseline policy in Claude Code's managed settings, where the agent cannot
 /// edit them. Claude only; `engines` says so for Codex and OpenCode.
+///
+/// `enforced` means the drop-in is installed, intact, owned by the
+/// administrator and not overridden by a later drop-in in the same directory.
+/// It does not prove Claude Code applies it: a higher-priority managed source
+/// (server-managed settings or MDM) replaces the file tier and cannot be seen
+/// from disk. The Claude `note` says so and points at Claude Code's `/status`.
+/// `drifted` also covers a later drop-in that undoes one of the locks.
 export interface FirewallEngineCoverage {
   engine: "claude" | "codex" | "opencode" | string;
   covered: boolean;
