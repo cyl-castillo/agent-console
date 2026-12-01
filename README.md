@@ -6,9 +6,10 @@
 
 Agent Console is a desktop app that runs the real agent CLIs (Claude Code,
 Codex or OpenCode, per session) next to a shell and a git diff. A human
-approves each risky step, any turn can be rewound, and every prompt, approval,
-tool result and diff lands in a hash-chained ledger. The verdict on a turn
-comes from what the console witnessed, never from what the agent said it did.
+approves each risky step, any turn can be rewound, and in a session every
+prompt, approval, tool result and diff lands in a hash-chained ledger. The
+verdict on a turn comes from what the console witnessed, never from what the
+agent said it did.
 
 - **Evidence, not claims.** A turn is *verified* only when a check passed with
   exit 0 after the last edit, *claim contradicted* when "tests pass" sits over
@@ -84,7 +85,8 @@ The center of the screen is deliberately small, and it hasn't grown since v0.1:
   with its exit code, the prompt and the end of the turn reach the ledger
   the same way Claude's and Codex's do, and sessions resume by id.  Rooms
   and jobs drive OpenCode over the Agent Client Protocol (`opencode acp`),
-  so every command it runs there arrives with its exit code.
+  so every command it runs there is shown with its exit code (in the room
+  or the fan-out table, not in the ledger: see below).
 - Git diff viewer with per-file revert; per-turn working-tree snapshots with
   one-click restore.
 - **Per-tool approval modal** with keyboard flow, live countdown, and durable
@@ -173,7 +175,7 @@ A **room** is a shared conversation about one problem between you and N agents
 (Claude, Codex and/or OpenCode). You choose what the agents may do: **converse**
 (read-only), **act in the folder** (edit files and use your MCP servers — comment a
 Jira ticket, move it, update a document; changes land directly, no branch, shell
-stays off, every call in the ledger; works without a git repo) or **edit code on a
+stays off; room turns are not recorded in the ledger; works without a git repo) or **edit code on a
 branch** — the **working room**, where agents edit in an isolated git worktree on a
 `room/<id>` branch, committing one checkpoint per turn; your own files stay
 untouched until you review and merge. A folder that is a workspace of several
@@ -243,7 +245,9 @@ branch name; you'll see a one-line notice.
 - **At least one agent CLI**, installed and logged in: Claude Code
   (`npm install -g @anthropic-ai/claude-code`, then `claude` once), Codex or
   OpenCode. The setup doctor in Getting Started checks what is present.
-- **Node.js ≥ 20** (the bundled PreToolUse hook is a Node script).
+- **Node.js ≥ 20**, only for an agent CLI installed through npm (Codex, or
+  Claude Code's npm package) and for building from source. The console's own
+  hooks run through a native helper bundled with the app.
 - **git** ≥ 2.30.
 - Rust toolchain (only for building from source).
 - Linux: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `librsvg2-dev`, `libayatana-appindicator3-dev`, `libjavascriptcoregtk-4.1-dev`, `libssl-dev`.
@@ -281,7 +285,7 @@ src-tauri/target/release/bundle/
 └── rpm/Agent Console-<version>-1.x86_64.rpm
 ```
 
-The `.deb` declares `nodejs` as a runtime dep (needed for the PreToolUse hook). On other distros, AppImage works as a self-contained binary.
+The `.deb` recommends `nodejs` (agent CLIs installed through npm need it; the console's hooks do not). On other distros, AppImage works as a self-contained binary.
 
 macOS and Windows builds use the same command; bundle output varies (`.dmg` / `.msi` and `-setup.exe`).
 
@@ -329,6 +333,13 @@ itself does not stop an agent that sets out to forge its own record on that
 account. Today the thing that keeps an agent away from those files is Claude
 Code's sandbox (Settings → Trust → Permissions), which is optional. Treat the
 ledger as a witness, not as a firewall; closing that gap is in progress.
+
+The ledger witnesses sessions. A room, a fan-out candidate, a scheduled job
+and a review run an agent outside one, and their tool calls are not written to
+the ledger one by one: a fan-out records its result and your decision, a
+scheduled job its run, a review its verdict, and a room records nothing. An
+edit or an MCP call an agent makes in a room leaves no ledger line. The
+built-in assistant is different: each console action it takes is recorded.
 
 ## Architecture
 
