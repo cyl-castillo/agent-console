@@ -26,26 +26,47 @@ export interface ModePick {
   applied?: boolean;
 }
 
+/// Whether there is an agent to type into.
+///
+/// `live` only says the PTY exists: the terminal marks the session live before
+/// it launches the agent, so a setup command, the folder-trust question or the
+/// bare shell may be what reads the keys. `ready` needs the console to have
+/// launched the agent (`launchedWith`) and the agent to be past its boot.
+export type AgentState = "stopped" | "starting" | "ready";
+
+export function agentState(
+  session: Pick<TerminalSession, "status" | "launchedWith">,
+  booting: boolean,
+): AgentState {
+  if (session.status !== "live") return "stopped";
+  return session.launchedWith && !booting ? "ready" : "starting";
+}
+
 /// Why a mode cannot be picked right now, or null when it can.
 export function modeBlocked(
   preset: AgentModePreset,
-  live: boolean,
+  agent: AgentState,
   turnRunning: boolean,
 ): string | null {
   if (preset.launchArgs) return null;
   // Live-only (Codex's Plan): needs a running, idle agent to be typed into.
-  if (!live) return "Start the session first: this mode can only be sent to a running agent.";
+  if (agent === "stopped")
+    return "Start the session first: this mode can only be sent to a running agent.";
+  if (agent === "starting")
+    return "Wait for the agent to finish starting: this mode is typed into it.";
   if (turnRunning) return "Wait for the turn to end: the agent only takes this between turns.";
   return null;
 }
 
 export function pickMode(
   preset: AgentModePreset | null,
-  live: boolean,
+  agent: AgentState,
   turnRunning: boolean,
 ): ModePick {
   if (!preset) return { store: null };
-  const sendNow = live && !turnRunning && !!preset.liveInput;
+  // Typed only into an agent that is there to read it; while it starts, the
+  // pick is stored and goes on the launch command (or shows as pending).
+  const sendNow = agent === "ready" && !turnRunning && !!preset.liveInput;
   if (sendNow) {
     return preset.launchArgs
       ? { send: preset.liveInput, store: preset.value, applied: true }
@@ -65,6 +86,23 @@ export function pendingSettings(session: TerminalSession): Setting[] {
   if ((session.model ?? null) !== (ran.model ?? null)) out.push("model");
   if ((session.effort ?? null) !== (ran.effort ?? null)) out.push("effort");
   return out;
+}
+
+/// Why the session cannot be relaunched right now, or null when it can.
+///
+/// A relaunch kills the process and resumes the conversation by id. Codex and
+/// OpenCode get that id from their hook or plugin; until it arrives the launch
+/// would fall back to a bare `codex` / `opencode` and open a new conversation.
+export function relaunchBlocked(
+  session: Pick<TerminalSession, "agentSessionId">,
+  engine: string,
+  turnRunning: boolean,
+): string | null {
+  if (turnRunning)
+    return "A turn is running. Wait for it to end, or interrupt it, before relaunching.";
+  if (!session.agentSessionId)
+    return `${engine} has not reported this conversation's id yet, so a relaunch would start a new conversation. Send a prompt first, or stop and start the session yourself.`;
+  return null;
 }
 
 /// The label on the mode selector, and where it comes from.

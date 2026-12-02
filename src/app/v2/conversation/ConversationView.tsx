@@ -712,6 +712,7 @@ export function ConversationView() {
               projectRoot={projectRoot}
               lastReportedMode={lastReportedMode}
               turnRunning={liveTurn}
+              booting={booting}
             />
           )}
           {liveTurn && (

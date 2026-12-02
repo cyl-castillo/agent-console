@@ -8,7 +8,14 @@ import { useTerminalsStore, type TerminalSession } from "../../../stores/termina
 import { Button } from "../../../ui/Button";
 import { Menu, type MenuItemDef } from "../../../ui/Menu";
 import { Tooltip } from "../../../ui/Tooltip";
-import { modeBlocked, modeLabel, pendingSettings, pickMode } from "./composerSettings";
+import {
+  agentState,
+  modeBlocked,
+  modeLabel,
+  pendingSettings,
+  pickMode,
+  relaunchBlocked,
+} from "./composerSettings";
 
 const CHECK = <Check aria-hidden />;
 
@@ -27,12 +34,15 @@ export function ComposerSettings({
   projectRoot,
   lastReportedMode,
   turnRunning,
+  booting,
 }: {
   session: TerminalSession;
   projectRoot: string | null;
   /// `permissionMode` of the session's latest witnessed prompt, if any.
   lastReportedMode: { mode: string; ts: number } | undefined;
   turnRunning: boolean;
+  /// The agent has been launched but has not shown its prompt yet.
+  booting: boolean;
 }) {
   const setMode = useTerminalsStore((s) => s.setMode);
   const setModel = useTerminalsStore((s) => s.setModel);
@@ -42,7 +52,9 @@ export function ComposerSettings({
   const profile = profileFor(session.agent);
   const models = useModelPresets(session.agent);
   const live = session.status === "live";
+  const agent = agentState(session, booting);
   const pending = pendingSettings(session);
+  const noRelaunch = relaunchBlocked(session, profile.label, turnRunning);
   const when = live ? "next launch" : undefined;
 
   const mode = modeLabel(profile, session, lastReportedMode, pending.includes("mode"));
@@ -55,8 +67,8 @@ export function ComposerSettings({
       onSelect: () => setMode(session.id, undefined),
     },
     ...profile.modes.map((m): MenuItemDef => {
-      const blocked = modeBlocked(m, live, turnRunning);
-      const now = live && !turnRunning && !!m.liveInput;
+      const blocked = modeBlocked(m, agent, turnRunning);
+      const now = agent === "ready" && !turnRunning && !!m.liveInput;
       return {
         label: m.label,
         icon: session.mode === m.value ? CHECK : undefined,
@@ -64,7 +76,7 @@ export function ComposerSettings({
         disabled: !!blocked,
         title: blocked ?? m.intent,
         onSelect: () => {
-          const pick = pickMode(m, live, turnRunning);
+          const pick = pickMode(m, agent, turnRunning);
           if (pick.store !== undefined) setMode(session.id, pick.store ?? undefined);
           if (pick.applied) noteLaunched(session.id, { mode: m.value });
           if (pick.send) void typeIntoSession(session.id, pick.send, { submit: true });
@@ -191,9 +203,8 @@ export function ComposerSettings({
       {pending.length > 0 && (
         <Tooltip
           content={
-            turnRunning
-              ? "A turn is running. Wait for it to end, or interrupt it, before relaunching."
-              : `Stops ${profile.label} and resumes this conversation with the new ${listed(pending)}. The scrollback is kept.`
+            noRelaunch ??
+            `Stops ${profile.label} and resumes this conversation with the new ${listed(pending)}. The scrollback is kept.`
           }
         >
           <span className="inline-flex items-center gap-1.5 text-caption text-warn">
@@ -203,7 +214,7 @@ export function ComposerSettings({
               variant="secondary"
               size="sm"
               icon={<RotateCw size={12} />}
-              disabled={turnRunning}
+              disabled={!!noRelaunch}
               onClick={() => relaunchSession(session.id)}
               data-testid="composer-relaunch"
             >
