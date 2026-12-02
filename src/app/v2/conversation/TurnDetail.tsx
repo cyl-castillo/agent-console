@@ -131,6 +131,13 @@ export function TurnDetail() {
         {turn.interrupted && <Chip tone="warn">interrupted</Chip>}
         {turn.rewound && <Chip tone="warn">rewound here</Chip>}
         {turn.skill && <Chip tone="accent" mono>{`/${turn.skill}`}</Chip>}
+        {turn.permissionMode && (
+          <Tooltip content="The permission mode the engine reported when this prompt was submitted. It is the engine's own word, recorded in the ledger — the console did not set or enforce it.">
+            <span>
+              <Chip mono data-testid="turn-mode">{`mode: ${turn.permissionMode}`}</Chip>
+            </span>
+          </Tooltip>
+        )}
         {turn.usage && (
           <Tooltip
             content={`This turn, from ${turn.usage.engine}'s own ${turn.usage.source}${turn.usage.tokensOut !== undefined ? ` · ${turn.usage.tokensOut.toLocaleString()} output tokens` : ""}${turn.usage.tokensIn !== undefined ? ` · ${turn.usage.tokensIn.toLocaleString()} input` : ""}${turn.usage.costUsd !== undefined && turn.usage.engine === "claude" ? ` · session so far ${fmtUsd(turn.usage.costUsd)}` : ""}${turn.usage.quota?.sevenDayPct !== undefined ? ` · plan week ${Math.round(turn.usage.quota.sevenDayPct)}% used` : ""}`}

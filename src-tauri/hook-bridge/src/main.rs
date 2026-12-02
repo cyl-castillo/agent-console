@@ -617,6 +617,19 @@ fn modelswitch_event(input: &Value, term_id: Option<&str>, ts: u64) -> Option<Va
 
 // --- userprompt ------------------------------------------------------------
 
+/// The permission mode the engine says was in force when the prompt was
+/// submitted (`permission_mode`: Claude sends `default`, `acceptEdits`,
+/// `plan`, `auto`…; Codex only ever `default` or `bypassPermissions`). It is
+/// the engine's word, copied into the events file and from there into the
+/// ledger, so it is held to a short run of ASCII letters: an unknown mode
+/// from a newer CLI passes through, anything else is dropped.
+fn permission_mode(input: &Value) -> Option<&str> {
+    input
+        .get("permission_mode")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.is_empty() && m.len() <= 32 && m.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
 fn userprompt_event(input: &Value, term_id: Option<&str>, ts: u64) -> Value {
     let prompt = str_field(input, "user_prompt", "prompt")
         .or_else(|| str_field(input, "message", "message"))
@@ -627,6 +640,9 @@ fn userprompt_event(input: &Value, term_id: Option<&str>, ts: u64) -> Value {
     e.insert("prompt".into(), json!(prompt));
     if let Some(sid) = str_field(input, "session_id", "sessionId") {
         e.insert("sessionId".into(), json!(sid));
+    }
+    if let Some(m) = permission_mode(input) {
+        e.insert("permissionMode".into(), json!(m));
     }
     if let Some(t) = term_id.filter(|t| !t.is_empty()) {
         e.insert("termId".into(), json!(t));
@@ -2177,6 +2193,45 @@ mod tests {
         assert_eq!(e["skill"], "review-pr");
         let plain = userprompt_event(&json!({"prompt": "hello world"}), None, 1);
         assert!(plain.get("skill").is_none());
+    }
+
+    /// U3c: real UserPromptSubmit payloads from Claude Code 2.1.333 — one
+    /// launched with `--permission-mode acceptEdits`, one after `/plan` in the
+    /// same session. The mode the engine reports rides on the prompt event.
+    #[test]
+    fn userprompt_event_carries_the_mode_the_engine_reported() {
+        for (raw, mode) in [
+            (
+                include_str!(
+                    "../../fixtures/hooks/claude-2.1.333-userpromptsubmit-accept-edits.json"
+                ),
+                "acceptEdits",
+            ),
+            (
+                include_str!("../../fixtures/hooks/claude-2.1.333-userpromptsubmit-plan.json"),
+                "plan",
+            ),
+        ] {
+            let input: Value = serde_json::from_str(raw).unwrap();
+            let e = userprompt_event(&input, Some("t"), 1);
+            assert_eq!(e["permissionMode"], mode);
+            assert_eq!(e["prompt"], "reply with the single word ok");
+        }
+        // Nothing reported (OpenCode, old CLIs) or not a plain word: no field.
+        let bare = userprompt_event(&json!({"prompt": "hi"}), None, 1);
+        assert!(bare.get("permissionMode").is_none());
+        let odd = userprompt_event(
+            &json!({"prompt": "hi", "permission_mode": "plan\n$(x)"}),
+            None,
+            1,
+        );
+        assert!(odd.get("permissionMode").is_none());
+        let long = userprompt_event(
+            &json!({"prompt": "hi", "permission_mode": "a".repeat(33)}),
+            None,
+            1,
+        );
+        assert!(long.get("permissionMode").is_none());
     }
 
     #[test]

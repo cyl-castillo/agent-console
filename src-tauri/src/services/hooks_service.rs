@@ -2136,7 +2136,7 @@ fn handle_event(v: &Value, app: &AppHandle) {
             // evidence chain. Best-effort like the activity append. A
             // witness-off project errs here BY DESIGN (that's the per-project
             // opt-out working) — only real failures get logged.
-            if let Err(e) = state.testigo.on_prompt(
+            if let Err(e) = state.testigo.on_prompt_in_mode(
                 root.as_ref(),
                 ts,
                 str_field(v, "termId").as_deref(),
@@ -2144,6 +2144,7 @@ fn handle_event(v: &Value, app: &AppHandle) {
                 str_field(v, "prompt").as_deref(),
                 str_field(v, "skill").as_deref(),
                 str_field(v, "cwd").as_deref(),
+                str_field(v, "permissionMode").as_deref(),
             ) {
                 let msg = e.to_string();
                 if !msg.contains("witnessing disabled") {

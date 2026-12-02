@@ -671,6 +671,8 @@ impl TestigoService {
     /// A user prompt opens a new turn for its terminal (implicitly superseding
     /// any turn still open there — engines don't always emit Stop, e.g. on a
     /// killed session).
+    /// (Tests only: production prompts come through `on_prompt_in_mode`.)
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn on_prompt(
         &self,
@@ -681,6 +683,35 @@ impl TestigoService {
         prompt: Option<&str>,
         skill: Option<&str>,
         cwd: Option<&str>,
+    ) -> AppResult<ProofEvent> {
+        self.on_prompt_in_mode(
+            project_root,
+            ts,
+            term_id,
+            session_id,
+            prompt,
+            skill,
+            cwd,
+            None,
+        )
+    }
+
+    /// `on_prompt`, plus the permission mode the engine reported with the
+    /// prompt (`permissionMode` in the payload, additive: absent when the
+    /// engine said nothing, as OpenCode does). It is what the engine claims,
+    /// not something the console enforced, and it arrives through the events
+    /// file, so anything that is not a short run of ASCII letters is dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_prompt_in_mode(
+        &self,
+        project_root: &str,
+        ts: i64,
+        term_id: Option<&str>,
+        session_id: Option<&str>,
+        prompt: Option<&str>,
+        skill: Option<&str>,
+        cwd: Option<&str>,
+        permission_mode: Option<&str>,
     ) -> AppResult<ProofEvent> {
         let mut inner = self.inner.lock();
         Self::ensure_tail(&mut inner, project_root)?;
@@ -720,6 +751,9 @@ impl TestigoService {
         // cwd, hashed NOW — inside the chain — so the packet's context
         // artifacts are derived from evidence, not typed in at export.
         let mut payload = json!({ "prompt": prompt, "skill": skill, "cwd": cwd });
+        if let Some(mode) = permission_mode.filter(|m| is_mode_word(m)) {
+            payload["permissionMode"] = json!(mode);
+        }
         if let Some(dir) = cwd {
             let ctx = instruction_context(dir);
             if !ctx.is_empty() {
@@ -2130,6 +2164,13 @@ pub fn anchor_head(repo: &Path, seq: u64, hash: &str, ts: i64) -> AppResult<()> 
     Ok(())
 }
 
+/// A permission mode as an engine names it: a short run of ASCII letters
+/// (`default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions`…). A mode
+/// from a newer CLI passes; anything else never reaches the ledger.
+pub fn is_mode_word(mode: &str) -> bool {
+    !mode.is_empty() && mode.len() <= 32 && mode.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
 /// Bound a tool input to MAX_INPUT_BYTES of serialized JSON, replacing it with
 /// a marked preview when it's larger — approvals must never balloon the ledger.
 /// The preview is not the request: `sha256` and `bytes` are of the whole
@@ -2304,6 +2345,35 @@ mod tests {
         // A terminal with no open turn gets no close.
         svc.on_prompt(root, 6, Some("t2"), None, Some("other"), None, None)
             .unwrap();
+        // U3c: the mode the engine reported rides on the prompt, and only
+        // when it is a plain word — absent otherwise, never a made-up value.
+        let planned = svc
+            .on_prompt_in_mode(
+                root,
+                7,
+                Some("t3"),
+                None,
+                Some("plan it"),
+                None,
+                None,
+                Some("plan"),
+            )
+            .unwrap();
+        assert_eq!(planned.payload["permissionMode"], "plan");
+        let hostile = svc
+            .on_prompt_in_mode(
+                root,
+                8,
+                Some("t4"),
+                None,
+                Some("x"),
+                None,
+                None,
+                Some("plan; rm -rf /"),
+            )
+            .unwrap();
+        assert!(hostile.payload.get("permissionMode").is_none());
+        assert!(second.payload.get("permissionMode").is_none());
         let closes = svc
             .list(root, None, None)
             .unwrap()

@@ -36,6 +36,10 @@ export interface TimelineTurn {
   ts: number;
   prompt: string;
   skill?: string;
+  /// The permission mode the engine reported when this prompt was submitted
+  /// (the engine's claim, as recorded in the ledger). Absent when it said
+  /// nothing — OpenCode, and prompts witnessed before this was recorded.
+  permissionMode?: string;
   approvals: { tool?: string; decision?: string; reason?: string }[];
   toolResults: number;
   files: { status: string; path: string }[];
@@ -314,6 +318,8 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
       t.caseId = e.caseId;
       t.prompt = typeof p.prompt === "string" ? p.prompt : "";
       if (typeof p.skill === "string") t.skill = p.skill;
+      if (typeof p.permissionMode === "string" && p.permissionMode)
+        t.permissionMode = p.permissionMode;
       if (e.termId) t.termId = e.termId;
       if (e.sessionId) t.sessionId = e.sessionId;
       if (typeof p.cwd === "string" && p.cwd) t.cwd = p.cwd;
