@@ -25,6 +25,34 @@ export interface AgentModelPreset {
   icon: string;
 }
 
+/// A permission/collaboration mode an engine offers, under the engine's own
+/// name for it — the composer never invents a shared vocabulary. Every string
+/// here is a constant of this file: what reaches the PTY is looked up by
+/// `value`, never interpolated from stored or model-derived text.
+///
+/// Modes that would switch the gates off (`bypassPermissions`, `dontAsk`,
+/// `:danger-full-access`, OpenCode's `--auto`) are deliberately absent.
+export interface AgentModePreset {
+  value: string;
+  label: string;
+  /// What it means, in one line (the menu's secondary text).
+  intent: string;
+  /// Flags appended to the launch command (` --permission-mode plan`).
+  /// Absent ⇒ the engine has no launch flag for this mode.
+  launchArgs?: string;
+  /// Text that, typed and submitted, sets exactly this mode in a running TUI, whatever mode it was
+  /// in. Absent ⇒ nothing deterministic exists (a cycling key is not it), so
+  /// the mode only applies at the next launch.
+  liveInput?: string;
+}
+
+/// A reasoning-effort level an engine takes at launch.
+export interface AgentEffortPreset {
+  value: string;
+  label: string;
+  launchArgs: string;
+}
+
 /// Everything Terminal needs to type the (re)launch command into the PTY.
 export interface AgentLaunch {
   cmd: string;
@@ -49,6 +77,11 @@ export interface LaunchContext {
   transcriptExists?: boolean;
   /// Chosen model/tuning value, or undefined for the account/config default.
   model?: string;
+  /// Chosen mode (`AgentModePreset.value`), or undefined to let the engine
+  /// decide (its own default, or the mode it saved with the conversation).
+  mode?: string;
+  /// Chosen effort (`AgentEffortPreset.value`), or undefined for the default.
+  effort?: string;
   /// Whether this terminal has prior scrollback (affects the "fresh"/"resuming" note).
   hasScrollback: boolean;
 }
@@ -72,11 +105,16 @@ export interface AgentProfile {
   modernLoginCmd?: string;
   /// Model/tuning presets for the chooser and the pill.
   models: AgentModelPreset[];
-  /// Whether picking a model on a *live* session can be pushed into the running
-  /// agent (Claude accepts `/model`; Codex does not, so we only re-launch later).
-  supportsLiveModelSwitch: boolean;
-  /// The input to send to a live agent to switch model (only if supported).
-  liveModelSwitchInput?: (model: string) => string;
+  /// What the model selector is called for this engine ("Model"; Codex's
+  /// presets are reasoning-effort levels of one model, so there it is "Effort").
+  modelNoun: string;
+  /// Modes the composer offers for this engine, in menu order.
+  modes: AgentModePreset[];
+  /// Shown with the mode menu: what this engine cannot do, said plainly.
+  modeNote?: string;
+  /// Effort levels the composer offers. Empty ⇒ `effortNote` says why.
+  efforts: AgentEffortPreset[];
+  effortNote?: string;
   /// Map a canonical model name the CLI reports (Claude's PostModelSwitch hook
   /// sends ids like `claude-opus-5`) back to one of our preset values, or
   /// undefined when it matches no preset. Absent on agents that never report
@@ -109,6 +147,95 @@ const CODEX_MODELS: AgentModelPreset[] = [
   { value: "low", label: "Low effort", intent: "Quick edits / format", icon: "⚡" },
 ];
 
+/// Claude Code 2.1.333, checked on a real session: `--permission-mode` and
+/// `--effort` are accepted together with `--resume` and keep the session id;
+/// `/plan` switches a running session to plan mode. The other modes can only
+/// be reached live with Shift+Tab, which cycles — so they apply at launch.
+const CLAUDE_MODES: AgentModePreset[] = [
+  {
+    value: "default",
+    label: "Ask",
+    intent: "Asks before edits and commands",
+    launchArgs: " --permission-mode default",
+  },
+  {
+    value: "acceptEdits",
+    label: "Accept edits",
+    intent: "Edits files without asking; still asks for commands",
+    launchArgs: " --permission-mode acceptEdits",
+  },
+  {
+    value: "plan",
+    label: "Plan",
+    intent: "Reads and proposes a plan; no edits until you approve it",
+    launchArgs: " --permission-mode plan",
+    liveInput: "/plan",
+  },
+  {
+    value: "auto",
+    label: "Auto",
+    intent: "Claude's classifier decides what to ask; needs an account that has it",
+    launchArgs: " --permission-mode auto",
+  },
+];
+
+const CLAUDE_EFFORTS: AgentEffortPreset[] = ["low", "medium", "high", "xhigh", "max"].map((v) => ({
+  value: v,
+  label: v,
+  launchArgs: ` --effort ${v}`,
+}));
+
+/// Codex 0.172, checked on a real TUI: `/permissions <profile>` sets the
+/// profile whatever the current one is, and `-s` / `--approve-for-me` are
+/// accepted by `codex resume`. Plan is a separate "collaboration mode" with
+/// no launch flag: `/plan` enters it and only Shift+Tab leaves it.
+const CODEX_MODES: AgentModePreset[] = [
+  {
+    value: "read-only",
+    label: "Read only",
+    intent: "Reads; asks before any edit or command",
+    launchArgs: " -s read-only",
+    liveInput: "/permissions :read-only",
+  },
+  {
+    value: "workspace",
+    label: "Workspace",
+    intent: "Edits inside the workspace; asks you for the rest",
+    launchArgs: " -s workspace-write",
+    liveInput: "/permissions :workspace --reviewer=user",
+  },
+  {
+    value: "approve-for-me",
+    label: "Workspace, auto review",
+    intent: "Codex's automatic reviewer answers its approval requests",
+    launchArgs: " --approve-for-me",
+    liveInput: "/permissions :workspace --reviewer=auto_review",
+  },
+  {
+    value: "plan",
+    label: "Plan",
+    intent: "Sent now as /plan; Codex has no launch flag for it",
+    liveInput: "/plan",
+  },
+];
+
+/// OpenCode 1.19: the agent is chosen with `--agent` at launch; in a running
+/// TUI only Tab (which cycles) or a picker changes it.
+const OPENCODE_MODES: AgentModePreset[] = [
+  {
+    value: "build",
+    label: "Build",
+    intent: "The build agent: edits and runs under your permission rules",
+    launchArgs: " --agent build",
+  },
+  {
+    value: "plan",
+    label: "Plan",
+    intent: "The plan agent: reads and proposes, does not edit",
+    launchArgs: " --agent plan",
+  },
+];
+
 const CLAUDE: AgentProfile = {
   kind: "claude",
   label: "Claude",
@@ -121,8 +248,13 @@ const CLAUDE: AgentProfile = {
   loginCmd: "claude",
   modernLoginCmd: "claude auth login",
   models: CLAUDE_MODELS,
-  supportsLiveModelSwitch: true,
-  liveModelSwitchInput: (m) => `/model ${m}\r`,
+  // No live switch for model or effort: typed `/model` and `/effort` save the
+  // value as the user's default for every project, which is more than "this
+  // session". Both go on the launch command instead.
+  modelNoun: "Model",
+  modes: CLAUDE_MODES,
+  modeNote: "Plan is sent to the running session. The other modes start with the next launch.",
+  efforts: CLAUDE_EFFORTS,
   // Claude reports canonical ids (`claude-opus-5`, `claude-haiku-4-5`); the
   // preset value is the family word inside them. Family names are distinct
   // enough that a substring match can't confuse two of them.
@@ -160,7 +292,7 @@ const CLAUDE: AgentProfile = {
       cmd += ` --model ${ctx.model}`;
       label += ` · ${ctx.model}`;
     }
-    return { cmd, label, note };
+    return withModeAndEffort({ cmd, label, note }, CLAUDE, ctx);
   },
 };
 
@@ -171,9 +303,13 @@ const CODEX: AgentProfile = {
   binName: "codex",
   loginCmd: "codex login",
   models: CODEX_MODELS,
-  // Codex has no `/model` slash command we can push reliably; the choice only
-  // takes effect on (re)launch.
-  supportsLiveModelSwitch: false,
+  // The presets are effort levels, applied on (re)launch. (`/model <id>
+  // --reasoning=<level>` exists but needs the model id, which we don't hold.)
+  modelNoun: "Effort",
+  modes: CODEX_MODES,
+  modeNote:
+    "Sent to the running session. Codex does not report its mode back, and it leaves Plan only with Shift+Tab in the terminal.",
+  efforts: [],
   // No known way to rewind/fork a Codex rollout at a turn boundary.
   supportsTranscriptFork: false,
   buildLaunch: (ctx) => {
@@ -199,7 +335,7 @@ const CODEX: AgentProfile = {
       cmd += ` -c model_reasoning_effort=${ctx.model}`;
       label += ` · ${ctx.model}`;
     }
-    return { cmd, label, note };
+    return withModeAndEffort({ cmd, label, note }, CODEX, ctx);
   },
 };
 
@@ -216,7 +352,13 @@ const OPENCODE: AgentProfile = {
   binName: "opencode",
   loginCmd: "opencode auth login",
   models: [],
-  supportsLiveModelSwitch: false,
+  modelNoun: "Model",
+  modes: OPENCODE_MODES,
+  modeNote:
+    "Starts with the next launch. In the terminal, Tab switches agent; OpenCode does not report it back.",
+  efforts: [],
+  effortNote:
+    "OpenCode has no launch flag for the reasoning variant. Ctrl+T cycles it in the terminal.",
   supportsTranscriptFork: false,
   buildLaunch: (ctx) => {
     let cmd = "opencode";
@@ -234,9 +376,51 @@ const OPENCODE: AgentProfile = {
       cmd += ` --model ${ctx.model}`;
       label += ` · ${ctx.model}`;
     }
-    return { cmd, label, note };
+    return withModeAndEffort({ cmd, label, note }, OPENCODE, ctx);
   },
 };
+
+/// Append the chosen mode's and effort's launch flags. Both are looked up in
+/// the profile's own presets: a stored value that matches none (a hand-edited
+/// sessions file, a preset a later build dropped) adds nothing.
+function withModeAndEffort(
+  launch: AgentLaunch,
+  profile: AgentProfile,
+  ctx: LaunchContext,
+): AgentLaunch {
+  let { cmd, label } = launch;
+  const mode = modePreset(profile, ctx.mode);
+  if (mode?.launchArgs) {
+    cmd += mode.launchArgs;
+    label += ` · ${mode.label}`;
+  }
+  const effort = profile.efforts.find((e) => e.value === ctx.effort);
+  if (effort) {
+    cmd += effort.launchArgs;
+    label += ` · ${effort.label} effort`;
+  }
+  return { ...launch, cmd, label };
+}
+
+/// The profile's preset for a stored mode value, or undefined.
+export function modePreset(
+  profile: AgentProfile,
+  mode: string | undefined | null,
+): AgentModePreset | undefined {
+  return mode ? profile.modes.find((m) => m.value === mode) : undefined;
+}
+
+/// What an engine's own report of its mode (`permission_mode` in a hook)
+/// means in this profile's vocabulary. Only Claude's report is specific
+/// enough to use: Codex says `default` for every profile and for Plan, and
+/// OpenCode says nothing. A mode we never offer (`bypassPermissions`) has no
+/// preset and is shown verbatim by the caller.
+export function reportedMode(
+  profile: AgentProfile,
+  reported: string | undefined | null,
+): AgentModePreset | undefined {
+  return profile.kind === "claude" ? modePreset(profile, reported) : undefined;
+}
 
 const PROFILES: Record<AgentKind, AgentProfile> = {
   claude: CLAUDE,

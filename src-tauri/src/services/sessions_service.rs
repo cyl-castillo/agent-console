@@ -46,6 +46,14 @@ pub struct PersistedSession {
     /// `claude --model <model>` when the terminal spawns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Mode and effort last chosen in the composer: preset names of the
+    /// agent profile (`plan`, `read-only`, `high`…). The webview maps them to
+    /// launch flags through its own constant table; this file only stores
+    /// the name, and a name that matches no preset adds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Isolated worktree this session runs in (path + branch + base). Absent =
     /// the session runs directly in the project checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -369,6 +377,8 @@ mod tests {
             agent_session_id: None,
             name_suggested: None,
             model: None,
+            mode: None,
+            effort: None,
             worktree: None,
             agent_id: None,
             runs_in: None,
@@ -376,6 +386,24 @@ mod tests {
             archived: None,
             last_active_ms: None,
         }
+    }
+
+    /// U3c: the composer's mode and effort survive a save, and a file written
+    /// before they existed loads without them (and writes none back).
+    #[test]
+    fn mode_and_effort_round_trip_and_are_absent_by_default() {
+        let mut s = sample("s1");
+        s.mode = Some("plan".into());
+        s.effort = Some("high".into());
+        let json = serde_json::to_string(&s).unwrap();
+        let back: PersistedSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mode.as_deref(), Some("plan"));
+        assert_eq!(back.effort.as_deref(), Some("high"));
+        let old = r#"{"id":"s1","name":"n","cwd":"/tmp","createdAtMs":1,"scrollback":""}"#;
+        let loaded: PersistedSession = serde_json::from_str(old).unwrap();
+        assert!(loaded.mode.is_none() && loaded.effort.is_none());
+        let again = serde_json::to_string(&loaded).unwrap();
+        assert!(!again.contains("mode") && !again.contains("effort"));
     }
 
     /// Files persisted before the `claudeSessionId` → `agentSessionId` rename

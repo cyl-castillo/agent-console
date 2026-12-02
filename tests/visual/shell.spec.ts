@@ -1489,3 +1489,64 @@ test("U3: / lists the installed skills and commands for Claude, and says so for 
   await expect(page.getByTestId("composer-suggest-note")).toContainText("not listed here yet");
   await expect(page.getByTestId("composer-attach")).toBeVisible();
 });
+
+test("U3c: mode, model and effort in the composer — each engine its own modes; what waits for a launch is said", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.evaluate(() => {
+    const w = window as unknown as { __termInputs: { data: string }[] };
+    w.__termInputs = [];
+    window.addEventListener("ac:term-input", (e) =>
+      w.__termInputs.push((e as CustomEvent<{ data: string }>).detail),
+    );
+  });
+  const typed = () =>
+    page.evaluate(() =>
+      (window as unknown as { __termInputs: { data: string }[] }).__termInputs.map((d) => d.data),
+    );
+  // Claude: its four modes, and never one that switches the gates off.
+  await page.getByTestId("session-sess-auth").click();
+  await page.getByTestId("composer-mode").click();
+  const items = page.getByRole("menuitem");
+  await expect(items).toHaveText([/Default mode/, /Ask/, /Accept edits/, /Plan/, /Auto/]);
+  await expect(page.getByRole("menu")).not.toContainText(/bypass/i);
+  await page.keyboard.press("Escape");
+  // Effort is a launch flag: picking one never types into the agent.
+  await page.getByTestId("composer-effort").click();
+  await page.getByRole("menuitem", { name: /high/ }).first().click();
+  await expect(page.getByTestId("composer-effort")).toHaveText("high effort");
+  expect(await typed()).toEqual([]);
+  // The running process does not have it yet, and the row says so. A turn
+  // is running in this session, so the relaunch waits for it.
+  await expect(page.getByTestId("composer-pending")).toHaveText("New effort: next launch");
+  await expect(page.getByTestId("composer-relaunch")).toBeDisabled();
+  // Plan has a live input, but not mid-turn: stored for the launch instead.
+  await page.getByTestId("composer-mode").click();
+  await page.getByRole("menuitem", { name: /Plan/ }).click();
+  await expect(page.getByTestId("composer-mode")).toHaveText("Plan");
+  await expect(page.getByTestId("composer-pending")).toHaveText("New mode and effort: next launch");
+  expect(await typed()).toEqual([]);
+  // Reachable and operable by keyboard.
+  await page.getByTestId("composer-model").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  // Codex: its permission profiles; effort is its "model" selector.
+  await page.getByTestId("session-sess-retry").click();
+  await page.getByTestId("composer-mode").click();
+  await expect(page.getByRole("menuitem")).toHaveText([
+    /Default mode/,
+    /Read only/,
+    /Workspace/,
+    /Workspace, auto review/,
+    /Plan/,
+  ]);
+  // An idle Codex takes the profile typed, whatever profile it was in.
+  await page.getByRole("menuitem", { name: /Read only/ }).click();
+  await expect.poll(typed).toEqual(["/permissions :read-only", "\r"]);
+  await expect(page.getByTestId("composer-mode")).toHaveText("Read only");
+  await expect(page.getByTestId("composer-pending")).toHaveCount(0);
+  await expect(page.getByTestId("composer-effort")).toHaveCount(0);
+  await expect(page.getByTestId("composer-model")).toHaveAccessibleName(/^Effort:/);
+});

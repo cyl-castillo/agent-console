@@ -188,6 +188,10 @@ export interface PersistedSession {
   /// Model alias / tuning value last chosen for this session, encoded by the
   /// agent profile on launch. Undefined = account/config default.
   model?: string;
+  /// Mode / effort last chosen in the composer: a preset value of the agent
+  /// profile, turned into launch flags by it. Undefined = the engine decides.
+  mode?: string;
+  effort?: string;
   /// Isolated worktree this session runs in. Undefined = runs in the project checkout.
   worktree?: WorktreeRef;
   /// D14: the agent's own id (`urn:agent-console:agent:<uuid>`).

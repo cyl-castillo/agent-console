@@ -15,7 +15,6 @@ import { useInjectStore } from "../stores/injectStore";
 import { profileFor } from "../agents/profiles";
 import { useModelPresets } from "../agents/modelCatalog";
 import { ipc } from "../ipc/tauri";
-import type { TermInputDetail } from "./Terminal";
 import type { SessionUsage } from "../types/domain";
 
 /// Is the CLI→console bridge alive? Four states, two of them actionable:
@@ -163,12 +162,11 @@ export function AgentStatePill({ onShowTerminal }: { onShowTerminal: () => void 
   );
 }
 
-/// Active-session model indicator + hot-switcher. Reflects the *last requested*
-/// model/tuning (we can't read the agent's actually-loaded value). Picking a
-/// value updates the session (so a later resume relaunches with it) and, for a
-/// live session whose agent supports it (Claude via `/model`), pushes the change
-/// into the PTY — best-effort: it only takes effect if the agent is idle at its
-/// prompt. Agents without a live switch (Codex) only apply the choice on resume.
+/// Active-session model indicator. Shows the *last requested* model/tuning.
+/// Picking a value updates the session, and the next launch uses it: nothing
+/// is typed into the running agent (Claude's `/model` would also rewrite the
+/// user's default for every project). The composer's selector offers the
+/// relaunch.
 export function ModelPill({
   session,
   projectRoot,
@@ -198,40 +196,22 @@ export function ModelPill({
     if (session.model === model) return;
     setModel(session.id, model);
     setDefaultFor(projectRoot, profile.kind, model);
-    if (
-      session.status === "live" &&
-      profile.supportsLiveModelSwitch &&
-      profile.liveModelSwitchInput
-    ) {
-      const detail: TermInputDetail = {
-        sessionId: session.id,
-        data: profile.liveModelSwitchInput(model),
-      };
-      window.dispatchEvent(new CustomEvent("ac:term-input", { detail }));
-    }
   };
 
   const live = session.status === "live";
-  const canLiveSwitch = live && profile.supportsLiveModelSwitch;
   return (
     <div className="model-pill-wrap" ref={wrapRef}>
       <button
         className="sb-item sb-clickable"
         onClick={() => setOpen((v) => !v)}
-        title={
-          canLiveSwitch
-            ? `Switch model — sends /model to ${profile.label} (works when it's idle at the prompt)`
-            : "Model used when this session resumes"
-        }
+        title={`${profile.modelNoun} this session launches with`}
       >
         <span className="model-pill-glyph">{profile.icon}</span>
         <span>{modelLabel(session.model, profile.kind)}</span>
       </button>
       {open && (
         <div className="model-menu" role="menu">
-          <div className="model-menu-head">
-            {canLiveSwitch ? "Switch model" : "Model on resume"}
-          </div>
+          <div className="model-menu-head">{profile.modelNoun} on launch</div>
           {presets.map((p) => (
             <button
               key={p.value}
@@ -243,14 +223,10 @@ export function ModelPill({
               <span className="model-menu-model">{p.label}</span>
             </button>
           ))}
-          {canLiveSwitch && (
+          {live && (
             <div className="model-menu-note">
-              Sends <code>/model</code> to the terminal — only takes effect if {profile.label} is
-              idle.
+              Starts with the next launch — relaunch from the prompt box.
             </div>
-          )}
-          {live && !profile.supportsLiveModelSwitch && (
-            <div className="model-menu-note">Applies the next time this session is resumed.</div>
           )}
         </div>
       )}

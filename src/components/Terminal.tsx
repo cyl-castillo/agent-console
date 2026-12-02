@@ -417,10 +417,19 @@ export function Terminal({ session, visible }: Props) {
                   .claudeSessionExists(agentSessionId)
                   .catch(() => undefined);
               }
+              // What this process starts with: a later choice that differs
+              // is waiting for the next launch, and the composer says so.
+              useTerminalsStore.getState().noteLaunched(session.id, {
+                model: session.model,
+                mode: session.mode,
+                effort: session.effort,
+              });
               return profile.buildLaunch({
                 agentSessionId,
                 transcriptExists,
                 model: session.model,
+                mode: session.mode,
+                effort: session.effort,
                 hasScrollback: Boolean(session.initialScrollback),
               });
             })();

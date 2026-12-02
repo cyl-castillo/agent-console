@@ -414,3 +414,34 @@ describe("login-only sessions", () => {
     expect("loginOnly" in saved).toBe(false);
   });
 });
+
+describe("U3c: mode, effort and what the process was launched with", () => {
+  it("mode and effort are persisted; launchedWith and modeSetAtMs never are", async () => {
+    await useTerminalsStore.getState().hydrate("/repo");
+    const id = useTerminalsStore.getState().add("/repo", "w");
+    const st = useTerminalsStore.getState();
+    st.noteLaunched(id, { model: undefined, mode: undefined, effort: undefined });
+    st.setMode(id, "plan");
+    st.setEffort(id, "high");
+    await useTerminalsStore.getState().persist();
+    const saved = world.saved[world.saved.length - 1].payload.find((p) => p.id === id)!;
+    expect(saved.mode).toBe("plan");
+    expect(saved.effort).toBe("high");
+    expect(Object.keys(saved)).not.toContain("launchedWith");
+    expect(Object.keys(saved)).not.toContain("modeSetAtMs");
+    const live = useTerminalsStore.getState().sessions.find((x) => x.id === id)!;
+    expect(live.launchedWith).toEqual({ model: undefined, mode: undefined, effort: undefined });
+    expect(live.modeSetAtMs).toBeGreaterThan(0);
+  });
+
+  it("a stopped session forgets what its process ran with; hydrate restores the choices", async () => {
+    world.listResult = [persisted("a", { mode: "read-only", effort: "low" })];
+    await useTerminalsStore.getState().hydrate("/repo");
+    const a = useTerminalsStore.getState().sessions[0];
+    expect([a.mode, a.effort, a.launchedWith]).toEqual(["read-only", "low", undefined]);
+    useTerminalsStore.getState().resume("a");
+    useTerminalsStore.getState().noteLaunched("a", { mode: "read-only" });
+    useTerminalsStore.getState().markStopped("a");
+    expect(useTerminalsStore.getState().sessions[0].launchedWith).toBeUndefined();
+  });
+});
