@@ -13,12 +13,72 @@ export interface LastTurn {
   preSha: string;
   postSha: string;
   endTs: number;
-  /// The files the turn changed, as the ledger recorded them at its end.
+  /// The files the turn changed, from the ledger's record at its end, each
+  /// as a usable path (see `ledgerFilePath`).
   files: { status: string; path: string }[];
   /// The ledger cut the list of files (a very large turn).
   filesTruncated: boolean;
   /// A newer turn is running: what is shown is the one before it.
   newerRunning: boolean;
+}
+
+/// The file an entry of the ledger's `filesChanged` names, as a path git and
+/// the human can use.
+///
+/// The ledger keeps what `git diff --name-status` printed. For a rename or
+/// a copy that is `old<TAB>new`: the file that exists after the turn is the
+/// new one. And a name with bytes outside ASCII, a quote or a control
+/// character is printed C-quoted (`"caf\303\251.txt"`): it is decoded back.
+export function ledgerFilePath(entry: { status: string; path: string }): string {
+  const raw =
+    /^[RC]/.test(entry.status) && entry.path.includes("\t")
+      ? entry.path.slice(entry.path.lastIndexOf("\t") + 1)
+      : entry.path;
+  return unquoteGitPath(raw.trim());
+}
+
+const SIMPLE_ESCAPES: Record<string, number> = {
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+  '"': 34,
+  "\\": 92,
+};
+
+/// Undo git's C-style quoting of a path. A name that is not quoted, or whose
+/// quoting does not parse, is returned as it came.
+export function unquoteGitPath(name: string): string {
+  if (name.length < 2 || !name.startsWith('"') || !name.endsWith('"')) return name;
+  const body = name.slice(1, -1);
+  const bytes: number[] = [];
+  const enc = new TextEncoder();
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch !== "\\") {
+      bytes.push(...enc.encode(ch));
+      continue;
+    }
+    const next = body[i + 1];
+    const octal = /^[0-3][0-7]{2}/.exec(body.slice(i + 1));
+    if (octal) {
+      bytes.push(parseInt(octal[0], 8));
+      i += 3;
+    } else if (next !== undefined && next in SIMPLE_ESCAPES) {
+      bytes.push(SIMPLE_ESCAPES[next]);
+      i += 1;
+    } else {
+      return name;
+    }
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return name;
+  }
 }
 
 export function lastTurnOf(turns: readonly TimelineTurn[]): LastTurn | null {
@@ -31,7 +91,7 @@ export function lastTurnOf(turns: readonly TimelineTurn[]): LastTurn | null {
       preSha: t.preSha,
       postSha: t.postSha,
       endTs: t.endTs,
-      files: t.files,
+      files: t.files.map((f) => ({ status: f.status, path: ledgerFilePath(f) })),
       filesTruncated: t.filesTruncated,
       newerRunning: turns.slice(i + 1).some((n) => n.endTs === null),
     };

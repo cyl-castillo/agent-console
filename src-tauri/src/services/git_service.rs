@@ -193,7 +193,8 @@ pub const DIFF_BETWEEN_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// snapshots of a turn. Reads git objects only: the working tree and the
 /// index are not touched. The ids and the path come from the webview (the
 /// ledger's `preSha`/`postSha`, a path of `filesChanged`), so both are
-/// checked before they reach git, and the path goes after `--`. External
+/// checked before they reach git, and the path goes after `--` as a literal
+/// pathspec (no globbing, no pathspec magic). External
 /// diff drivers and textconv filters are off: the repo's config does not get
 /// to run a program because someone looked at a diff. A diff over
 /// `DIFF_BETWEEN_MAX_BYTES` is cut at a line, and `truncated` says so.
@@ -213,6 +214,10 @@ pub fn diff_file_between(
     }
     let out = proc::command("git")
         .args([
+            // The path is a file name, not a pattern: without this `[id].txt`
+            // also matches `i.txt` and `d.txt` (`--` ends options, it does
+            // not turn off pathspec globbing or `:(magic)`).
+            "--literal-pathspecs",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -738,6 +743,29 @@ mod tests {
                 "path {bad:?}"
             );
         }
+        // A path is a name, never a pattern: `[id].txt` is that file only,
+        // not also `i.txt`; pathspec magic is not read either.
+        fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(repo.join("[id].txt"), "bracket\n").unwrap();
+        fs::write(repo.join("i.txt"), "plain\n").unwrap();
+        let globs = commit("globs");
+        let (only, _) = diff_file_between(&repo, &post, &globs, "[id].txt").unwrap();
+        assert!(only.contains("+bracket"), "{only}");
+        assert!(
+            !only.contains("+plain"),
+            "a glob matched another file: {only}"
+        );
+        assert_eq!(
+            diff_file_between(&repo, &post, &globs, "*.txt").unwrap().0,
+            "",
+            "no file is named *.txt"
+        );
+        assert_eq!(
+            diff_file_between(&repo, &post, &globs, ":(glob)*.txt")
+                .unwrap()
+                .0,
+            ""
+        );
         // A path that looks like an option is a path: it goes after `--`.
         assert_eq!(
             diff_file_between(&repo, &pre, &post, "--output=x")

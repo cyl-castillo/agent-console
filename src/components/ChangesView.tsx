@@ -57,35 +57,48 @@ export function ChangesView() {
   const [turnPick, setTurnPick] = useState<string | null>(null);
   const turnFile =
     scope === "turn" && lastTurn ? turnFileFor(lastTurn, turnPick ?? selected) : null;
+  // The answer is kept with what it answers: a diff is shown (and takes
+  // comments) only for the file and the snapshots it was asked for, never
+  // the previous file's while the next one loads.
+  const turnKey =
+    turnFile && lastTurn ? `${turnFile}\n${lastTurn.preSha}\n${lastTurn.postSha}` : null;
   const [turnDiff, setTurnDiff] = useState<{
+    key: string;
     diff: string;
     truncated: boolean;
     error: string | null;
-  }>({ diff: "", truncated: false, error: null });
+  } | null>(null);
   const preSha = lastTurn?.preSha;
   const postSha = lastTurn?.postSha;
   useEffect(() => {
-    if (!turnFile || !preSha || !postSha) {
-      setTurnDiff({ diff: "", truncated: false, error: null });
-      return;
-    }
+    if (!turnKey || !turnFile || !preSha || !postSha) return;
     // A slower answer for a file no longer shown must not replace this one.
     let current = true;
     ipc
       .gitDiffTurnFile(turnFile, preSha, postSha)
-      .then((r) => current && setTurnDiff({ ...r, error: null }))
+      .then((r) => current && setTurnDiff({ key: turnKey, ...r, error: null }))
       .catch(
         (e) =>
-          current && setTurnDiff({ diff: "", truncated: false, error: String(e).slice(0, 200) }),
+          current &&
+          setTurnDiff({
+            key: turnKey,
+            diff: "",
+            truncated: false,
+            error: String(e).slice(0, 200),
+          }),
       );
     return () => {
       current = false;
     };
-  }, [turnFile, preSha, postSha]);
+  }, [turnKey, turnFile, preSha, postSha]);
+  const turnAnswer = turnDiff && turnDiff.key === turnKey ? turnDiff : null;
+  const turnLoading = scope === "turn" && !!turnKey && !turnAnswer;
   const shownFile = scope === "turn" ? turnFile : selected;
-  const shownDiff = scope === "turn" ? turnDiff.diff : diff;
+  const shownDiff = scope === "turn" ? (turnAnswer?.diff ?? "") : diff;
   const commentTarget =
-    activeSession && shownFile ? { sessionId: activeSession.id, path: shownFile } : undefined;
+    activeSession && shownFile && !turnLoading
+      ? { sessionId: activeSession.id, path: shownFile }
+      : undefined;
   const fileOrder = useMemo(() => (status?.changes ?? []).map((c) => c.path), [status]);
   const [amend, setAmend] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -450,11 +463,15 @@ export function ChangesView() {
             turn={lastTurn}
             file={turnFile}
             onPick={setTurnPick}
-            error={turnDiff.error}
-            truncated={turnDiff.truncated}
+            error={turnAnswer?.error ?? null}
+            truncated={turnAnswer?.truncated ?? false}
           />
         )}
-        {scope === "turn" && !turnFile ? null : shownFile ? (
+        {scope === "turn" && !turnFile ? null : turnLoading ? (
+          <div className="placeholder" role="status">
+            Loading this turn's diff…
+          </div>
+        ) : shownFile ? (
           diffMode === "split" ? (
             <SideBySideDiffViewer diff={shownDiff} comments={commentTarget} />
           ) : (

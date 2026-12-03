@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TimelineTurn } from "../stores/proofStore";
-import { lastTurnOf, promptExcerpt, turnFileFor } from "./lastTurn";
+import { ledgerFilePath, lastTurnOf, promptExcerpt, turnFileFor, unquoteGitPath } from "./lastTurn";
 
 const turn = (over: Partial<TimelineTurn>): TimelineTurn =>
   ({
@@ -79,5 +79,47 @@ describe("promptExcerpt", () => {
   it("is the first line, cut", () => {
     expect(promptExcerpt("  fix it\nand more")).toBe("fix it");
     expect(promptExcerpt("x".repeat(90), 10)).toBe(`${"x".repeat(10)}…`);
+  });
+});
+
+describe("ledgerFilePath", () => {
+  it("a rename or a copy names the file that exists after the turn", () => {
+    expect(ledgerFilePath({ status: "R100", path: "old.txt\tnew.txt" })).toBe("new.txt");
+    expect(ledgerFilePath({ status: "C75", path: "a.ts\tsrc/b.ts" })).toBe("src/b.ts");
+    // A tab in a name that is not a rename is part of the name (quoted by git).
+    expect(ledgerFilePath({ status: "M", path: "plain.txt" })).toBe("plain.txt");
+  });
+
+  it("decodes the names git quotes", () => {
+    expect(unquoteGitPath(String.raw`"caf\303\251.txt"`)).toBe("café.txt");
+    expect(unquoteGitPath(String.raw`"a\tb \"q\" \\ c.txt"`)).toBe('a\tb "q" \\ c.txt');
+    expect(
+      ledgerFilePath({
+        status: "R090",
+        path: String.raw`old.txt` + "\t" + String.raw`"ni\303\261o.txt"`,
+      }),
+    ).toBe("niño.txt");
+  });
+
+  it("leaves alone what is not quoted or does not parse", () => {
+    expect(unquoteGitPath("src/a.ts")).toBe("src/a.ts");
+    expect(unquoteGitPath('"')).toBe('"');
+    expect(unquoteGitPath(String.raw`"bad\q.txt"`)).toBe(String.raw`"bad\q.txt"`);
+    // Bytes that are not UTF-8 stay as git printed them.
+    expect(unquoteGitPath(String.raw`"\377\376.bin"`)).toBe(String.raw`"\377\376.bin"`);
+  });
+
+  it("the turn's files are offered by their usable path", () => {
+    const t = lastTurnOf([
+      turn({
+        ...shas,
+        files: [
+          { status: "R100", path: "old.txt\tnew.txt" },
+          { status: "A", path: String.raw`"caf\303\251.txt"` },
+        ],
+      }),
+    ])!;
+    expect(t.files.map((f) => f.path)).toEqual(["new.txt", "café.txt"]);
+    expect(turnFileFor(t, "café.txt")).toBe("café.txt");
   });
 });
