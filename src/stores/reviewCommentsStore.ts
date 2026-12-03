@@ -90,7 +90,13 @@ export const useReviewCommentsStore = create<ReviewCommentsState>((set, get) => 
         .show(`The review was not recorded in the ledger: ${String(e).slice(0, 100)}`, "error");
     }
     usePromptQueueStore.getState().enqueue(session.id, prompt);
-    get().discard(session.id);
+    // Only what was sent leaves: a comment added while the ledger call was
+    // in flight is in neither the record nor the prompt, and stays for the
+    // next review.
+    const sent = new Set(comments.map((c) => c.id));
+    const left = (get().bySession[session.id] ?? EMPTY).filter((c) => !sent.has(c.id));
+    if (left.length === 0) get().discard(session.id);
+    else set((s) => ({ bySession: { ...s.bySession, [session.id]: left } }));
     return prompt;
   },
 }));

@@ -71,6 +71,21 @@ describe("reviewCommentsStore", () => {
     expect(queued("s1")).toHaveLength(1);
   });
 
+  it("a comment added while the review is being recorded is kept for the next one", async () => {
+    let recorded: () => void = () => {};
+    vi.mocked(ipc.testigoReviewComments).mockReturnValueOnce(
+      new Promise((r) => (recorded = () => r(undefined as never))),
+    );
+    store().add("s1", at("a.ts", 1), "first batch");
+    const sending = store().send({ id: "s1" }, "/repo", []);
+    store().add("s1", at("a.ts", 9), "written meanwhile");
+    recorded();
+    const prompt = await sending;
+    expect(prompt).toContain("first batch");
+    expect(prompt).not.toContain("written meanwhile");
+    expect(store().bySession.s1.map((c) => c.text)).toEqual(["written meanwhile"]);
+  });
+
   it("nothing to send sends nothing and records nothing", async () => {
     expect(await store().send({ id: "s1" }, "/repo", [])).toBeNull();
     expect(ipc.testigoReviewComments).not.toHaveBeenCalled();

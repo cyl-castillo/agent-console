@@ -45,9 +45,10 @@ export function SideBySideDiffViewer({ diff, empty = "No changes.", comments }: 
             {h.rows.map((row, j) => (
               <div key={j} className="sbs-row">
                 <div className="sbs-gutter">
-                  {/* A removed line is commented on its old number; a line
-                      that still exists, on its new one (the right gutter). */}
-                  {row.newNo === null ? (
+                  {/* The removed side is commented on the old file's line —
+                      also when the row pairs it with its replacement, which
+                      has its own button in the right gutter. */}
+                  {row.left.kind === "del" ? (
                     <LineComment
                       target={comments}
                       line={{ oldNo: row.oldNo, newNo: null, text: row.left.text }}

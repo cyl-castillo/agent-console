@@ -1731,6 +1731,10 @@ test("U5a: three line comments on the diff go to the agent as one prompt, in ord
   await expect(
     page.getByRole("button", { name: "Comment on src/api.ts:12 (1 already)" }),
   ).toBeVisible();
+  // The removed side of a replaced line takes a comment too, on the old file.
+  await expect(
+    page.getByRole("button", { name: "Comment on src/api.ts:13 (removed line)", exact: true }),
+  ).toBeVisible();
   // One can be taken back before sending.
   await bar.getByRole("button", { name: "Remove the comment on src/api.ts:14" }).click();
   await expect(bar).toContainText("2 review comments");
