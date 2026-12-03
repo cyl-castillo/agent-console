@@ -207,7 +207,7 @@ export function ComposerSettings({
             `Stops ${profile.label} and resumes this conversation with the new ${listed(pending)}. The scrollback is kept.`
           }
         >
-          <span className="inline-flex items-center gap-1.5 text-caption text-warn">
+          <span className="inline-flex flex-wrap items-center gap-1.5 text-caption text-warn">
             <span data-testid="composer-pending">New {listed(pending)}: next launch</span>
             <Button
               type="button"
