@@ -165,6 +165,93 @@ pub fn diff_file(repo: &Path, file: &str) -> AppResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// A full or abbreviated commit id: hex only, so it can never be read as an
+/// option or a revision expression.
+fn is_commit_sha(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A repo-relative path given by name only (the file may no longer exist on
+/// disk): not absolute, no `..` step, no NUL.
+fn is_plain_relative(file: &str) -> bool {
+    let p = Path::new(file);
+    !file.is_empty()
+        && !file.contains('\0')
+        && !p.is_absolute()
+        && p.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
+/// How much of one file's diff between two commits is returned.
+pub const DIFF_BETWEEN_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// U5b: what one file changed between two commits — the pre- and post-turn
+/// snapshots of a turn. Reads git objects only: the working tree and the
+/// index are not touched. The ids and the path come from the webview (the
+/// ledger's `preSha`/`postSha`, a path of `filesChanged`), so both are
+/// checked before they reach git, and the path goes after `--` as a literal
+/// pathspec (no globbing, no pathspec magic). External
+/// diff drivers and textconv filters are off: the repo's config does not get
+/// to run a program because someone looked at a diff. A diff over
+/// `DIFF_BETWEEN_MAX_BYTES` is cut at a line, and `truncated` says so.
+pub fn diff_file_between(
+    repo: &Path,
+    from_sha: &str,
+    to_sha: &str,
+    file: &str,
+) -> AppResult<(String, bool)> {
+    if !is_commit_sha(from_sha) || !is_commit_sha(to_sha) {
+        return Err(AppError::InvalidArgument("not a commit id".into()));
+    }
+    if !is_plain_relative(file) {
+        return Err(AppError::InvalidArgument(format!(
+            "path escapes repo: {file}"
+        )));
+    }
+    let out = proc::command("git")
+        .args([
+            // The path is a file name, not a pattern: without this `[id].txt`
+            // also matches `i.txt` and `d.txt` (`--` ends options, it does
+            // not turn off pathspec globbing or `:(magic)`).
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            from_sha,
+            to_sha,
+            "--",
+            file,
+        ])
+        .current_dir(repo)
+        .output()?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr);
+        // Snapshots are kept for a while, not forever (see
+        // `snapshot_service::sweep`): say that, not git's "bad object".
+        if msg.contains("bad object") || msg.contains("unknown revision") {
+            return Err(AppError::NotFound(
+                "that turn's snapshot is no longer kept".into(),
+            ));
+        }
+        return Err(AppError::Other(format!("git diff: {}", msg.trim())));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.len() <= DIFF_BETWEEN_MAX_BYTES {
+        return Ok((text.into_owned(), false));
+    }
+    let mut end = DIFF_BETWEEN_MAX_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text[..end].rfind('\n').map_or(end, |i| i + 1);
+    Ok((text[..cut].to_string(), true))
+}
+
 /// `git add -- file`. Works for modifications, additions, deletions, and untracked files.
 pub fn stage_file(repo: &Path, file: &str) -> AppResult<()> {
     let out = proc::command("git")
@@ -596,6 +683,102 @@ mod tests {
         git(&["config", "user.name", "T"], &repo);
         git(&["config", "commit.gpgsign", "false"], &repo);
         repo
+    }
+
+    /// U5b: the diff of one file between two commits, whatever the working
+    /// tree holds now; ids and paths that are not plainly that are refused.
+    #[test]
+    fn diff_file_between_shows_one_turns_change_and_refuses_odd_input() {
+        let repo = init_repo("between");
+        let commit = |msg: &str| {
+            git(&["add", "-A"], &repo);
+            git(&["commit", "-q", "-m", msg], &repo);
+            String::from_utf8_lossy(&git(&["rev-parse", "HEAD"], &repo).stdout)
+                .trim()
+                .to_string()
+        };
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        fs::write(repo.join("gone.txt"), "bye\n").unwrap();
+        let pre = commit("pre");
+        fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+        let post = commit("post");
+        // The tree moved on after the turn: not part of the answer.
+        fs::write(repo.join("a.txt"), "later\n").unwrap();
+
+        let (diff, cut) = diff_file_between(&repo, &pre, &post, "a.txt").unwrap();
+        assert!(!cut);
+        assert!(diff.contains("+two"), "{diff}");
+        assert!(!diff.contains("later"));
+        // A file the turn deleted no longer exists on disk and still diffs.
+        let (gone, _) = diff_file_between(&repo, &pre, &post, "gone.txt").unwrap();
+        assert!(gone.contains("-bye"), "{gone}");
+        // A file the turn did not touch: an empty diff, not an error.
+        assert_eq!(diff_file_between(&repo, &pre, &pre, "a.txt").unwrap().0, "");
+        // An abbreviated id is an id.
+        assert!(diff_file_between(&repo, &pre[..8], &post[..8], "a.txt").is_ok());
+
+        for bad in [
+            "HEAD",
+            "--output=/tmp/x",
+            "main..HEAD",
+            "abc",
+            "",
+            "zzzzzzzz",
+        ] {
+            assert!(
+                matches!(
+                    diff_file_between(&repo, bad, &post, "a.txt"),
+                    Err(AppError::InvalidArgument(_))
+                ),
+                "id {bad:?}"
+            );
+        }
+        for bad in ["../x", "/etc/passwd", "", "a/../../x", "a\0b"] {
+            assert!(
+                matches!(
+                    diff_file_between(&repo, &pre, &post, bad),
+                    Err(AppError::InvalidArgument(_))
+                ),
+                "path {bad:?}"
+            );
+        }
+        // A path is a name, never a pattern: `[id].txt` is that file only,
+        // not also `i.txt`; pathspec magic is not read either.
+        fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        fs::write(repo.join("[id].txt"), "bracket\n").unwrap();
+        fs::write(repo.join("i.txt"), "plain\n").unwrap();
+        let globs = commit("globs");
+        let (only, _) = diff_file_between(&repo, &post, &globs, "[id].txt").unwrap();
+        assert!(only.contains("+bracket"), "{only}");
+        assert!(
+            !only.contains("+plain"),
+            "a glob matched another file: {only}"
+        );
+        assert_eq!(
+            diff_file_between(&repo, &post, &globs, "*.txt").unwrap().0,
+            "",
+            "no file is named *.txt"
+        );
+        assert_eq!(
+            diff_file_between(&repo, &post, &globs, ":(glob)*.txt")
+                .unwrap()
+                .0,
+            ""
+        );
+        // A path that looks like an option is a path: it goes after `--`.
+        assert_eq!(
+            diff_file_between(&repo, &pre, &post, "--output=x")
+                .unwrap()
+                .0,
+            ""
+        );
+        assert!(!repo.join("x").exists());
+        // A commit that is not there (swept snapshot): said plainly.
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let err = diff_file_between(&repo, missing, &post, "a.txt").unwrap_err();
+        assert!(err.to_string().contains("no longer kept"), "{err}");
+        let _ = fs::remove_dir_all(&repo);
     }
 
     fn change_for<'a>(st: &'a GitStatus, path: &str) -> Option<&'a GitFileChange> {

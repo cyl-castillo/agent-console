@@ -160,6 +160,7 @@ pub fn run() {
             commands::terminal::term_agent_sessions,
             commands::git::git_status,
             commands::git::git_diff_file,
+            commands::git::git_diff_turn_file,
             commands::git::git_revert_file,
             commands::git::git_stage_file,
             commands::git::git_unstage_file,

@@ -2,7 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useChangesStore } from "../stores/changesStore";
 import { DiffViewer } from "./DiffViewer";
+import { LastTurnScope } from "./LastTurnScope";
 import { ReviewCommentsBar } from "./ReviewCommentsBar";
+import { lastTurnOf, turnFileFor } from "../lib/lastTurn";
+import { ipc } from "../ipc/tauri";
+import { useSessionTimeline } from "../app/v2/conversation/useSessionTimeline";
 import { SideBySideDiffViewer } from "./SideBySideDiffViewer";
 import { ChangeTree } from "./ChangeTree";
 import { BranchSwitcher } from "./BranchSwitcher";
@@ -45,8 +49,56 @@ export function ChangesView() {
   // U5a: line comments go to the agent of the session on stage.
   const activeSession = useTerminalsStore((s) => s.sessions.find((t) => t.id === s.activeId));
   const projectRoot = useSessionStore((s) => s.project?.root);
+  // U5b: the diff's scope — everything not committed, or only what the
+  // session's last finished turn changed (between its two snapshots).
+  const [scope, setScope] = useState<"all" | "turn">("all");
+  const { turns } = useSessionTimeline();
+  const lastTurn = useMemo(() => lastTurnOf(turns), [turns]);
+  const [turnPick, setTurnPick] = useState<string | null>(null);
+  const turnFile =
+    scope === "turn" && lastTurn ? turnFileFor(lastTurn, turnPick ?? selected) : null;
+  // The answer is kept with what it answers: a diff is shown (and takes
+  // comments) only for the file and the snapshots it was asked for, never
+  // the previous file's while the next one loads.
+  const turnKey =
+    turnFile && lastTurn ? `${turnFile}\n${lastTurn.preSha}\n${lastTurn.postSha}` : null;
+  const [turnDiff, setTurnDiff] = useState<{
+    key: string;
+    diff: string;
+    truncated: boolean;
+    error: string | null;
+  } | null>(null);
+  const preSha = lastTurn?.preSha;
+  const postSha = lastTurn?.postSha;
+  useEffect(() => {
+    if (!turnKey || !turnFile || !preSha || !postSha) return;
+    // A slower answer for a file no longer shown must not replace this one.
+    let current = true;
+    ipc
+      .gitDiffTurnFile(turnFile, preSha, postSha)
+      .then((r) => current && setTurnDiff({ key: turnKey, ...r, error: null }))
+      .catch(
+        (e) =>
+          current &&
+          setTurnDiff({
+            key: turnKey,
+            diff: "",
+            truncated: false,
+            error: String(e).slice(0, 200),
+          }),
+      );
+    return () => {
+      current = false;
+    };
+  }, [turnKey, turnFile, preSha, postSha]);
+  const turnAnswer = turnDiff && turnDiff.key === turnKey ? turnDiff : null;
+  const turnLoading = scope === "turn" && !!turnKey && !turnAnswer;
+  const shownFile = scope === "turn" ? turnFile : selected;
+  const shownDiff = scope === "turn" ? (turnAnswer?.diff ?? "") : diff;
   const commentTarget =
-    activeSession && selected ? { sessionId: activeSession.id, path: selected } : undefined;
+    activeSession && shownFile && !turnLoading
+      ? { sessionId: activeSession.id, path: shownFile }
+      : undefined;
   const fileOrder = useMemo(() => (status?.changes ?? []).map((c) => c.path), [status]);
   const [amend, setAmend] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -369,6 +421,25 @@ export function ChangesView() {
           fileOrder={fileOrder}
         />
         <div className="diff-toolbar">
+          <div className="diff-mode-toggle" role="group" aria-label="Diff scope">
+            <button
+              className={scope === "all" ? "active" : ""}
+              aria-pressed={scope === "all"}
+              onClick={() => setScope("all")}
+              title="Everything not committed yet"
+            >
+              all changes
+            </button>
+            <button
+              className={scope === "turn" ? "active" : ""}
+              aria-pressed={scope === "turn"}
+              onClick={() => setScope("turn")}
+              title="Only what the session's last finished turn changed"
+              data-testid="scope-last-turn"
+            >
+              last turn
+            </button>
+          </div>
           <span className="spacer" />
           <div className="diff-mode-toggle">
             <button
@@ -387,11 +458,24 @@ export function ChangesView() {
             </button>
           </div>
         </div>
-        {selected ? (
+        {scope === "turn" && (
+          <LastTurnScope
+            turn={lastTurn}
+            file={turnFile}
+            onPick={setTurnPick}
+            error={turnAnswer?.error ?? null}
+            truncated={turnAnswer?.truncated ?? false}
+          />
+        )}
+        {scope === "turn" && !turnFile ? null : turnLoading ? (
+          <div className="placeholder" role="status">
+            Loading this turn's diff…
+          </div>
+        ) : shownFile ? (
           diffMode === "split" ? (
-            <SideBySideDiffViewer diff={diff} comments={commentTarget} />
+            <SideBySideDiffViewer diff={shownDiff} comments={commentTarget} />
           ) : (
-            <DiffViewer diff={diff} comments={commentTarget} />
+            <DiffViewer diff={shownDiff} comments={commentTarget} />
           )
         ) : (
           <div className="placeholder">Select a file.</div>

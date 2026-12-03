@@ -15,6 +15,7 @@ import {
   defaultFixtures,
   NOW,
   sessions,
+  proofEvents,
 } from "../dev/fixtures/defaults";
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
@@ -295,6 +296,19 @@ export const SessionsNoTurns = scenario({
   fixtures: { testigo_list: [] },
 });
 export const SessionsChanges = scenario({ destination: "sessions", centerTab: "changes" });
+/// U5b: the ledger holds both snapshots of each finished turn, so the diff
+/// can be scoped to the last one.
+export const SessionsChangesLastTurn = scenario({
+  destination: "sessions",
+  centerTab: "changes",
+  fixtures: {
+    testigo_list: proofEvents.map((e) =>
+      e.kind === "turn_end"
+        ? { ...e, payload: { ...e.payload, preSha: "a1".repeat(20), postSha: "b2".repeat(20) } }
+        : e,
+    ),
+  },
+});
 /// Two hundred turns in one live session: the thread at the scale a long day
 /// reaches (CHAT-2026-10 F6 gate: virtualised, no long tasks at rest).
 export const SessionsLongThread = scenario({
