@@ -30,6 +30,8 @@ export interface InboxData {
   /// Last activity per session: the later of the store's stamp and the
   /// session's last ledger line — the age in the list and its order.
   lastActive: Map<string, number>;
+  /// Each session's latest turn in the ledger — what its row reports.
+  lastTurn: Map<string, TimelineTurn>;
   sessions: TerminalSession[];
   activeId: string | null;
   /// Sessions whose cost crossed their cap (the turn was interrupted).
@@ -116,6 +118,7 @@ export function useInbox(): InboxData {
       activeId,
       now,
       openTurn: openTurnIds.has(s.id),
+      finishedTurn: lastTurn.get(s.id)?.ended === true,
     });
     byState.set(st, [...(byState.get(st) ?? []), s]);
   }
@@ -144,6 +147,12 @@ export function useInbox(): InboxData {
   );
   const reviews = allReviews.filter((r) => !r.resolved && (!project || r.project === project.root));
   const timeline = buildTimeline(events);
+  const lastTurnByTerm = new Map<string, TimelineTurn>();
+  for (const t of timeline) {
+    if (!t.termId) continue;
+    const prev = lastTurnByTerm.get(t.termId);
+    if (!prev || t.ts >= prev.ts) lastTurnByTerm.set(t.termId, t);
+  }
   const verifications = pendingVerifications(timeline);
   const quota = quotaOuts(timeline, events)
     .filter((turn) => !turn.turnId || !budgets.quotaDismissed.includes(turn.turnId))
@@ -172,6 +181,7 @@ export function useInbox(): InboxData {
     pendingJobs,
     byState,
     lastActive,
+    lastTurn: lastTurnByTerm,
     sessions: visible,
     activeId,
     breaches,

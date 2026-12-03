@@ -43,6 +43,9 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: "Ctrl+]", label: "Next live session", global: true },
       { keys: "Ctrl+[", label: "Previous live session", global: true },
       { keys: "Ctrl+W", label: "Close the active session", global: true },
+      { keys: "/", label: "Filter the session list (with a row focused)" },
+      { keys: "↑ / ↓", label: "Move between sessions in the list" },
+      { keys: "F2", label: "Rename the focused session" },
     ],
   },
   {

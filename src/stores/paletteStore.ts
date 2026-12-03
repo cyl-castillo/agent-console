@@ -303,6 +303,13 @@ const ACTIONS: PaletteAction[] = [
     },
   },
   {
+    id: "session.filter",
+    label: "Filter Sessions",
+    hint: "Find a session by name, branch or engine",
+    keywords: ["search", "find", "list", "buscar", "filtrar"],
+    run: () => useShellStore.getState().askSessionFilter(),
+  },
+  {
     id: "session.new",
     label: "New Session",
     hint: "Choose agent, model and folder — Enter starts with what you used last",

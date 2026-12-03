@@ -322,7 +322,8 @@ test("closing a session can ask the agent for a handoff note saved as memory", a
   );
   const row = page.getByTestId("session-sess-auth");
   await row.hover();
-  await row.getByRole("button", { name: /handoff note/ }).click();
+  await row.getByTestId("session-menu").click();
+  await page.getByRole("menuitem", { name: /handoff note/ }).click();
   expect(await typed).toContain("handoff note");
 
   // The agent's next turn_end for that session carries the note; the console

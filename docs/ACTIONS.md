@@ -56,6 +56,7 @@ palette registry and to this document.
 | --- | --- |
 | `session.new` | open the new-session chooser (agent, model, folder, worktree); Enter starts with the agent and model used last. To start one without a human, the MCP server's `new_session` tool |
 | `session.close` | close the active session (confirms when live) |
+| `session.filter` | open Sessions with the cursor in the list's filter (name, branch or engine); `/` does the same from the list |
 | `prompt.rerun_last` | type the last prompt again |
 | `prompt.composer` | toggle the prompt composer |
 | `snapshot.restore_latest` | restore the latest per-turn snapshot |

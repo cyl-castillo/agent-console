@@ -291,6 +291,7 @@ const ALIASES: Record<string, string[]> = {
     "refresca los cambios",
   ],
   "session.new": ["nueva sesion", "sesion nueva", "new session", "crea una sesion"],
+  "session.filter": ["filtrar sesiones", "buscar sesion", "filter sessions", "find session"],
   "session.close": ["cerrar sesion", "cerra la sesion", "close session", "cerra esta sesion"],
   "ui.toggle_sidebar": ["sidebar", "barra lateral", "toggle sidebar"],
   "ui.toggle_right_panel": ["panel lateral", "panel derecho", "side panel", "right panel"],
