@@ -140,6 +140,16 @@ fn map_kind(e: &ProofEvent) -> Mapped {
                 phase: "pre_execution",
             }
         }
+        // U4a: the human's answer to a plan. Approved in the engine's own
+        // dialog (observed through its report), or refused in the console.
+        "plan_decision" => {
+            let approved = p.get("decision").and_then(Value::as_str) == Some("approved");
+            Mapped {
+                action_type: "decision",
+                outcome: if approved { "success" } else { "denied" },
+                phase: "pre_execution",
+            }
+        }
         "tool_result" | "check_run" => {
             let status = p.get("status").and_then(Value::as_str);
             let bad = failed
@@ -759,6 +769,7 @@ Mapping from the Testigo ledger (the console's native chain):
 | prompt | decision | concurrent | success |
 | approval_request | escalation | pre_execution | escalated |
 | approval_decision | decision | pre_execution | success / denied |
+| plan_decision | decision | pre_execution | success (approved in the engine's own dialog; `observed: engine_report`) / denied (rejected or changes_requested in the console) |
 | tool_result, check_run | tool_response | post_execution | success / failure / partial (check `empty`, `unknown`, `interrupted`) |
 | verification | decision | post_execution | success (verified / checked / no_claim) / failure (claim_contradicted) / partial (unverified_claim, stale_check, unwitnessed) |
 | verification_decision | decision | post_execution | success (accept) / escalated (evidence_requested) |
@@ -878,6 +889,60 @@ mod tests {
         assert_eq!(v("stale_check").outcome, "partial");
         assert_eq!(v("unwitnessed").outcome, "partial");
         assert_eq!(v("verified").action_type, "decision");
+    }
+
+    /// U4a: a plan approved in the engine's dialog is a decision that
+    /// succeeded; one refused in the console is a decision that denied.
+    #[test]
+    fn a_plan_decision_is_a_pre_execution_decision() {
+        let p = |decision: &str| {
+            map_kind(&ev(
+                1,
+                1,
+                "plan_decision",
+                "t",
+                "human",
+                json!({ "decision": decision }),
+            ))
+        };
+        assert_eq!(p("approved").action_type, "decision");
+        assert_eq!(p("approved").phase, "pre_execution");
+        assert_eq!(p("approved").outcome, "success");
+        assert_eq!(p("rejected").outcome, "denied");
+        assert_eq!(p("changes_requested").outcome, "denied");
+        // It sits in a session's chain like any other record.
+        let events = [
+            ev(
+                1,
+                1_000,
+                "prompt",
+                "s1",
+                "human",
+                json!({ "prompt": "plan it" }),
+            ),
+            ev(
+                2,
+                2_000,
+                "plan_decision",
+                "s1",
+                "human",
+                json!({ "decision": "approved" }),
+            ),
+        ];
+        let refs: Vec<&ProofEvent> = events.iter().collect();
+        let records = build_session("s1", &refs, "0.99.3").unwrap();
+        let plan = records
+            .iter()
+            .find(|r| r["action_detail"]["event"] == "plan_decision")
+            .expect("the plan decision is exported");
+        assert_eq!(plan["outcome"], "success");
+        assert_eq!(plan["principal"]["principal_type"], "human");
+        for i in 1..records.len() {
+            assert_eq!(
+                records[i]["prev_hash"],
+                record_hash(&records[i - 1]).unwrap()
+            );
+        }
     }
 
     #[test]

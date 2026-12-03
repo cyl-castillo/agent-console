@@ -7,6 +7,7 @@ import {
   approvalEdit,
   approvalFetch,
   approvalHigh,
+  approvalPlan,
   pendingApproval,
   ROOT,
   prOpenRed,
@@ -96,6 +97,11 @@ export default meta;
 export const Inbox = scenario({
   fixtures: { approvals_pending: [pendingApproval] },
   after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
+});
+/// U4a: a plan the agent presented, waiting for the human.
+export const InboxPlan = scenario({
+  fixtures: { approvals_pending: [approvalPlan] },
+  after: () => useApprovalStore.setState({ queue: [approvalPlan] }),
 });
 export const InboxDecisions = scenario({
   fixtures: { approvals_pending: [pendingApproval, approvalHigh, approvalEdit, approvalFetch] },

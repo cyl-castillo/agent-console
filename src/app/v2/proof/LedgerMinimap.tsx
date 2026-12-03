@@ -13,6 +13,7 @@ const KIND_CLASS: Record<string, string> = {
   prompt: "fill-primary",
   turn_end: "fill-ok",
   approval_decision: "fill-warn",
+  plan_decision: "fill-warn",
   check_run: "fill-ok",
   verification: "fill-text-faint",
   commit: "fill-purple",

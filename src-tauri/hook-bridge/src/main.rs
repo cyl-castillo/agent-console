@@ -297,6 +297,11 @@ fn posttooluse_event(input: &Value, term_id: Option<&str>, ts: u64) -> Value {
     if let Some(tool) = str_field(input, "tool_name", "toolName") {
         e.insert("tool".into(), json!(tool));
     }
+    // The mode in force once the tool finished. For the plan tool this is
+    // the mode the human left plan mode for.
+    if let Some(m) = permission_mode(input) {
+        e.insert("permissionMode".into(), json!(m));
+    }
     let resp = input
         .get("tool_response")
         .or_else(|| input.get("toolResponse"));
@@ -2472,6 +2477,59 @@ mod tests {
         assert_eq!(req["input"]["command"], "git push");
         assert_eq!(req["timeoutMs"], 90_000);
         assert_eq!(req["termId"], "t-9");
+    }
+
+    /// U4a, real payloads (Claude 2.1.334): a plan reaches the console as
+    /// a PermissionRequest for `ExitPlanMode` carrying the plan text, and
+    /// its approval — given in the CLI's own dialog — as that tool's
+    /// PostToolUse, with the mode the human left plan mode for.
+    #[test]
+    fn a_plan_arrives_as_a_request_and_its_approval_as_the_tools_result() {
+        let asked: Value = serde_json::from_str(include_str!(
+            "../../fixtures/hooks/claude-2.1.334-permissionrequest-exitplanmode.json"
+        ))
+        .unwrap();
+        let req = permissionrequest_request(&asked, Path::new("/sess"), Some("t"), "id", 1, 90_000);
+        assert_eq!(req["tool"], "ExitPlanMode");
+        assert_eq!(req["permissionMode"], "plan");
+        assert!(req["input"]["plan"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Plan: create hello.txt"));
+
+        let done: Value = serde_json::from_str(include_str!(
+            "../../fixtures/hooks/claude-2.1.334-posttooluse-exitplanmode.json"
+        ))
+        .unwrap();
+        let e = posttooluse_event(&done, Some("t"), 2);
+        assert_eq!(e["type"], "tool_result");
+        assert_eq!(e["tool"], "ExitPlanMode");
+        assert_eq!(e["permissionMode"], "default");
+        // Not a plain word: no field (same rule as the prompt's mode).
+        let odd = posttooluse_event(
+            &json!({"tool_name": "ExitPlanMode", "permission_mode": "x y"}),
+            None,
+            1,
+        );
+        assert!(odd.get("permissionMode").is_none());
+
+        // The console's "allow" is never what approves a plan, but the other
+        // two answers are honoured: a refusal, and "ask" (the CLI's dialog).
+        let deny = permission_decision_output(Some(&json!({"decision": "deny", "reason": "no"})));
+        assert!(deny.contains("\"behavior\":\"deny\""));
+        assert_eq!(
+            permission_decision_output(Some(&json!({"decision": "ask"}))),
+            "{}"
+        );
+
+        // Codex 0.173.0 presents a plan as a message: the only hook that
+        // fires is Stop, and it carries no plan.
+        let codex: Value = serde_json::from_str(include_str!(
+            "../../fixtures/hooks/codex-0.173.0-stop-after-plan.json"
+        ))
+        .unwrap();
+        assert!(codex["last_assistant_message"].is_null());
+        assert!(codex.get("tool_name").is_none());
     }
 
     #[test]

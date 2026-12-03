@@ -208,6 +208,7 @@ pub fn run() {
             commands::hooks::sandbox_enable,
             commands::hooks::firewall_status,
             commands::hooks::approval_respond,
+            commands::hooks::plan_respond,
             commands::permissions::permissions_snapshot,
             commands::permissions::permissions_add,
             commands::permissions::permissions_remove,

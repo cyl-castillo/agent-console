@@ -1,0 +1,11 @@
+{
+  "session_id": "01a23c3e-e4b0-7992-87dd-35044c1625b7",
+  "turn_id": "01a23c3f-10a3-7492-a6ca-9172d9d25abf",
+  "transcript_path": "/home/u/.codex/sessions/2026/12/03/rollout-2026-12-03T11-11-24-01a23c3e-e4b0-7992-87dd-35044c1625b7.jsonl",
+  "cwd": "/home/u/proj",
+  "hook_event_name": "Stop",
+  "model": "gpt-6.2-astra",
+  "permission_mode": "default",
+  "stop_hook_active": false,
+  "last_assistant_message": null
+}

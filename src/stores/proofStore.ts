@@ -244,7 +244,7 @@ export function summarizeCases(events: ProofEvent[]): CaseSummary[] {
     };
     c.events += 1;
     if (e.kind === "prompt") c.turns += 1;
-    if (e.kind === "approval_decision") c.approvals += 1;
+    if (e.kind === "approval_decision" || e.kind === "plan_decision") c.approvals += 1;
     if (e.ts > c.lastTs) c.lastTs = e.ts;
     by.set(e.caseId, c);
   }
@@ -323,6 +323,17 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
       if (e.termId) t.termId = e.termId;
       if (e.sessionId) t.sessionId = e.sessionId;
       if (typeof p.cwd === "string" && p.cwd) t.cwd = p.cwd;
+    } else if (e.kind === "plan_decision") {
+      // U4a: the human's answer to a plan — refused in the console, or
+      // approved in the engine's dialog and recorded from its report.
+      t.approvals.push({
+        tool: "plan",
+        decision: typeof p.decision === "string" ? p.decision : undefined,
+        reason:
+          p.where === "terminal"
+            ? `in the terminal${typeof p.permissionMode === "string" ? `, continuing in ${p.permissionMode}` : ""} (as the engine reported)`
+            : "in the console",
+      });
     } else if (e.kind === "approval_decision") {
       t.approvals.push({
         tool: typeof p.tool === "string" ? p.tool : undefined,

@@ -1,0 +1,21 @@
+{
+  "session_id": "58440d8b-4b8b-4dfb-83f8-bb6f60a6df27",
+  "transcript_path": "/home/u/.claude/projects/-home-u-proj/58440d8b-4b8b-4dfb-83f8-bb6f60a6df27.jsonl",
+  "cwd": "/home/u/proj",
+  "scratchpad_dir": "/tmp/claude-1000/-home-u-proj/58440d8b-4b8b-4dfb-83f8-bb6f60a6df27/scratchpad",
+  "prompt_id": "fc163579-fad1-4d36-92cd-a73cb15f9aa1",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "ExitPlanMode",
+  "tool_input": {},
+  "tool_response": {
+    "plan": "# Plan: create hello.txt\n\n## Context\nThe user wants a file `hello.txt` containing the word \"hi\" in the working directory (`/home/u/proj`).\n\n## Steps\n1. Create `hello.txt` in the working directory with the content `hi` (followed by a trailing newline), using the Write tool.\n\n## Verification\n- Read `hello.txt` and confirm it contains exactly `hi`.\n",
+    "isAgent": false,
+    "filePath": "/home/u/.claude/plans/plan-to-create-hello-txt-cozy-tide-of-58440d8b-4b8b-4dfb-83f8-bb6f60a6df27.md"
+  },
+  "tool_use_id": "toolu_01Vi5ZpMyj8w2oKBVsPRW2ug",
+  "duration_ms": 8
+}

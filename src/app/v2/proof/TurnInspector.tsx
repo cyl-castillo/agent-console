@@ -59,7 +59,7 @@ export function TurnInspector() {
                 <span className="font-code tabular-nums">{fmt(e.ts)}</span>
                 <Chip
                   tone={
-                    e.kind === "approval_decision"
+                    e.kind === "approval_decision" || e.kind === "plan_decision"
                       ? "warn"
                       : e.kind === "turn_end"
                         ? "ok"

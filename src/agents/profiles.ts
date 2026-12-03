@@ -167,7 +167,8 @@ const CLAUDE_MODES: AgentModePreset[] = [
   {
     value: "plan",
     label: "Plan",
-    intent: "Reads and proposes a plan; no edits until you approve it",
+    intent:
+      "Reads and proposes a plan; no edits until you approve it. The plan shows as a card; you approve it in Claude's own dialog and the ledger records it",
     launchArgs: " --permission-mode plan",
     liveInput: "/plan",
   },
@@ -214,7 +215,8 @@ const CODEX_MODES: AgentModePreset[] = [
   {
     value: "plan",
     label: "Plan",
-    intent: "Sent now as /plan; Codex has no launch flag for it",
+    intent:
+      "Sent now as /plan; Codex has no launch flag for it. Codex asks to implement the plan in its own dialog: no plan card here, and that answer is not in the ledger",
     liveInput: "/plan",
   },
 ];
@@ -231,7 +233,8 @@ const OPENCODE_MODES: AgentModePreset[] = [
   {
     value: "plan",
     label: "Plan",
-    intent: "The plan agent: reads and proposes, does not edit",
+    intent:
+      "The plan agent: reads and proposes, does not edit. OpenCode presents the plan as a message: no plan card here, and nothing about it in the ledger",
     launchArgs: " --agent plan",
   },
 ];

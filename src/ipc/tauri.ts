@@ -305,6 +305,10 @@ export const ipc = {
   hooksInstall: () => invoke<HooksStatus>("hooks_install"),
   hooksUninstall: () => invoke<HooksStatus>("hooks_uninstall"),
 
+  /// U4a: answer a plan — refuse it, or leave it to the agent's own dialog.
+  planRespond: (id: string, decision: "reject" | "request_changes" | "terminal") =>
+    invoke<void>("plan_respond", { id, decision }),
+
   approvalRespond: (
     id: string,
     decision: "allow" | "deny" | "ask",

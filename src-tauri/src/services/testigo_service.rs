@@ -344,6 +344,10 @@ struct Inner {
     /// can name what it approved — and land in the SAME ledger the request
     /// did — even though the respond() path only carries the id.
     approvals: HashMap<String, (Option<String>, Option<String>, String)>,
+    /// term_id -> approval id of the plan that terminal's agent presented
+    /// and nobody has decided in the console (U4a). The engine's own dialog
+    /// may still approve it: its report closes the entry as `plan_decision`.
+    open_plans: HashMap<String, String>,
     /// term_id -> corpus doc ids the inject endpoint just handed the agent.
     /// Consumed by the NEXT prompt of that terminal: the injection happens
     /// inside the UserPromptSubmit hook, before the prompt event reaches the
@@ -737,6 +741,9 @@ impl TestigoService {
                     json!({ "interrupted": true, "superseded": true }),
                 )?;
             }
+            // A new prompt: the engine's plan dialog is no longer up, and a
+            // plan it would have reported approved, it already did.
+            inner.open_plans.remove(t);
             inner.turns.insert(
                 t.to_string(),
                 TurnState {
@@ -1773,6 +1780,13 @@ impl TestigoService {
             id.to_string(),
             (term_id.clone(), tool.clone(), project_root.to_string()),
         );
+        if let (Some(t), true) = (
+            term_id.as_deref(),
+            tool.as_deref().is_some_and(is_plan_tool),
+        ) {
+            // A newer plan on the same terminal replaces the one before it.
+            inner.open_plans.insert(t.to_string(), id.to_string());
+        }
         let turn_id = term_id
             .as_deref()
             .and_then(|t| inner.turns.get(t))
@@ -1826,6 +1840,98 @@ impl TestigoService {
         policy: Option<&str>,
         via: Option<Value>,
     ) -> AppResult<ProofEvent> {
+        self.decide_approval(project_root, ts, id, decision, reason, policy, via, None)
+    }
+
+    /// U4a: the human refused a plan in the console. `changes_requested`
+    /// when they are sending the agent what to change (it follows as their
+    /// next prompt), `rejected` otherwise. The engine gets a plain "deny"
+    /// either way. An id that is not a plan's records as the ordinary
+    /// approval decision it is.
+    pub fn on_plan_refused(
+        &self,
+        project_root: &str,
+        ts: i64,
+        id: &str,
+        changes_requested: bool,
+        reason: Option<&str>,
+    ) -> AppResult<ProofEvent> {
+        let outcome = if changes_requested {
+            "changes_requested"
+        } else {
+            "rejected"
+        };
+        self.decide_approval(
+            project_root,
+            ts,
+            id,
+            "deny",
+            reason,
+            None,
+            None,
+            Some(outcome),
+        )
+    }
+
+    /// U4a: the engine reports that its plan tool completed — the human
+    /// approved the plan in the engine's own dialog (a hook cannot: Claude
+    /// 2.1.334 ignores an "allow" for it and asks anyway). Recorded only for
+    /// a plan this console witnessed being presented on that terminal and
+    /// did not refuse; `observed` says the console saw the engine's report,
+    /// not the keypress. `permission_mode` is the mode the engine says it
+    /// left plan mode for. None ⇒ no open plan: nothing to decide, nothing
+    /// recorded.
+    pub fn on_plan_approved(
+        &self,
+        project_root: &str,
+        ts: i64,
+        term_id: &str,
+        session_id: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> AppResult<Option<ProofEvent>> {
+        let mut inner = self.inner.lock();
+        let Some(id) = inner.open_plans.remove(term_id) else {
+            return Ok(None);
+        };
+        inner.approvals.remove(&id);
+        let turn_id = inner.turns.get(term_id).map(|s| s.turn_id.clone());
+        let case = Self::case_for(&inner, Some(term_id));
+        let mut payload = json!({
+            "approvalId": id,
+            "decision": "approved",
+            "where": "terminal",
+            "observed": "engine_report",
+        });
+        if let Some(mode) = permission_mode.filter(|m| is_mode_word(m)) {
+            payload["permissionMode"] = json!(mode);
+        }
+        Self::record(
+            &mut inner,
+            project_root,
+            ts,
+            case,
+            turn_id,
+            "plan_decision",
+            Some(term_id.to_string()),
+            session_id.map(String::from),
+            "human",
+            payload,
+        )
+        .map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_approval(
+        &self,
+        project_root: &str,
+        ts: i64,
+        id: &str,
+        decision: &str,
+        reason: Option<&str>,
+        policy: Option<&str>,
+        via: Option<Value>,
+        plan_outcome: Option<&str>,
+    ) -> AppResult<ProofEvent> {
         let mut inner = self.inner.lock();
         // remove(): one decision closes one request. A post-restart decision
         // (empty map) still records, just without tool/term context — and in
@@ -1848,6 +1954,42 @@ impl TestigoService {
             .ok()
             .flatten()
             .map(|p| crate::services::policy_service::hash(&p));
+        // U4a: a plan refused here is a decision on the plan, whoever's
+        // surface carried the "deny" (the card, a paired device). "ask" and
+        // "external" decide nothing: the plan stays open for the engine's
+        // own dialog, and those lines stay what they were.
+        // After a restart the request's tool is unknown here; the caller of
+        // `on_plan_refused` has checked the pending request itself.
+        let is_plan = match tool.as_deref() {
+            Some(t) => is_plan_tool(t),
+            None => plan_outcome.is_some(),
+        };
+        if decision == "deny" && is_plan {
+            if let Some(t) = term_id.as_deref() {
+                if inner.open_plans.get(t).map(String::as_str) == Some(id) {
+                    inner.open_plans.remove(t);
+                }
+            }
+            return Self::record(
+                &mut inner,
+                project_root,
+                ts,
+                case,
+                turn_id,
+                "plan_decision",
+                term_id,
+                None,
+                "human",
+                json!({
+                    "approvalId": id,
+                    "decision": plan_outcome.unwrap_or("rejected"),
+                    "where": "console",
+                    "reason": reason,
+                    "policyHash": policy_hash,
+                    "via": via,
+                }),
+            );
+        }
         Self::record(
             &mut inner,
             project_root,
@@ -2164,6 +2306,14 @@ pub fn anchor_head(repo: &Path, seq: u64, hash: &str, ts: i64) -> AppResult<()> 
     Ok(())
 }
 
+/// The tool an engine presents a plan through (Claude's `ExitPlanMode`).
+/// Codex and OpenCode present theirs as a message, with no tool call.
+pub const PLAN_TOOL: &str = "ExitPlanMode";
+
+pub fn is_plan_tool(tool: &str) -> bool {
+    tool == PLAN_TOOL
+}
+
 /// A permission mode as an engine names it: a short run of ASCII letters
 /// (`default`, `acceptEdits`, `plan`, `auto`, `bypassPermissions`…). A mode
 /// from a newer CLI passes; anything else never reaches the ledger.
@@ -2342,6 +2492,119 @@ mod tests {
         assert_eq!(close.payload["interrupted"], true);
         assert_eq!(close.payload["superseded"], true);
         assert_eq!(close.seq + 1, second.seq, "right before the new prompt");
+        // U4a — the plan is a decision. Same data dir, its own project.
+        {
+            let root = "/proj/plan";
+            let plan_req = |id: &str, term: &str, ts: i64| {
+                json!({ "id": id, "tool": PLAN_TOOL, "termId": term, "ts": ts,
+                        "input": { "plan": "# Plan\n1. do it" } })
+            };
+            let kinds = |svc: &TestigoService| -> Vec<(String, Value)> {
+                svc.list(root, None, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|e| e.kind == "plan_decision" || e.kind == "approval_decision")
+                    .map(|e| (e.kind, e.payload))
+                    .collect()
+            };
+            svc.on_prompt(root, 10, Some("p1"), None, Some("plan it"), None, None)
+                .unwrap();
+            // Refused in the console: a plan_decision by the human.
+            svc.on_approval_request(root, &plan_req("a1", "p1", 11))
+                .unwrap();
+            let refused = svc
+                .on_plan_refused(root, 12, "a1", true, Some("changes follow"))
+                .unwrap();
+            assert_eq!(refused.kind, "plan_decision");
+            assert_eq!(refused.actor, "human");
+            assert_eq!(refused.payload["decision"], "changes_requested");
+            assert_eq!(refused.payload["where"], "console");
+            assert_eq!(refused.payload["approvalId"], "a1");
+            // A refused plan is closed: a later report approves nothing.
+            assert!(svc
+                .on_plan_approved(root, 13, "p1", None, Some("default"))
+                .unwrap()
+                .is_none());
+            // A plain "deny" (a paired device, the old modal) is `rejected`.
+            svc.on_approval_request(root, &plan_req("a2", "p1", 14))
+                .unwrap();
+            let denied = svc
+                .on_approval_decision(root, 15, "a2", "deny", None, None)
+                .unwrap();
+            assert_eq!(denied.kind, "plan_decision");
+            assert_eq!(denied.payload["decision"], "rejected");
+            // Left to the terminal: "ask" decides nothing and keeps the plan
+            // open; the engine's report then records the approval, with the
+            // mode it left plan mode for and how the console knows.
+            svc.on_approval_request(root, &plan_req("a3", "p1", 16))
+                .unwrap();
+            let asked = svc
+                .on_approval_decision(root, 17, "a3", "ask", None, None)
+                .unwrap();
+            assert_eq!(asked.kind, "approval_decision");
+            let approved = svc
+                .on_plan_approved(root, 18, "p1", Some("s"), Some("acceptEdits"))
+                .unwrap()
+                .expect("the open plan was approved");
+            assert_eq!(approved.kind, "plan_decision");
+            assert_eq!(approved.actor, "human");
+            assert_eq!(approved.payload["decision"], "approved");
+            assert_eq!(approved.payload["where"], "terminal");
+            assert_eq!(approved.payload["observed"], "engine_report");
+            assert_eq!(approved.payload["approvalId"], "a3");
+            assert_eq!(approved.payload["permissionMode"], "acceptEdits");
+            // One plan, one approval; a mode that is not a word is dropped.
+            assert!(svc
+                .on_plan_approved(root, 19, "p1", None, None)
+                .unwrap()
+                .is_none());
+            svc.on_approval_request(root, &plan_req("a4", "p1", 20))
+                .unwrap();
+            let odd = svc
+                .on_plan_approved(root, 21, "p1", None, Some("x y"))
+                .unwrap()
+                .unwrap();
+            assert!(odd.payload.get("permissionMode").is_none());
+            // A plan nobody answered before the next prompt is not approved
+            // by a report that comes after it, nor is one on another terminal.
+            svc.on_approval_request(root, &plan_req("a5", "p1", 22))
+                .unwrap();
+            svc.on_prompt(root, 23, Some("p1"), None, Some("never mind"), None, None)
+                .unwrap();
+            assert!(svc
+                .on_plan_approved(root, 24, "p1", None, None)
+                .unwrap()
+                .is_none());
+            assert!(svc
+                .on_plan_approved(root, 25, "other", None, None)
+                .unwrap()
+                .is_none());
+            // The plan tool with no plan presented (bypass mode): no decision.
+            assert_eq!(
+                kinds(&svc)
+                    .iter()
+                    .filter(|(k, _)| k == "plan_decision")
+                    .count(),
+                4
+            );
+            // A tool that is not the plan tool keeps its approval_decision.
+            svc.on_approval_request(
+                root,
+                &json!({ "id": "b1", "tool": "Bash", "termId": "p1", "ts": 26 }),
+            )
+            .unwrap();
+            let bash = svc.on_plan_refused(root, 27, "b1", false, None).unwrap();
+            assert_eq!(bash.kind, "approval_decision");
+            // After a restart the request is not in memory: the refusal the
+            // command already checked against the pending file still records.
+            let late = svc.on_plan_refused(root, 28, "gone", false, None).unwrap();
+            assert_eq!(late.kind, "plan_decision");
+            assert_eq!(late.payload["decision"], "rejected");
+            assert!(
+                svc.verify(root).unwrap().ok,
+                "the chain holds with plan_decision"
+            );
+        }
         // A terminal with no open turn gets no close.
         svc.on_prompt(root, 6, Some("t2"), None, Some("other"), None, None)
             .unwrap();
