@@ -109,6 +109,29 @@ pub fn testigo_budget_event(
     )
 }
 
+/// U5a: the human sent the agent a batch of line comments on the diff.
+/// Records one `review_comment` line; the comments themselves travel to the
+/// agent as a prompt, typed by the webview through the PTY.
+#[tauri::command(async)]
+pub fn testigo_review_comments(
+    project_root: String,
+    term_id: Option<String>,
+    session_id: Option<String>,
+    comments: Vec<crate::services::testigo_service::ReviewCommentIn>,
+    state: State<'_, AppState>,
+) -> AppResult<ProofEvent> {
+    state.testigo.on_review_comments(
+        &project_root,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+        term_id.as_deref(),
+        session_id.as_deref(),
+        &comments,
+    )
+}
+
 /// F10: the work moved to another engine/model because the budget or the
 /// quota ran out — `model_switch {reason, to, toEngine, toTermId, handoff}`.
 #[tauri::command(async)]

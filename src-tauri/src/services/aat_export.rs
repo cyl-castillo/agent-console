@@ -212,6 +212,12 @@ fn map_kind(e: &ProofEvent) -> Mapped {
             outcome: "escalated",
             phase: "concurrent",
         },
+        // U5a: the human's review of the diff, sent back to the agent.
+        "review_comment" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "post_execution",
+        },
         "budget_decision" => {
             let stop = p.get("decision").and_then(Value::as_str) == Some("stop");
             Mapped {
@@ -769,6 +775,7 @@ Mapping from the Testigo ledger (the console's native chain):
 | prompt | decision | concurrent | success |
 | approval_request | escalation | pre_execution | escalated |
 | approval_decision | decision | pre_execution | success / denied |
+| review_comment | decision | post_execution | success (line comments on the diff the human sent to the agent as a prompt) |
 | plan_decision | decision | pre_execution | success (approved in the engine's own dialog; `observed: engine_report`) / denied (rejected or changes_requested in the console) |
 | tool_result, check_run | tool_response | post_execution | success / failure / partial (check `empty`, `unknown`, `interrupted`) |
 | verification | decision | post_execution | success (verified / checked / no_claim) / failure (claim_contradicted) / partial (unverified_claim, stale_check, unwitnessed) |
@@ -910,6 +917,19 @@ mod tests {
         assert_eq!(p("approved").outcome, "success");
         assert_eq!(p("rejected").outcome, "denied");
         assert_eq!(p("changes_requested").outcome, "denied");
+        // U5a: a review sent back to the agent is a decision after the work.
+        let review = map_kind(&ev(
+            1,
+            1,
+            "review_comment",
+            "t",
+            "human",
+            json!({ "count": 2 }),
+        ));
+        assert_eq!(
+            (review.action_type, review.phase, review.outcome),
+            ("decision", "post_execution", "success")
+        );
         // It sits in a session's chain like any other record.
         let events = [
             ev(

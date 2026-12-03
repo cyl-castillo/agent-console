@@ -1691,3 +1691,84 @@ test("U4b: a task with no end is running only while the agent's own process is a
   await expect(first).toContainText("No end recorded");
   await expect(page.getByTestId("agent-tasks")).not.toContainText("Running");
 });
+
+test("U5a: three line comments on the diff go to the agent as one prompt, in order, and into the ledger", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions-changes");
+  await expect(page.getByTestId("review-hint")).toContainText("Click a line number");
+  const comment = async (line: number, text: string) => {
+    await page.getByRole("button", { name: `Comment on src/api.ts:${line}`, exact: true }).click();
+    const box = page.getByRole("textbox", { name: `Comment on src/api.ts:${line}` });
+    await expect(box).toBeFocused();
+    await box.fill(text);
+    await page.getByRole("button", { name: "Add comment" }).click();
+    await expect(box).toHaveCount(0);
+  };
+  // Written out of order, on purpose.
+  await comment(16, "Say which status in the message");
+  await comment(12, "Keep the header on one line");
+  // The keyboard adds one too.
+  await page.getByRole("button", { name: "Comment on src/api.ts:14", exact: true }).click();
+  const third = page.getByRole("textbox", { name: "Comment on src/api.ts:14" });
+  await third.fill("Why a new error type?");
+  await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
+  await third.press("Control+Enter");
+  await expect(third).toHaveCount(0);
+
+  const bar = page.getByTestId("review-bar");
+  await expect(bar).toContainText("3 review comments");
+  // The list is folded until asked for: the diff is what is being read.
+  await expect(bar.getByRole("listitem")).toHaveCount(0);
+  await bar.getByRole("button", { name: "Show" }).click();
+  // Read in file order, top to bottom, whatever order they were written in.
+  await expect(bar.getByRole("listitem")).toHaveText([
+    /src\/api\.ts:12.*Keep the header/s,
+    /src\/api\.ts:14.*Why a new error type/s,
+    /src\/api\.ts:16.*Say which status/s,
+  ]);
+  // A line with a comment says so to a screen reader.
+  await expect(
+    page.getByRole("button", { name: "Comment on src/api.ts:12 (1 already)" }),
+  ).toBeVisible();
+  // The removed side of a replaced line takes a comment too, on the old file.
+  await expect(
+    page.getByRole("button", { name: "Comment on src/api.ts:13 (removed line)", exact: true }),
+  ).toBeVisible();
+  // One can be taken back before sending.
+  await bar.getByRole("button", { name: "Remove the comment on src/api.ts:14" }).click();
+  await expect(bar).toContainText("2 review comments");
+  await comment(14, "Why a new error type?");
+
+  await page.getByTestId("review-send").click();
+  // One ledger line for the batch, with the three references in order.
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const log = (
+          window as unknown as {
+            __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+          }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "testigo_review_comments");
+        return log.map((l) =>
+          (l.args.comments as { path: string; line: number; side: string }[]).map(
+            (c) => `${c.path}:${c.line}:${c.side}`,
+          ),
+        );
+      }),
+    )
+    .toEqual([["src/api.ts:12:new", "src/api.ts:14:new", "src/api.ts:16:new"]]);
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByTestId("review-hint")).toBeVisible();
+  // One prompt, waiting in the session's queue like any other the human wrote.
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  const queue = page.getByTestId("prompt-queue").getByRole("listitem");
+  await expect(queue).toHaveCount(1);
+  await expect(queue).toContainText("Review comments on the current changes (3):");
+  const text = (await queue.textContent()) ?? "";
+  const order = ["1. src/api.ts:12", "2. src/api.ts:14", "3. src/api.ts:16"].map((r) =>
+    text.indexOf(r),
+  );
+  expect(order.every((i) => i >= 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+});

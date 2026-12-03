@@ -473,6 +473,19 @@ ProofEvent {
   2.1.333). Codex 0.172 solo emite `default` o `bypassPermissions`: no distingue su modo Plan
   ni sus perfiles de permisos. OpenCode no lo informa y el campo queda ausente. Solo se acepta
   una palabra de letras ASCII (≤ 32); cualquier otra cosa se descarta. Sin bump de formato.
+- **U5a — La revisión vuelve al agente (`review_comment`, aditivo)** 2026-12-03: cuando el
+  humano comenta líneas del diff en Changes y envía la revisión, queda UN evento
+  `review_comment` por lote (actor `human`): `count`, `comments` (cada uno con `path`
+  relativo al repo, `line`, `side` — `new`, u `old` para una línea eliminada — y `text`),
+  `truncated` y `deliveredAs: "prompt"`. Los comentarios viajan al agente como un solo prompt
+  tipeado por el PTY (por la cola de prompts); ese texto lo registra además el evento `prompt`
+  cuando dispara el hook del engine. Esta línea es la que dice que ese prompt fue una revisión
+  y de qué líneas. El texto pasa por la redacción de secretos y se acota (2000 caracteres por
+  comentario, 50 comentarios por lote); la ruta es un dato, nunca un nombre de archivo que se
+  abra. Se registra al enviar, antes de que el prompt salga: si el humano después quita el
+  prompt de la cola, la línea queda (dice que se envió a la cola, no que el agente lo leyó).
+  Los tres engines: es texto a la sesión. Export AAT: `decision` / `post_execution` /
+  `success`. Sin bump de formato.
 - **U4a — El plan es una decisión (`plan_decision`, aditivo)** 2026-12-03: cuando el agente
   presenta un plan, la respuesta del humano queda como evento `plan_decision` (actor `human`),
   ligado por `approvalId` al `approval_request` que trae el plan. `decision` es `approved`,
