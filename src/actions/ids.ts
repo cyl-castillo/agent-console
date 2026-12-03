@@ -11,6 +11,7 @@ export const ACTION_IDS = [
   "nav.terminal",
   "nav.changes",
   "nav.preview",
+  "nav.agent_tasks",
   "nav.skills",
   "nav.permissions",
   "nav.advisor",

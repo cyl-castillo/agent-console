@@ -323,6 +323,7 @@ pub fn run() {
             commands::sponsor::sponsor_get,
             commands::sponsor::sponsor_set,
             commands::transcript::transcript_watch,
+            commands::transcript::session_tasks,
             commands::transcript::transcript_unwatch,
             commands::harness_lab::harness_lab_get,
             commands::harness_lab::harness_lab_set_config,

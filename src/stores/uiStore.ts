@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type CenterTab = "terminal" | "changes" | "preview";
+export type CenterTab = "terminal" | "changes" | "agentTasks" | "preview";
 
 /// Shell-level UI state: which center tab is up, which side panels are open,
 /// whether the composer is showing. Lives in a store (not App state) so the

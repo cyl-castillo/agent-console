@@ -1647,3 +1647,47 @@ test("composer: the bottom row fits the centre column — Send, Queue and Interr
   await prompt.fill("next");
   await fits("Claude, narrow window with the list open");
 });
+
+test("U4b: Agent tasks lists the session's subagents and background commands, read-only", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions-agent-tasks");
+  await expect(page.getByRole("tab", { name: "Agent tasks" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const view = page.getByTestId("agent-tasks");
+  await expect(view).toBeVisible();
+  const subagents = view.getByRole("region", { name: "Subagents" });
+  const commands = view.getByRole("region", { name: "Background commands" });
+  // Newest first; a task with no end, on a live session, is running.
+  await expect(subagents.getByRole("listitem")).toHaveCount(2);
+  await expect(subagents.getByRole("listitem").first()).toContainText("Review the limiter tests");
+  await expect(subagents.getByRole("listitem").first()).toContainText("Running");
+  await expect(subagents.getByRole("listitem").last()).toContainText("Completed");
+  await expect(commands.getByRole("listitem")).toHaveCount(2);
+  await expect(commands).toContainText("npm run dev -- --port 5173");
+  await expect(commands).toContainText("Failed");
+  // What does not exist is said, not left blank.
+  await expect(page.getByTestId("agent-tasks-todo")).toContainText("no task-list tool");
+  // Read-only: the one button re-reads; nothing starts or stops a task.
+  await expect(view.getByRole("button")).toHaveCount(1);
+  await expect(view.getByRole("button", { name: "Refresh" })).toBeVisible();
+});
+
+test("U4b: a task with no end is running only while the agent's own process is alive", async ({
+  page,
+}) => {
+  // No agent process is found for this conversation (the fixtures' default):
+  // the terminal is live, but nothing says the agent in it still is.
+  await openV2(page, "app-v2--sessions");
+  await page.getByRole("tab", { name: "Agent tasks" }).click();
+  const first = page
+    .getByTestId("agent-tasks")
+    .getByRole("region", { name: "Subagents" })
+    .getByRole("listitem")
+    .first();
+  await expect(first).toContainText("Review the limiter tests");
+  await expect(first).toContainText("No end recorded");
+  await expect(page.getByTestId("agent-tasks")).not.toContainText("Running");
+});

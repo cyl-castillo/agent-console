@@ -14,6 +14,7 @@ import {
   gitStatus,
   defaultFixtures,
   NOW,
+  sessions,
 } from "../dev/fixtures/defaults";
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
@@ -29,7 +30,7 @@ import { useSessionStore } from "../stores/sessionStore";
 import { useShellStore } from "../stores/shellStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
 import { useToastStore } from "../stores/toastStore";
-import { useUIStore } from "../stores/uiStore";
+import { useUIStore, type CenterTab } from "../stores/uiStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { defaultDisabled, useModulesStore } from "../stores/modulesStore";
 import { useWatchStore } from "../stores/watchStore";
@@ -48,7 +49,7 @@ interface Opts {
   /// Let the shell land on its own (F4): no explicit goTo in play.
   landing?: boolean;
   tab?: WorkbenchTab;
-  centerTab?: "terminal" | "changes" | "preview";
+  centerTab?: CenterTab;
   liveTerminal?: boolean;
   /// A new install (core profile). Every other story is an install that was
   /// already in use: nothing switched off except the experimental modules.
@@ -231,6 +232,15 @@ export const SessionsApprovalInline = scenario({
   destination: "sessions",
   fixtures: { approvals_pending: [pendingApproval] },
   after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
+});
+/// U4b: the session's subagents and background commands, read-only.
+export const SessionsAgentTasks = scenario({
+  destination: "sessions",
+  centerTab: "agentTasks",
+  // The demo session's agent process is alive: its open tasks are running.
+  fixtures: {
+    term_agent_sessions: [{ termKey: "sess-auth", sessionId: sessions[0].agentSessionId }],
+  },
 });
 export const SessionsBooting = scenario({
   destination: "sessions",
