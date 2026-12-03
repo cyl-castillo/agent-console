@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useChangesStore } from "../stores/changesStore";
 import { DiffViewer } from "./DiffViewer";
+import { ReviewCommentsBar } from "./ReviewCommentsBar";
 import { SideBySideDiffViewer } from "./SideBySideDiffViewer";
 import { ChangeTree } from "./ChangeTree";
 import { BranchSwitcher } from "./BranchSwitcher";
+import { useSessionStore } from "../stores/sessionStore";
+import { useTerminalsStore } from "../stores/terminalsStore";
 import { confirmDialog } from "../stores/confirmStore";
 
 const SUBJECT_LIMIT = 72;
@@ -39,6 +42,12 @@ export function ChangesView() {
   } = useChangesStore();
 
   const [diffMode, setDiffMode] = useState<"unified" | "split">("split");
+  // U5a: line comments go to the agent of the session on stage.
+  const activeSession = useTerminalsStore((s) => s.sessions.find((t) => t.id === s.activeId));
+  const projectRoot = useSessionStore((s) => s.project?.root);
+  const commentTarget =
+    activeSession && selected ? { sessionId: activeSession.id, path: selected } : undefined;
+  const fileOrder = useMemo(() => (status?.changes ?? []).map((c) => c.path), [status]);
   const [amend, setAmend] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const commitRef = useRef<HTMLTextAreaElement>(null);
@@ -354,6 +363,11 @@ export function ChangesView() {
       </div>
 
       <div className="changes-diff">
+        <ReviewCommentsBar
+          session={activeSession}
+          projectRoot={projectRoot}
+          fileOrder={fileOrder}
+        />
         <div className="diff-toolbar">
           <span className="spacer" />
           <div className="diff-mode-toggle">
@@ -375,9 +389,9 @@ export function ChangesView() {
         </div>
         {selected ? (
           diffMode === "split" ? (
-            <SideBySideDiffViewer diff={diff} />
+            <SideBySideDiffViewer diff={diff} comments={commentTarget} />
           ) : (
-            <DiffViewer diff={diff} />
+            <DiffViewer diff={diff} comments={commentTarget} />
           )
         ) : (
           <div className="placeholder">Select a file.</div>

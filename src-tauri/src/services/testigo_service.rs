@@ -1476,6 +1476,63 @@ impl TestigoService {
         )
     }
 
+    /// U5a: the human reviewed the diff and sent the agent a batch of line
+    /// comments. One `review_comment` line per batch (actor human): which
+    /// files and lines, and what was said about each. The comments also
+    /// reach the agent as one prompt, which the `prompt` event records when
+    /// the engine's hook fires; this line is what says that prompt was a
+    /// review, and of what. Text is redacted and bounded like everything
+    /// the ledger keeps; a path is data here, never a filename.
+    pub fn on_review_comments(
+        &self,
+        project_root: &str,
+        ts: i64,
+        term_id: Option<&str>,
+        session_id: Option<&str>,
+        comments: &[ReviewCommentIn],
+    ) -> AppResult<ProofEvent> {
+        if comments.is_empty() {
+            return Err(AppError::InvalidArgument("no review comments".into()));
+        }
+        let kept: Vec<Value> = comments
+            .iter()
+            .take(REVIEW_COMMENTS_MAX)
+            .map(|c| {
+                json!({
+                    "path": bounded_text(&c.path, REVIEW_PATH_MAX),
+                    "line": c.line,
+                    "side": if c.side == "old" { "old" } else { "new" },
+                    "text": bounded_text(
+                        &crate::services::redact::redact_secrets(&c.text),
+                        REVIEW_TEXT_MAX,
+                    ),
+                })
+            })
+            .collect();
+        let mut inner = self.inner.lock();
+        let turn_id = term_id
+            .and_then(|t| inner.turns.get(t))
+            .map(|s| s.turn_id.clone());
+        let case = Self::case_for(&inner, term_id);
+        Self::record(
+            &mut inner,
+            project_root,
+            ts,
+            case,
+            turn_id,
+            "review_comment",
+            term_id.map(String::from),
+            session_id.map(String::from),
+            "human",
+            json!({
+                "count": comments.len(),
+                "comments": kept,
+                "truncated": comments.len() > REVIEW_COMMENTS_MAX,
+                "deliveredAs": "prompt",
+            }),
+        )
+    }
+
     /// D12: the harness lab's lineage — `experiment_started` /
     /// `experiment_result` — under the console's own actor: an experiment
     /// is the console's act, proposed to the human, never merged by itself.
@@ -2306,6 +2363,38 @@ pub fn anchor_head(repo: &Path, seq: u64, hash: &str, ts: i64) -> AppResult<()> 
     Ok(())
 }
 
+/// U5a: one line comment of a review, as the webview sends it.
+#[derive(serde::Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewCommentIn {
+    /// Repo-relative path of the file the diff is of.
+    pub path: String,
+    /// 1-based line in the new file, or in the old one for a removed line.
+    pub line: u32,
+    /// `new` or `old`.
+    pub side: String,
+    pub text: String,
+}
+
+/// A batch is a review, not a document: the ledger keeps the first ones.
+pub const REVIEW_COMMENTS_MAX: usize = 50;
+const REVIEW_TEXT_MAX: usize = 2000;
+const REVIEW_PATH_MAX: usize = 512;
+
+/// At most `max` characters, no control characters but newline and tab.
+fn bounded_text(s: &str, max: usize) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    if clean.chars().count() <= max {
+        return clean;
+    }
+    let mut out: String = clean.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
 /// The tool an engine presents a plan through (Claude's `ExitPlanMode`).
 /// Codex and OpenCode present theirs as a message, with no tool call.
 pub const PLAN_TOOL: &str = "ExitPlanMode";
@@ -2492,6 +2581,71 @@ mod tests {
         assert_eq!(close.payload["interrupted"], true);
         assert_eq!(close.payload["superseded"], true);
         assert_eq!(close.seq + 1, second.seq, "right before the new prompt");
+        // U5a — a review sent to the agent. Same data dir, its own project.
+        {
+            let root = "/proj/review";
+            let c = |path: &str, line: u32, side: &str, text: &str| ReviewCommentIn {
+                path: path.into(),
+                line,
+                side: side.into(),
+                text: text.into(),
+            };
+            svc.on_prompt(root, 30, Some("r1"), None, Some("do it"), None, None)
+                .unwrap();
+            let ev = svc
+                .on_review_comments(
+                    root,
+                    31,
+                    Some("r1"),
+                    Some("sess"),
+                    &[
+                        c("src/a.ts", 12, "new", "rename this"),
+                        c("src/a.ts", 3, "old", "why was this removed?"),
+                        c(
+                            "b.rs",
+                            7,
+                            "weird",
+                            "token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\u{7}here",
+                        ),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(ev.kind, "review_comment");
+            assert_eq!(ev.actor, "human");
+            assert_eq!(ev.payload["count"], 3);
+            assert_eq!(ev.payload["truncated"], false);
+            assert_eq!(ev.payload["deliveredAs"], "prompt");
+            let got = ev.payload["comments"].as_array().unwrap();
+            assert_eq!(
+                got[0],
+                json!({ "path": "src/a.ts", "line": 12, "side": "new", "text": "rename this" })
+            );
+            assert_eq!(got[1]["side"], "old");
+            assert_eq!(got[2]["side"], "new", "an unknown side is the new file");
+            let text = got[2]["text"].as_str().unwrap();
+            assert!(!text.contains("sk-ant-api03"), "{text}");
+            assert!(!text.contains('\u{7}'), "control characters are dropped");
+            assert!(ev.turn_id.is_some(), "bound to the terminal's open turn");
+            // Nothing to record is an error, not an empty line.
+            assert!(svc
+                .on_review_comments(root, 32, Some("r1"), None, &[])
+                .is_err());
+            // A huge batch keeps the first ones and says it was cut; a huge
+            // comment is cut too.
+            let many: Vec<ReviewCommentIn> = (0..(REVIEW_COMMENTS_MAX as u32 + 4))
+                .map(|i| c("f", i + 1, "new", &"x".repeat(5000)))
+                .collect();
+            let big = svc.on_review_comments(root, 33, None, None, &many).unwrap();
+            assert_eq!(big.payload["count"], REVIEW_COMMENTS_MAX + 4);
+            assert_eq!(big.payload["truncated"], true);
+            let kept = big.payload["comments"].as_array().unwrap();
+            assert_eq!(kept.len(), REVIEW_COMMENTS_MAX);
+            assert!(kept[0]["text"].as_str().unwrap().chars().count() <= REVIEW_TEXT_MAX + 1);
+            assert!(
+                svc.verify(root).unwrap().ok,
+                "the chain holds with review_comment"
+            );
+        }
         // U4a — the plan is a decision. Same data dir, its own project.
         {
             let root = "/proj/plan";

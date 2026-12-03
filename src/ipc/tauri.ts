@@ -530,6 +530,13 @@ export const ipc = {
       toTermId,
       context,
     }),
+  /// U5a: record a review sent to the agent (one `review_comment` line).
+  testigoReviewComments: (
+    projectRoot: string,
+    termId: string | null,
+    sessionId: string | null,
+    comments: { path: string; line: number; side: "new" | "old"; text: string }[],
+  ) => invoke<ProofEvent>("testigo_review_comments", { projectRoot, termId, sessionId, comments }),
   /// D5: `budget_reached` (no decision) or `budget_decision` into the ledger.
   testigoBudgetEvent: (
     projectRoot: string,

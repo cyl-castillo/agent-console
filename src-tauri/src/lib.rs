@@ -315,6 +315,7 @@ pub fn run() {
             commands::testigo::testigo_export_aat,
             commands::testigo::testigo_verify_aat,
             commands::testigo::testigo_budget_event,
+            commands::testigo::testigo_review_comments,
             commands::testigo::testigo_handoff,
             commands::testigo::testigo_compliance_pack,
             commands::review::review_turn,

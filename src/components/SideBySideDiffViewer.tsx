@@ -1,6 +1,10 @@
+import { LineComment, type CommentTarget } from "./LineComment";
+
 interface Props {
   diff: string;
   empty?: string;
+  /// U5a: take line comments for this file and session (read-only without).
+  comments?: CommentTarget;
 }
 
 interface Row {
@@ -22,7 +26,7 @@ interface Hunk {
   rows: Row[];
 }
 
-export function SideBySideDiffViewer({ diff, empty = "No changes." }: Props) {
+export function SideBySideDiffViewer({ diff, empty = "No changes.", comments }: Props) {
   if (!diff.trim()) return <div className="placeholder">{empty}</div>;
 
   const hunks = parseDiff(diff);
@@ -40,11 +44,29 @@ export function SideBySideDiffViewer({ diff, empty = "No changes." }: Props) {
           <div className="sbs-table">
             {h.rows.map((row, j) => (
               <div key={j} className="sbs-row">
-                <div className="sbs-gutter">{row.oldNo ?? ""}</div>
+                <div className="sbs-gutter">
+                  {/* A removed line is commented on its old number; a line
+                      that still exists, on its new one (the right gutter). */}
+                  {row.newNo === null ? (
+                    <LineComment
+                      target={comments}
+                      line={{ oldNo: row.oldNo, newNo: null, text: row.left.text }}
+                      label={row.oldNo}
+                    />
+                  ) : (
+                    (row.oldNo ?? "")
+                  )}
+                </div>
                 <div className={`sbs-cell sbs-${row.left.kind}`}>
                   {renderSegs(row.left.segs, row.left.text)}
                 </div>
-                <div className="sbs-gutter">{row.newNo ?? ""}</div>
+                <div className="sbs-gutter">
+                  <LineComment
+                    target={comments}
+                    line={{ oldNo: row.oldNo, newNo: row.newNo, text: row.right.text }}
+                    label={row.newNo}
+                  />
+                </div>
                 <div className={`sbs-cell sbs-${row.right.kind}`}>
                   {renderSegs(row.right.segs, row.right.text)}
                 </div>

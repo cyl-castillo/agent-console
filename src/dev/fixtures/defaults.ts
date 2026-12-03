@@ -1546,6 +1546,16 @@ export const defaultFixtures: FixtureMap = {
     prevHash: "",
     hash: "",
   },
+  testigo_review_comments: {
+    seq: 998,
+    ts: NOW,
+    caseId: "case-2026-10-13",
+    kind: "review_comment",
+    actor: "human",
+    payload: { count: 1, comments: [], truncated: false, deliveredAs: "prompt" },
+    prevHash: "",
+    hash: "",
+  },
   testigo_budget_event: {
     seq: 999,
     ts: NOW,
