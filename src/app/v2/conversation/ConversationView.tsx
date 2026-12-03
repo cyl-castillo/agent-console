@@ -685,7 +685,12 @@ export function ConversationView() {
             ))}
           </ul>
         )}
-        <div className="flex items-center gap-2">
+        {/* The row wraps: at the default 1280 px with the inspector open the
+            selectors and the actions do not fit on one line, and a row that
+            neither wraps nor shrinks pushed Queue and Send under the
+            inspector. The actions travel as one right-aligned group, so Send
+            is always at the row's bottom right and Interrupt beside it. */}
+        <div className="flex flex-wrap items-center gap-2">
           <Tooltip
             content={drawerOpen ? "Hide the terminal (Ctrl+`)" : "Show the terminal (Ctrl+`)"}
           >
@@ -715,45 +720,46 @@ export function ConversationView() {
               booting={booting}
             />
           )}
-          {liveTurn && (
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {liveTurn && (
+              <Button
+                size="sm"
+                variant="danger"
+                icon={<Square size={12} />}
+                onClick={interrupt}
+                disabled={!!stopping}
+                data-testid="interrupt"
+              >
+                {stopping ? "Stopping…" : "Interrupt"}
+              </Button>
+            )}
             <Button
+              type="button"
+              variant="secondary"
               size="sm"
-              variant="danger"
-              icon={<Square size={12} />}
-              onClick={interrupt}
-              disabled={!!stopping}
-              data-testid="interrupt"
+              disabled={!draft.trim() || !session}
+              trailing={
+                <>
+                  <Kbd>Ctrl</Kbd>
+                  <Kbd>⏎</Kbd>
+                </>
+              }
+              title="Queue for later: sent on its own when the current turn ends"
+              onClick={queueLater}
             >
-              {stopping ? "Stopping…" : "Interrupt"}
+              Queue
             </Button>
-          )}
-          <span className="flex-1" />
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={!draft.trim() || !session}
-            trailing={
-              <>
-                <Kbd>Ctrl</Kbd>
-                <Kbd>⏎</Kbd>
-              </>
-            }
-            title="Queue for later: sent on its own when the current turn ends"
-            onClick={queueLater}
-          >
-            Queue
-          </Button>
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            disabled={!draft.trim()}
-            trailing={<Kbd>⏎</Kbd>}
-            title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
-          >
-            Send
-          </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!draft.trim()}
+              trailing={<Kbd>⏎</Kbd>}
+              title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
+            >
+              Send
+            </Button>
+          </div>
         </div>
       </form>
     </div>

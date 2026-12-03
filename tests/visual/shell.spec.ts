@@ -1551,6 +1551,103 @@ test("U3c: mode, model and effort in the composer — each engine its own modes;
   await expect(page.getByTestId("composer-model")).toHaveAccessibleName(/^Effort:/);
 });
 
+test("composer: the bottom row fits the centre column — Send, Queue and Interrupt stay reachable at both list widths, for each engine", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  const composer = page.getByTestId("composer");
+  const prompt = page.getByLabel("Prompt for the agent");
+  // Every button of the composer is whole inside <main>, is what a click at
+  // its centre lands on (nothing covers it), and overlaps no other button.
+  const fits = async (what: string) => {
+    const report = await page.evaluate(() => {
+      const main = document.querySelector("main")!.getBoundingClientRect();
+      const buttons = [...document.querySelectorAll("[data-testid=composer] button")];
+      const boxes = buttons.map((b) => {
+        const r = b.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          name: (b.getAttribute("aria-label") ?? b.textContent ?? "").trim(),
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          // A disabled button takes no pointer events: nothing to hit-test.
+          covered: !(b as HTMLButtonElement).disabled && !(hit && b.contains(hit)),
+        };
+      });
+      const problems: string[] = [];
+      for (const b of boxes) {
+        if (b.left < main.left || b.right > main.right)
+          problems.push(
+            `${b.name}: x ${b.left}..${b.right} outside main ${main.left}..${main.right}`,
+          );
+        if (b.covered) problems.push(`${b.name}: covered at its centre`);
+      }
+      boxes.forEach((a, i) =>
+        boxes.slice(i + 1).forEach((b) => {
+          if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)
+            problems.push(`${a.name} overlaps ${b.name}`);
+        }),
+      );
+      return { count: boxes.length, problems };
+    });
+    expect(report.count, what).toBeGreaterThanOrEqual(5);
+    expect(report.problems, what).toEqual([]);
+  };
+  const dragListTo = async (px: number) => {
+    const handle = (await page.getByTestId("resize-list").boundingBox())!;
+    const y = handle.y + 100;
+    await page.mouse.move(handle.x + 4, y);
+    await page.mouse.down();
+    // The list starts after the 56 px rail.
+    await page.mouse.move(56 + px, y, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(async () => (await page.locator("main").boundingBox())?.x).toBe(56 + px);
+  };
+  for (const list of [240, 288]) {
+    await dragListTo(list);
+    await expect(page.getByTestId("inspector")).toBeVisible();
+    // Claude, a turn running: terminal, attach, mode, model, effort,
+    // Interrupt, Queue, Send — the fullest row.
+    await page.getByTestId("session-sess-auth").click();
+    await prompt.fill("next");
+    await expect(page.getByTestId("interrupt")).toBeVisible();
+    const send = composer.getByRole("button", { name: /^Send/ });
+    const main = (await page.locator("main").boundingBox())!;
+    const sendBox = (await send.boundingBox())!;
+    expect(sendBox.x + sendBox.width, `Send, list ${list}`).toBeLessThanOrEqual(
+      main.x + main.width,
+    );
+    await fits(`Claude, list ${list}`);
+    // With a setting waiting for a launch the row also carries the notice
+    // and its Relaunch button.
+    await page.getByTestId("composer-effort").click();
+    await page.getByRole("menuitem", { name: /high/ }).first().click();
+    await expect(page.getByTestId("composer-relaunch")).toBeVisible();
+    await fits(`Claude with a pending setting, list ${list}`);
+    await page.getByTestId("composer-effort").click();
+    await page.getByRole("menuitem", { name: /Default effort/ }).click();
+    await expect(page.getByTestId("composer-pending")).toHaveCount(0);
+    // Codex: no effort selector, its own row.
+    await page.getByTestId("session-sess-retry").click();
+    await prompt.fill("next");
+    await expect(page.getByTestId("composer-effort")).toHaveCount(0);
+    await fits(`Codex, list ${list}`);
+  }
+  // Send is operable where it is: the click reaches it and the prompt goes.
+  await composer.getByRole("button", { name: /^Send/ }).click();
+  await expect(prompt).toHaveValue("");
+  // Below 900 px the inspector collapses; with the list summoned the centre
+  // is narrower than at 1280 and the row still fits.
+  await page.setViewportSize({ width: 860, height: 720 });
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-narrow", "true");
+  await fire(page, "ac:toggle-sidebar");
+  await page.getByTestId("session-sess-auth").click();
+  await prompt.fill("next");
+  await fits("Claude, narrow window with the list open");
+});
+
 test("U4b: Agent tasks lists the session's subagents and background commands, read-only", async ({
   page,
 }) => {
