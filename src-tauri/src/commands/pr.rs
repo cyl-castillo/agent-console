@@ -3,7 +3,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::git::{current_repo, ledger_root};
 use crate::error::{AppError, AppResult};
-use crate::services::pr_service::{self, PrDraft, PrOverview};
+use crate::services::pr_service::{self, PrDraft, PrOverview, PrText};
 use crate::state::AppState;
 
 fn now_ms() -> i64 {
@@ -169,6 +169,14 @@ pub fn pr_draft(state: State<'_, AppState>) -> AppResult<PrDraft> {
     let root = ledger_root(&state)?;
     let events = state.testigo.list(&root, None, None)?;
     Ok(pr_service::draft(&pr_service::overview(&repo, &events)?))
+}
+
+/// U6a: the title and description as they may leave the machine, masked.
+/// Asked before anything is pushed: when `changed`, the dialog shows the
+/// masked text for the human to read and send.
+#[tauri::command(async)]
+pub fn pr_redact(title: String, body: String) -> PrText {
+    pr_service::redact_pr_text(&title, &body)
 }
 
 /// U6a: create the pull request, with the title and description the human

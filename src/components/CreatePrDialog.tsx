@@ -28,12 +28,15 @@ export function CreatePrDialog({
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [asDraft, setAsDraft] = useState(false);
+  /// The last attempt found what looks like a credential and masked it.
+  const [masked, setMasked] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     let current = true;
     setDraft(null);
     setError(null);
+    setMasked(false);
     ipc
       .prDraft()
       .then((d) => {
@@ -60,8 +63,17 @@ export function CreatePrDialog({
   const canCreate = !!draft && !nothingToOpen && !!title.trim() && !creating;
   const submit = () => {
     if (!draft || !canCreate) return;
-    void createPr({ title, body, base: draft.base, draft: asDraft }).then((url) => {
-      if (!url) return;
+    setMasked(false);
+    void createPr({ title, body, base: draft.base, draft: asDraft }).then((r) => {
+      if (!r) return;
+      if ("redacted" in r) {
+        // Nothing was pushed or created. The human reads the masked text
+        // and decides again: what is published is what they last saw.
+        setTitle(r.redacted.title);
+        setBody(r.redacted.body);
+        setMasked(true);
+        return;
+      }
       void usePrStore.getState().refresh();
       onOpenChange(false);
     });
@@ -115,6 +127,12 @@ export function CreatePrDialog({
               {draft.branch === draft.base
                 ? `You are on ${draft.base}, the base branch: there is nothing to open a pull request from.`
                 : `This branch has no commits that are not on ${draft.base}.`}
+            </p>
+          )}
+          {masked && (
+            <p role="alert" className="m-0 text-small text-warn" data-testid="create-pr-masked">
+              Something in the title or the description looked like a credential and was masked.
+              Nothing was pushed or created. Read the text below and create it again.
             </p>
           )}
           <Field label="Title">

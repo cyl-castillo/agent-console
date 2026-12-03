@@ -643,11 +643,14 @@ pub fn draft(ov: &PrOverview) -> PrDraft {
         "\nVerified: {} · accepted by a human: {} · unverified: {} · contradicted: {} · not witnessed: {}\n",
         ev.verified, ev.accepted, ev.unverified, ev.contradicted, ev.unbound
     ));
+    // Commit subjects are the repository's text: the proposal is masked
+    // like anything else headed off the machine.
+    let text = redact_pr_text(&title, &body);
     PrDraft {
         branch: ov.branch.clone(),
         base: ev.base.clone(),
-        title,
-        body,
+        title: text.title,
+        body: text.body,
         commits: commits.len(),
     }
 }
@@ -683,6 +686,29 @@ pub fn is_branch_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+}
+
+/// U6a: the title and description as they may leave the machine — with
+/// anything that looks like a credential masked — and whether that changed
+/// them. The human is shown the masked text and creates the pull request
+/// from it: what is published is what they last read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrText {
+    pub title: String,
+    pub body: String,
+    /// Something was masked: the text differs from what was given.
+    pub changed: bool,
+}
+
+pub fn redact_pr_text(title: &str, body: &str) -> PrText {
+    let t = crate::services::redact::redact_secrets(title);
+    let b = crate::services::redact::redact_secrets(body);
+    PrText {
+        changed: t != title || b != body,
+        title: t,
+        body: b,
+    }
 }
 
 /// The argument vector of `gh pr create`. The title and the base ride as
@@ -725,6 +751,15 @@ pub fn number_of(url: &str) -> Option<u64> {
 pub fn create(repo: &Path, title: &str, body: &str, base: &str, draft: bool) -> AppResult<String> {
     use std::io::Write;
     let title = clean_title(title)?;
+    // Nothing leaves the machine unredacted. Text that still holds what
+    // looks like a secret is refused, not silently rewritten: the caller
+    // shows the masked version (`redact_pr_text`) and the human sends that.
+    if redact_pr_text(&title, body).changed {
+        return Err(AppError::InvalidArgument(
+            "the title or the description holds what looks like a secret; review the masked text and create it again"
+                .into(),
+        ));
+    }
     if !is_branch_name(base) {
         return Err(AppError::InvalidArgument(format!(
             "not a branch name: {base}"
@@ -970,6 +1005,29 @@ mod tests {
     }
 
     #[test]
+    fn pr_text_is_masked_before_it_can_leave_and_says_when_it_changed() {
+        let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let masked = redact_pr_text(&format!("Rotate {secret}"), &format!("key: {secret}\nrest"));
+        assert!(masked.changed);
+        assert!(!masked.title.contains(secret) && !masked.body.contains(secret));
+        assert!(masked.body.contains("rest"));
+        // Masked text is stable: sending it again changes nothing.
+        assert!(!redact_pr_text(&masked.title, &masked.body).changed);
+        assert!(!redact_pr_text("Fix the limiter", "## Changes\n- one").changed);
+        // The proposal itself is masked: a commit subject is repository text.
+        let d = draft(&overview_of(
+            "fix/x",
+            vec![commit(
+                "ccccccc3",
+                &format!("add {secret}"),
+                None,
+                "unbound",
+            )],
+        ));
+        assert!(!d.title.contains(secret) && !d.body.contains(secret));
+    }
+
+    #[test]
     fn what_reaches_gh_is_checked_and_the_body_is_never_an_argument() {
         assert_eq!(
             clean_title("  Fix\tthe\nlimiter ").unwrap(),
@@ -1054,6 +1112,12 @@ mod tests {
         let prompt = std::fs::read_to_string(dir.join("prompt")).unwrap_or_default();
         std::fs::write(dir.join("fail"), "1").unwrap();
         let refused = create(&dir, "T", "b", "main", false);
+        // A description that still holds a credential never reaches gh.
+        let _ = std::fs::remove_file(dir.join("argv"));
+        let secret = "token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let leaked_body = create(&dir, "T", secret, "main", false);
+        let leaked_title = create(&dir, secret, "b", "main", false);
+        let ran_for_secret = dir.join("argv").exists();
         // Nothing reaches gh when the input is refused here first.
         let _ = std::fs::remove_file(dir.join("argv"));
         let bad_base = create(&dir, "T", "b", "--repo=evil/x", false);
@@ -1086,6 +1150,11 @@ mod tests {
             err.contains("gh pr create failed") && err.contains("already exists"),
             "{err}"
         );
+        for leaked in [leaked_body, leaked_title] {
+            let err = leaked.unwrap_err().to_string();
+            assert!(err.contains("looks like a secret"), "{err}");
+        }
+        assert!(!ran_for_secret, "gh was run with a credential in its input");
         assert!(matches!(bad_base, Err(AppError::InvalidArgument(_))));
         assert!(!ran_for_bad_base);
     }

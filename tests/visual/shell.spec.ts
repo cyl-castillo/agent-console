@@ -1885,9 +1885,68 @@ test("U6a: the pull request is created from Changes — a proposed, editable mes
   await expect(dialog).toHaveCount(0);
 });
 
-test("U6a: a branch that already has a pull request does not offer to create another", async ({
+test("U6a: text that looks like it holds a credential is masked and shown back before anything leaves", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 1280, height: 1200 });
+  await openV2(page, "app-v2--sessions-changes-no-pr");
+  type Fx = {
+    __fixtures: {
+      setFixture: (cmd: string, v: unknown) => void;
+      invokeLog: { cmd: string; args: Record<string, unknown> }[];
+    };
+  };
+  // The backend's redactor finds something in what the human typed.
+  await page.evaluate(() =>
+    (window as unknown as Fx).__fixtures.setFixture("pr_redact", {
+      title: "Rotate the key",
+      body: "key: [REDACTED]",
+      changed: true,
+    }),
+  );
+  await page.getByTestId("create-pr-open").click();
+  const dialog = page.getByRole("dialog", { name: "Create pull request" });
+  const body = dialog.getByRole("textbox", { name: "Description" });
+  await dialog.getByRole("textbox", { name: "Title" }).fill("Rotate the key");
+  await body.fill("key: sk-live-not-a-real-one");
+  await page.getByTestId("create-pr-submit").click();
+  // The human gets the masked text to read; the dialog stays open.
+  await expect(page.getByTestId("create-pr-masked")).toContainText("Nothing was pushed or created");
+  await expect(body).toHaveValue("key: [REDACTED]");
+  const sent = await page.evaluate(() =>
+    (window as unknown as Fx).__fixtures.invokeLog
+      .map((l) => l.cmd)
+      .filter((c) => c === "git_push" || c === "pr_create" || c === "git_attach_proof"),
+  );
+  expect(sent).toEqual([]);
+  // Sent again as masked: now it goes, with the text the human last read.
+  await page.evaluate(() =>
+    (window as unknown as Fx).__fixtures.setFixture("pr_redact", {
+      title: "Rotate the key",
+      body: "key: [REDACTED]",
+      changed: false,
+    }),
+  );
+  await page.getByTestId("create-pr-submit").click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as Fx).__fixtures.invokeLog.find((l) => l.cmd === "pr_create")?.args,
+      ),
+    )
+    .toMatchObject({ title: "Rotate the key", body: "key: [REDACTED]" });
+});
+
+test("U6a: Create PR is offered or not for the branch on stage, not for the one last asked about", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 1200 });
+  // The PR the store holds belongs to another branch than the one checked
+  // out (the fixtures' default): this branch has none, so it can be created.
   await openV2(page, "app-v2--sessions-changes");
+  await expect(page.getByTestId("create-pr-open")).toBeEnabled();
+  // The checked-out branch is the one with the pull request: not offered.
+  await openV2(page, "app-v2--sessions-changes-with-pr");
   await expect(page.getByTestId("create-pr-open")).toBeDisabled();
 });

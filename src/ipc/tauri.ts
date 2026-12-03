@@ -106,6 +106,7 @@ import type {
   LabSummary,
   TrustStatus,
   PrDraft,
+  PrText,
   PrOverview,
   RemoteStatus,
   FanOut,
@@ -460,6 +461,8 @@ export const ipc = {
   prStatus: () => invoke<PrOverview>("pr_status"),
   /// U6a: the proposed pull request for the checked-out branch (read-only).
   prDraft: () => invoke<PrDraft>("pr_draft"),
+  /// U6a: the text as it may leave the machine, with credentials masked.
+  prRedact: (title: string, body: string) => invoke<PrText>("pr_redact", { title, body }),
   /// U6a: create the pull request through the user's `gh`. Returns its URL.
   prCreate: (title: string, body: string, base: string, draft: boolean) =>
     invoke<string>("pr_create", { title, body, base, draft }),

@@ -303,6 +303,12 @@ export const SessionsChangesNoPr = scenario({
   centerTab: "changes",
   fixtures: { pr_status: { ...prOverview("pending", []), pr: undefined, gh: "no_pr" } },
 });
+/// U6a: the checked-out branch is the one that already has a pull request.
+export const SessionsChangesWithPr = scenario({
+  destination: "sessions",
+  centerTab: "changes",
+  fixtures: { pr_status: { ...prOverview("pending", []), branch: gitStatus.branch } },
+});
 /// U5b: the ledger holds both snapshots of each finished turn, so the diff
 /// can be scoped to the last one.
 export const SessionsChangesLastTurn = scenario({

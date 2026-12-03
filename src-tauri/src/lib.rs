@@ -293,6 +293,7 @@ pub fn run() {
             commands::pr::pr_merge,
             commands::pr::pr_draft,
             commands::pr::pr_create,
+            commands::pr::pr_redact,
             commands::remote::remote_status,
             commands::remote::remote_pairing_start,
             commands::remote::remote_pending,

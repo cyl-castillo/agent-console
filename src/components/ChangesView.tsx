@@ -50,7 +50,19 @@ export function ChangesView() {
   const [diffMode, setDiffMode] = useState<"unified" | "split">("split");
   // U6a: the pull request can be created from here.
   const [createPrOpen, setCreatePrOpen] = useState(false);
-  const hasPr = usePrStore((s) => !!s.overview?.pr);
+  // The PR store answers for the branch it last asked about: after a
+  // checkout that may be another one, so its PR is not this branch's.
+  const overviewBranch = usePrStore((s) => s.overview?.branch ?? null);
+  const overviewHasPr = usePrStore((s) => !!s.overview?.pr);
+  const branchName = status?.branch ?? null;
+  const hasPr = overviewHasPr && overviewBranch === branchName;
+  useEffect(() => {
+    // Another branch on stage than the one the PR store asked about: ask
+    // about this one now, not at the next slow poll.
+    if (branchName && overviewBranch && overviewBranch !== branchName) {
+      void usePrStore.getState().refresh();
+    }
+  }, [branchName, overviewBranch]);
   // U5a: line comments go to the agent of the session on stage.
   const activeSession = useTerminalsStore((s) => s.sessions.find((t) => t.id === s.activeId));
   const projectRoot = useSessionStore((s) => s.project?.root);

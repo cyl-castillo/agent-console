@@ -6,6 +6,7 @@ vi.mock("../ipc/tauri", () => ({
     gitAttachProof: vi.fn(),
     gitPush: vi.fn(),
     prCreate: vi.fn(),
+    prRedact: vi.fn(),
     gitStatus: vi.fn().mockResolvedValue({ isRepo: true, changes: [] }),
     gitBranches: vi.fn().mockResolvedValue([]),
     gitDiffFile: vi.fn().mockResolvedValue(""),
@@ -24,6 +25,11 @@ beforeEach(() => {
   useChangesStore.setState({ attachProof: false, creatingPr: false, pushing: false });
   vi.mocked(ipc.gitPush).mockResolvedValue(pushed as never);
   vi.mocked(ipc.prCreate).mockResolvedValue("https://github.com/o/r/pull/7");
+  vi.mocked(ipc.prRedact).mockImplementation(async (title, body) => ({
+    title,
+    body,
+    changed: false,
+  }));
 });
 
 describe("createPr (U6a)", () => {
@@ -37,11 +43,25 @@ describe("createPr (U6a)", () => {
       order.push("create");
       return "https://github.com/o/r/pull/7";
     });
-    expect(await useChangesStore.getState().createPr(pr)).toBe("https://github.com/o/r/pull/7");
+    expect(await useChangesStore.getState().createPr(pr)).toEqual({
+      url: "https://github.com/o/r/pull/7",
+    });
     expect(order).toEqual(["push", "create"]);
     expect(ipc.prCreate).toHaveBeenCalledWith("T", "B", "main", false);
     expect(ipc.gitAttachProof).not.toHaveBeenCalled();
     expect(useChangesStore.getState().lastPrUrl).toBe("https://github.com/o/r/pull/7");
+    expect(useChangesStore.getState().creatingPr).toBe(false);
+  });
+
+  it("text that looks like it holds a credential is masked and handed back: nothing is pushed or created", async () => {
+    const redacted = { title: "T", body: "key: [REDACTED]", changed: true };
+    vi.mocked(ipc.prRedact).mockResolvedValueOnce(redacted);
+    expect(await useChangesStore.getState().createPr({ ...pr, body: "key: sk-secret" })).toEqual({
+      redacted,
+    });
+    expect(ipc.gitAttachProof).not.toHaveBeenCalled();
+    expect(ipc.gitPush).not.toHaveBeenCalled();
+    expect(ipc.prCreate).not.toHaveBeenCalled();
     expect(useChangesStore.getState().creatingPr).toBe(false);
   });
 

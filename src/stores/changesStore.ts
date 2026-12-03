@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { ipc } from "../ipc/tauri";
-import type { BranchInfo, GitStatus, PushResult } from "../types/domain";
+import type { PrText, BranchInfo, GitStatus, PushResult } from "../types/domain";
 import { useToastStore } from "./toastStore";
 import { fireSchedulerEvent } from "./schedulerStore";
 
@@ -35,16 +35,21 @@ interface ChangesState {
   /// evidence (P2) — and degrades to a plain open when there is no case.
   openPr: () => Promise<void>;
   /// U6a: create the pull request from here, with the title and
-  /// description the human approved, through their own `gh`. Publishes the
-  /// branch first (with the proof packet when `attachProof` is on): gh
-  /// cannot create a PR for a branch the remote does not have. Returns the
-  /// PR's URL, or null when it was not created (the reason was toasted).
+  /// description the human approved, through their own `gh`.
+  ///
+  /// Nothing leaves the machine unredacted: the text is checked first, and
+  /// when something in it looks like a credential nothing is pushed or
+  /// created — `redacted` carries the masked text for the human to read and
+  /// send. Otherwise the branch is published (with the proof packet when
+  /// `attachProof` is on: gh cannot create a PR for a branch the remote
+  /// does not have) and the PR is created: `url`. Null when it was not
+  /// created (the reason was toasted).
   createPr: (pr: {
     title: string;
     body: string;
     base: string;
     draft: boolean;
-  }) => Promise<string | null>;
+  }) => Promise<{ url: string } | { redacted: PrText } | null>;
   creatingPr: boolean;
   /// P2 proof-on-PR toggle, persisted. The packet is an upgrade, not a
   /// gate: attach failures never block opening the PR.
@@ -275,6 +280,8 @@ export const useChangesStore = create<ChangesState>((set, get) => ({
     if (get().creatingPr) return null;
     set({ creatingPr: true });
     try {
+      const text = await ipc.prRedact(title, body);
+      if (text.changed) return { redacted: text };
       if (get().attachProof) {
         try {
           const a = await ipc.gitAttachProof();
@@ -294,7 +301,7 @@ export const useChangesStore = create<ChangesState>((set, get) => ({
       set({ lastPrUrl: url });
       useToastStore.getState().show(`Pull request created: ${url}`, "success");
       await get().refresh();
-      return url;
+      return { url };
     } catch (e) {
       useToastStore
         .getState()

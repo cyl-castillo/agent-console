@@ -592,6 +592,14 @@ export interface PrDraft {
   commits: number;
 }
 
+/// U6a: a pull request's text with credentials masked (`pr_redact`).
+export interface PrText {
+  title: string;
+  body: string;
+  /// Something was masked: the text differs from what was given.
+  changed: boolean;
+}
+
 export interface PrOverview {
   branch: string;
   pr?: PrInfo;
