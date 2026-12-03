@@ -11,6 +11,7 @@ import { useShellStore } from "../../stores/shellStore";
 import { cn } from "@/lib/cn";
 import { useUIStore, type CenterTab } from "../../stores/uiStore";
 import { Tabs } from "../../ui/Tabs";
+import { AgentTasksView } from "./AgentTasksView";
 import { ConversationView } from "./conversation/ConversationView";
 import { TerminalDrawer } from "./TerminalDrawer";
 
@@ -23,7 +24,7 @@ interface Props {
   shown?: boolean;
 }
 
-/// Sessions in the v2 shell: Conversation / Changes / Preview as real tabs,
+/// Sessions in the v2 shell: Conversation / Changes / Agent tasks / Preview as real tabs,
 /// the terminal as a drawer under all three — open by default and the
 /// larger part, foldable to the whole centre. The "terminal" tab id is kept
 /// (palette, shortcuts, voice all use it) and means the conversation here.
@@ -52,6 +53,7 @@ export function SessionsCenter({
         items={[
           { value: "terminal", label: "Conversation" },
           { value: "changes", label: "Changes", count: changes },
+          { value: "agentTasks", label: "Agent tasks" },
           { value: "preview", label: "Preview" },
         ]}
       >
@@ -62,6 +64,7 @@ export function SessionsCenter({
               <ChangesView />
             </div>
           ),
+          agentTasks: <AgentTasksView />,
           preview: (
             <div className="tab-pane flex h-full">
               {tree && (

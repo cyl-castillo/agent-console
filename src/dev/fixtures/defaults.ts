@@ -22,6 +22,7 @@ import type {
   Preflight,
   Project,
   ProofEvent,
+  SessionTasks,
   RecentProject,
   RoomSummary,
   RunRecord,
@@ -574,6 +575,52 @@ export const pendingApproval: ApprovalRequest = {
   source: "permission_request",
   permissionMode: "default",
   sessionId: sessions[0].agentSessionId,
+};
+
+/// U4b: what the demo session delegated and left running.
+export const sessionTasks: SessionTasks = {
+  supported: true,
+  truncated: false,
+  tasks: [
+    {
+      id: "toolu_demo_1",
+      kind: "subagent",
+      title: "Map the auth module",
+      detail: "Explore",
+      status: "completed",
+      background: false,
+      startedMs: NOW - 9 * 60_000,
+      endedMs: NOW - 8 * 60_000 + 12_000,
+    },
+    {
+      id: "toolu_demo_2",
+      kind: "command",
+      title: "Run the dev server",
+      detail: "npm run dev -- --port 5173",
+      status: "open",
+      background: true,
+      startedMs: NOW - 6 * 60_000,
+    },
+    {
+      id: "toolu_demo_3",
+      kind: "subagent",
+      title: "Review the limiter tests",
+      detail: "general-purpose",
+      status: "open",
+      background: true,
+      startedMs: NOW - 95_000,
+    },
+    {
+      id: "toolu_demo_4",
+      kind: "command",
+      title: "Watch the test suite",
+      detail: "npm test -- --watch limiter",
+      status: "failed",
+      background: true,
+      startedMs: NOW - 4 * 60_000,
+      endedMs: NOW - 3 * 60_000,
+    },
+  ],
 };
 
 /// U4a: a plan the agent presented (Claude's `ExitPlanMode`).
@@ -1418,6 +1465,7 @@ export const defaultFixtures: FixtureMap = {
     commit: "c3d4e5f6",
   },
   transcript_watch: null,
+  session_tasks: sessionTasks,
   transcript_unwatch: null,
   sponsor_get: {
     objective: "",

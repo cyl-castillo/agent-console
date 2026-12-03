@@ -62,6 +62,7 @@ pub mod sas;
 pub mod scheduler_service;
 pub mod secure_channel;
 pub mod semantic_index;
+pub mod session_tasks;
 pub mod sessions_service;
 pub mod skills_service;
 pub mod snapshot_service;

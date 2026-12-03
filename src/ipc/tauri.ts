@@ -49,6 +49,7 @@ import type {
   McpAddInput,
   StickyNote,
   ProofEvent,
+  SessionTasks,
   TestigoVerifyReport,
   TestigoExportSummary,
   SigningKeyStatus,
@@ -330,6 +331,9 @@ export const ipc = {
   harnessLabRun: (projectRoot: string) => invoke<Experiment>("harness_lab_run", { projectRoot }),
   /// D11: the product's sponsor policy.
   /// F5: follow / stop following the CLI's transcript of an agent session.
+  /// U4b: the subagents and background commands of an agent session.
+  sessionTasks: (sessionId: string, engine: string) =>
+    invoke<SessionTasks>("session_tasks", { sessionId, engine }),
   transcriptWatch: (sessionId: string, engine: string) =>
     invoke<void>("transcript_watch", { sessionId, engine }),
   transcriptUnwatch: (sessionId: string) => invoke<void>("transcript_unwatch", { sessionId }),

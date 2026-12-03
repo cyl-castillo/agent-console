@@ -1,6 +1,7 @@
 use tauri::{AppHandle, State};
 
 use crate::error::AppResult;
+use crate::services::session_tasks::{self, SessionTasks};
 use crate::state::AppState;
 
 /// F5: follow the transcript the CLI writes for `session_id` (Claude's
@@ -20,4 +21,13 @@ pub fn transcript_watch(
 pub fn transcript_unwatch(session_id: String, state: State<'_, AppState>) -> AppResult<()> {
     state.transcripts.unwatch(&session_id);
     Ok(())
+}
+
+/// U4b: the subagents and background commands of an agent session, read
+/// from the CLI's transcript. Read-only; Claude only (`supported: false`
+/// for the other engines). Reads the whole file, so the caller asks when
+/// the view is up and something happened — not on a timer.
+#[tauri::command(async)]
+pub fn session_tasks(session_id: String, engine: String) -> AppResult<SessionTasks> {
+    session_tasks::for_session(&engine, &session_id)
 }

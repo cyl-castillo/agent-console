@@ -105,6 +105,13 @@ const ACTIONS: PaletteAction[] = [
     run: () => emit("ac:open-tab", "preview"),
   },
   {
+    id: "nav.agent_tasks",
+    label: "Open Agent Tasks",
+    hint: "Sessions → Agent tasks",
+    keywords: ["subagent", "background", "command", "running"],
+    run: () => emit("ac:open-tab", "agentTasks"),
+  },
+  {
     id: "nav.skills",
     label: "Open Skills",
     hint: "Settings → Skills",

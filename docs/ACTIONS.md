@@ -17,6 +17,7 @@ palette registry and to this document.
 | `nav.terminal` | the Conversation tab of Sessions (the terminal is its drawer) |
 | `nav.changes` | the Changes tab |
 | `nav.preview` | the Preview tab |
+| `nav.agent_tasks` | the Agent tasks tab (subagents and background commands of the session; read-only) |
 | `nav.skills` | Coach → Skills |
 | `nav.advisor` | Coach → Advisor |
 | `nav.learning` | Coach → Learning |

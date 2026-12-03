@@ -298,6 +298,33 @@ export interface HooksStatus {
 /// One link in the Testigo evidence chain (mirrors the Rust ProofEvent):
 /// hash-chained, append-only record of a prompt, approval, snapshot, or turn
 /// boundary, grouped by case (intent thread, e.g. "jira:FIXY-1").
+/// U4b: something an agent session delegated or left running, as the CLI's
+/// transcript records it (`session_tasks`). Claude only.
+export interface SessionTask {
+  /// The tool call that started it.
+  id: string;
+  kind: "subagent" | "command";
+  /// What the agent called it.
+  title: string;
+  /// Subagent: its type. Command: the command line, secrets redacted.
+  detail: string;
+  /// `open` (no end recorded), `completed`, `failed`, `stopped`, or the
+  /// CLI's own word.
+  status: string;
+  background: boolean;
+  startedMs: number;
+  endedMs?: number;
+}
+
+export interface SessionTasks {
+  /// False when this engine's transcript is not read for tasks.
+  supported: boolean;
+  /// Oldest first, the most recent ones.
+  tasks: SessionTask[];
+  /// Older tasks were dropped to fit the cap.
+  truncated: boolean;
+}
+
 export interface ProofEvent {
   /// The line format the record was written in. Absent means 1 (every line
   /// up to v0.98); the backend omits it for those so their bytes round-trip.

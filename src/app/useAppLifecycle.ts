@@ -103,7 +103,7 @@ export function useAppLifecycle(): void {
     const ui = () => useUIStore.getState();
     const onOpenTab = (e: Event) => {
       const d = (e as CustomEvent).detail;
-      if (d === "terminal" || d === "changes" || d === "preview") {
+      if (d === "terminal" || d === "changes" || d === "agentTasks" || d === "preview") {
         ui().setTab(d);
         // The three centre tabs live in Sessions: from the Inbox, Proof or
         // Settings the tab alone would change nothing on screen.
