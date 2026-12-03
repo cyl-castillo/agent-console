@@ -103,6 +103,13 @@ export const InboxPlan = scenario({
   fixtures: { approvals_pending: [approvalPlan] },
   after: () => useApprovalStore.setState({ queue: [approvalPlan] }),
 });
+/// A plan that arrives while the human is elsewhere: the fallback modal
+/// shows the same plan card, never the tool-call buttons.
+export const ProofPlanModal = scenario({
+  destination: "proof",
+  fixtures: { approvals_pending: [approvalPlan] },
+  after: () => useApprovalStore.setState({ queue: [approvalPlan] }),
+});
 export const InboxDecisions = scenario({
   fixtures: { approvals_pending: [pendingApproval, approvalHigh, approvalEdit, approvalFetch] },
   after: () => {

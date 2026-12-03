@@ -1003,3 +1003,23 @@ test("approve in terminal leaves the plan to the agent's own dialog and opens th
     .toMatchObject({ id: "apr-0050", decision: "terminal" });
   await expect.poll(async () => (await state(page)).destination).toBe("sessions");
 });
+
+test("outside the Inbox a plan still gets the plan card: the modal offers no approve and no rule", async ({
+  page,
+}) => {
+  await open(page, "app-v2--proof-plan-modal");
+  const modal = page.getByTestId("plan-modal");
+  await expect(modal).toBeVisible();
+  await expect(
+    modal.getByRole("heading", { name: "Plan: rate-limit the login endpoint" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve once" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Always…" })).toHaveCount(0);
+  await modal.getByRole("button", { name: "Reject" }).click();
+  await expect
+    .poll(async () => (await invokeLog(page)).find((l) => l.cmd === "plan_respond")?.args)
+    .toMatchObject({ id: "apr-0050", decision: "reject" });
+  const log = await invokeLog(page);
+  expect(log.filter((l) => l.cmd === "approval_respond")).toHaveLength(0);
+  expect(log.filter((l) => /permission/.test(l.cmd) && /add|save|set/.test(l.cmd))).toHaveLength(0);
+});

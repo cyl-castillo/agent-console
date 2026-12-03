@@ -6,6 +6,7 @@ import { codexEquivalent } from "../permissions/rules";
 import type { RuleSuggestion } from "../permissions/types";
 import type { ApprovalRequest } from "../types/domain";
 import { tierFor } from "./decisions";
+import { isPlanRequest } from "./planDecision";
 
 /// Decide a pending approval and record it for the habituation metric.
 /// Returns whether the decision reached the hook.
@@ -29,6 +30,13 @@ export async function commitAlways(
   suggestion: RuleSuggestion,
   effect: "allow" | "deny",
 ): Promise<boolean> {
+  // U4a: there is no rule to save for a plan. The console cannot allow one,
+  // so an "always allow" would be written and then answer nothing; and a
+  // standing rule about the plan tool is not what answering one plan means.
+  if (isPlanRequest(req)) {
+    useToastStore.getState().show("A plan is answered one at a time: no rule was saved", "error");
+    return false;
+  }
   const ruleEngine =
     engine === "codex" && codexEquivalent(suggestion.rule.raw) ? "codex" : "claude";
   const saved = await usePermissionsStore
