@@ -1,3 +1,5 @@
+import { isPlanRequest } from "../lib/planDecision";
+import { PlanDecision } from "../app/v2/PlanDecision";
 import { Fragment, useEffect, useMemo, useState } from "react";
 
 import { useApprovalStore } from "../stores/approvalStore";
@@ -146,6 +148,20 @@ export function ApprovalModal() {
     if (!req) return;
     const onKey = (e: KeyboardEvent) => {
       if (busy) return;
+      // U4a: a plan has its own answers (the card below); the only key is
+      // Esc, which leaves it to the agent's own dialog. Never approve/deny.
+      if (isPlanRequest(req)) {
+        if (e.key === "Escape") {
+          setBusy(true);
+          void useApprovalStore
+            .getState()
+            .decidePlan(req.id, "terminal")
+            .then((ok) => {
+              if (!ok) setBusy(false);
+            });
+        }
+        return;
+      }
       if (e.key === "Escape") {
         decideAndRefocus(req.id, "ask", "user dismissed");
       } else if ((e.key === "d" || e.key === "D") && (e.ctrlKey || e.metaKey) && !showAlways) {
@@ -174,6 +190,21 @@ export function ApprovalModal() {
   );
 
   if (!req) return null;
+  // U4a: a plan is never shown with the tool-call buttons (approve once,
+  // always…): the same plan card as the thread and the Inbox, in the modal.
+  if (isPlanRequest(req)) {
+    return (
+      <div className="modal-backdrop">
+        <div
+          className="modal approval-modal"
+          onClick={(e) => e.stopPropagation()}
+          data-testid="plan-modal"
+        >
+          <PlanDecision req={req} index={0} total={queue.length} />
+        </div>
+      </div>
+    );
+  }
   const { primary, secondary } = describe(req);
   const diffLines = editPreview(req);
 

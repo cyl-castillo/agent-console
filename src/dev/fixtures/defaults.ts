@@ -576,6 +576,18 @@ export const pendingApproval: ApprovalRequest = {
   sessionId: sessions[0].agentSessionId,
 };
 
+/// U4a: a plan the agent presented (Claude's `ExitPlanMode`).
+export const approvalPlan: ApprovalRequest = {
+  ...pendingApproval,
+  id: "apr-0050",
+  tool: "ExitPlanMode",
+  permissionMode: "plan",
+  input: {
+    plan: "# Plan: rate-limit the login endpoint\n\n## Context\nRepeated failed logins are not throttled.\n\n## Steps\n1. Add a per-IP counter in `src/auth/limiter.ts`.\n2. Return `429` after 5 failures in 10 minutes.\n3. Cover both paths in `limiter.test.ts`.\n\n## Verification\n- `npm test -- limiter`",
+    planFilePath: "/home/demo/.claude/plans/rate-limit-login.md",
+  },
+};
+
 /// A high-tier request (irreversible) and a medium one with a diff preview.
 export const approvalHigh: ApprovalRequest = {
   ...pendingApproval,
@@ -1279,6 +1291,7 @@ export const defaultFixtures: FixtureMap = {
   hooks_status: hooksStatus,
   // trust
   approvals_pending: [],
+  plan_respond: null,
   permissions_snapshot: permissions,
   vault_list: vault,
   // proof

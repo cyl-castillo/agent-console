@@ -62,6 +62,43 @@ describe("summarizeCases", () => {
     expect(fixy.lastTs).toBe(4);
   });
 
+  it("a plan decision counts as a decision of the case and shows where it was taken", () => {
+    const events = [
+      ev({ seq: 1, ts: 2, caseId: "term:t1", kind: "prompt", turnId: "T1" }),
+      ev({
+        seq: 2,
+        ts: 3,
+        caseId: "term:t1",
+        kind: "plan_decision",
+        turnId: "T1",
+        payload: { decision: "changes_requested", where: "console" },
+      }),
+      ev({
+        seq: 3,
+        ts: 4,
+        caseId: "term:t1",
+        kind: "plan_decision",
+        turnId: "T1",
+        payload: {
+          decision: "approved",
+          where: "terminal",
+          observed: "engine_report",
+          permissionMode: "acceptEdits",
+        },
+      }),
+    ];
+    expect(summarizeCases(events)[0].approvals).toBe(2);
+    const turn = buildTimeline(events)[0];
+    expect(turn.approvals).toEqual([
+      { tool: "plan", decision: "changes_requested", reason: "in the console" },
+      {
+        tool: "plan",
+        decision: "approved",
+        reason: "in the terminal, continuing in acceptEdits (as the engine reported)",
+      },
+    ]);
+  });
+
   it("empty ledger produces no cases", () => {
     expect(summarizeCases([])).toEqual([]);
   });

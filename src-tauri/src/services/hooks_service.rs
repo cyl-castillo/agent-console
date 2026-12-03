@@ -1182,6 +1182,15 @@ impl HooksRuntime {
         }
     }
 
+    /// Is the pending request `id` a plan the agent presented? False for an
+    /// id that is not pending.
+    pub fn is_plan_request(&self, id: &str) -> bool {
+        uuid::Uuid::parse_str(id).is_ok()
+            && self
+                .first_sight(id)
+                .is_some_and(|seen| request_is_plan(&seen.request))
+    }
+
     /// Write a response for an in-flight approval. The hook script is polling
     /// for <session_dir>/approvals/<id>.res.json and will pick this up.
     pub fn respond(&self, id: &str, decision: &str, reason: Option<&str>) -> AppResult<()> {
@@ -1212,6 +1221,17 @@ impl HooksRuntime {
                 "that request could not be read".into(),
             ));
         };
+        // U4a: nothing approves a plan from here — not the card, a paired
+        // device, voice or a sponsor policy. The engine ignores an "allow"
+        // for its plan tool and asks in its own dialog anyway (Claude
+        // 2.1.334), so writing one would put an approval in the ledger that
+        // approved nothing. A plan is refused here ("deny") or left to that
+        // dialog ("ask").
+        if decision == "allow" && request_is_plan(&seen.request) {
+            return Err(AppError::InvalidArgument(
+                "a plan is approved in the agent's own dialog, in the terminal".into(),
+            ));
+        }
         let path = dir.join(format!("{id}.res.json"));
         let body = json!({
             "id": id,
@@ -1434,6 +1454,14 @@ fn upsert_hook(settings: &mut Value, event: &str, script_path: &Path, binary: Op
         .as_object_mut()
         .unwrap()
         .insert("hooks".to_string(), hooks);
+}
+
+/// A pending approval request whose tool is the engine's plan tool.
+fn request_is_plan(request: &Value) -> bool {
+    request
+        .get("tool")
+        .and_then(Value::as_str)
+        .is_some_and(crate::services::testigo_service::is_plan_tool)
 }
 
 /// Does the installed Claude CLI run PermissionRequest hooks? Version-gated
@@ -2382,6 +2410,23 @@ fn handle_event(v: &Value, app: &AppHandle) {
                     observed_via: observed_via.as_deref(),
                 },
             );
+            // U4a: the plan tool completing is the engine reporting that the
+            // human approved the plan in its dialog.
+            if kind == "tool_result"
+                && str_field(v, "tool")
+                    .as_deref()
+                    .is_some_and(crate::services::testigo_service::is_plan_tool)
+            {
+                if let Some(term) = str_field(v, "termId") {
+                    let _ = state.testigo.on_plan_approved(
+                        &root,
+                        ts,
+                        &term,
+                        str_field(v, "sessionId").as_deref(),
+                        str_field(v, "permissionMode").as_deref(),
+                    );
+                }
+            }
             // A successful `git commit` the agent ran in its terminal is a
             // commit like any other: record it bound to the agent's own
             // turn. Without this only GUI commits reached the ledger, so an
@@ -4393,6 +4438,31 @@ mod tests {
             Some("deny"),
             "we wrote deny, the hook saw allow: forged"
         );
+        // U4a: a plan is never approved from here — whoever asks. It can be
+        // refused, or left to the engine's own dialog.
+        let plan = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            approvals.join(format!("{plan}.req.json")),
+            json!({ "id": plan, "ts": 2, "tool": "ExitPlanMode", "input": { "plan": "# P" } })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(hooks.is_plan_request(&plan));
+        assert!(
+            !hooks.is_plan_request(&other),
+            "a Bash request is not a plan"
+        );
+        assert!(
+            !hooks.is_plan_request("../x"),
+            "nor is something that is not an id"
+        );
+        let refused = hooks.respond(&plan, "allow", None).unwrap_err().to_string();
+        assert!(refused.contains("agent's own dialog"), "{refused}");
+        assert!(
+            !approvals.join(format!("{plan}.res.json")).exists(),
+            "no answer file was written for the refused allow"
+        );
+        hooks.respond(&plan, "ask", None).unwrap();
         // No tmp files left behind.
         let leftovers: Vec<_> = std::fs::read_dir(&approvals)
             .unwrap()

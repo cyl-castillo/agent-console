@@ -473,6 +473,23 @@ ProofEvent {
   2.1.333). Codex 0.172 solo emite `default` o `bypassPermissions`: no distingue su modo Plan
   ni sus perfiles de permisos. OpenCode no lo informa y el campo queda ausente. Solo se acepta
   una palabra de letras ASCII (≤ 32); cualquier otra cosa se descarta. Sin bump de formato.
+- **U4a — El plan es una decisión (`plan_decision`, aditivo)** 2026-12-03: cuando el agente
+  presenta un plan, la respuesta del humano queda como evento `plan_decision` (actor `human`),
+  ligado por `approvalId` al `approval_request` que trae el plan. `decision` es `approved`,
+  `rejected` o `changes_requested`; `where` dice dónde se decidió. La consola puede rechazar
+  un plan (`where: console`) pero NO aprobarlo: Claude 2.1.334 ignora el `allow` de un hook
+  para `ExitPlanMode` y pregunta en su propio diálogo, donde además se elige el modo
+  siguiente. Por eso la aprobación se registra cuando el engine la informa (`PostToolUse` de
+  `ExitPlanMode`): `where: terminal`, `observed: engine_report` (la consola vio el informe
+  del engine, no la tecla) y `permissionMode` con el modo en que quedó. Solo se registra para
+  un plan que esta consola vio presentar en ese terminal y no rechazó. Un plan rechazado en
+  el terminal no emite nada por hooks: su pedido queda cerrado como decidido fuera de la
+  consola (`approval_decision` `ask`/`external`), sin `plan_decision`. Ninguna superficie
+  aprueba un plan (tarjeta, modal, dispositivo emparejado, voz, política de sponsor):
+  `HooksService::respond` rechaza el `allow`. Solo Claude: Codex 0.173.0 y OpenCode presentan
+  el plan como mensaje, sin llamada a herramienta ni hook (fixture real del `Stop` de Codex,
+  que no trae el plan). Export AAT: `decision` / `pre_execution`, `success` si `approved`,
+  `denied` si no. Sin bump de formato.
 - **V2-E — Process context (spec v0.2, additive)** ✅ HECHO 2026-09-15 (working tree, sin
   commitear): `on_prompt` graba en el evento `prompt` los digests de los archivos de
   instrucciones presentes en el cwd al momento del prompt (`payload.context`, spec §1.7);

@@ -7,6 +7,7 @@ import {
   approvalEdit,
   approvalFetch,
   approvalHigh,
+  approvalPlan,
   pendingApproval,
   ROOT,
   prOpenRed,
@@ -96,6 +97,18 @@ export default meta;
 export const Inbox = scenario({
   fixtures: { approvals_pending: [pendingApproval] },
   after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
+});
+/// U4a: a plan the agent presented, waiting for the human.
+export const InboxPlan = scenario({
+  fixtures: { approvals_pending: [approvalPlan] },
+  after: () => useApprovalStore.setState({ queue: [approvalPlan] }),
+});
+/// A plan that arrives while the human is elsewhere: the fallback modal
+/// shows the same plan card, never the tool-call buttons.
+export const ProofPlanModal = scenario({
+  destination: "proof",
+  fixtures: { approvals_pending: [approvalPlan] },
+  after: () => useApprovalStore.setState({ queue: [approvalPlan] }),
 });
 export const InboxDecisions = scenario({
   fixtures: { approvals_pending: [pendingApproval, approvalHigh, approvalEdit, approvalFetch] },

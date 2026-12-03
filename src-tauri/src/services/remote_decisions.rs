@@ -851,6 +851,14 @@ impl BridgeCore<'_> {
             .into_iter()
             .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
             .ok_or_else(|| AppError::InvalidArgument("that request is no longer pending".into()))?;
+        // U4a: a device does not approve a plan either. Refused BEFORE the
+        // ledger line below, which would otherwise record an approval the
+        // engine never took.
+        if decision == "allow" && self.hooks.is_plan_request(id) {
+            return Err(AppError::InvalidArgument(
+                "a plan is approved in the agent's own dialog, in the terminal".into(),
+            ));
+        }
         // SEGURIDAD-MOVIL F1 (A1): the device's text never reaches the hook
         // — the hook's reason is what the model reads, so a stolen phone
         // would be writing prompts. The hook gets a fixed sentence; the

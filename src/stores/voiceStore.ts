@@ -1,3 +1,4 @@
+import { isPlanRequest } from "../lib/planDecision";
 import { create } from "zustand";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -225,6 +226,15 @@ async function announceApproval(req: ApprovalRequest): Promise<void> {
     useVoiceStore.setState({ approvalStage: "speaking" });
     const announce = speechFor(req, es);
     const { say } = useVoiceStore.getState();
+    if (isPlanRequest(req)) {
+      // U4a: a plan is read, not heard, and it is not approved by voice.
+      await say(
+        es
+          ? "El agente presentó un plan: revísalo en pantalla."
+          : "The agent presented a plan: review it on screen.",
+      );
+      return;
+    }
     if (dangerous) {
       await say(
         es

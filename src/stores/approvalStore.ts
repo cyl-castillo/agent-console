@@ -8,6 +8,7 @@ import { useDeclinesStore } from "./declinesStore";
 import { useSessionStore } from "./sessionStore";
 import { notify, windowIsFocused } from "../lib/notify";
 import type { ApprovalRequest } from "../types/domain";
+import { isPlanRequest, type PlanAnswer } from "../lib/planDecision";
 
 interface ApprovalState {
   queue: ApprovalRequest[];
@@ -20,6 +21,9 @@ interface ApprovalState {
     /// D11: set when the sponsor policy, not the human, decides.
     policy?: string,
   ) => Promise<boolean>;
+  /// U4a: answer a plan. The console refuses it or leaves it to the agent's
+  /// own dialog; it never approves one. Same delivery contract as `decide`.
+  decidePlan: (id: string, answer: PlanAnswer) => Promise<boolean>;
   _enqueue: (req: ApprovalRequest) => void;
   /// Reconcile the queue against the on-disk pending requests (the source of
   /// truth: the hook deletes each req file once decided or timed out). Heals
@@ -52,6 +56,22 @@ export const useApprovalStore = create<ApprovalState>((set, get) => ({
     return true;
   },
 
+  decidePlan: async (id, answer) => {
+    const termId = get().queue.find((r) => r.id === id)?.termId;
+    try {
+      await ipc.planRespond(id, answer);
+    } catch (e) {
+      console.error("[approvals] plan answer failed:", e);
+      useToastStore
+        .getState()
+        .show(`Couldn't deliver the plan answer: ${String(e).slice(0, 100)} — try again`, "error");
+      return false;
+    }
+    set((s) => ({ queue: s.queue.filter((r) => r.id !== id) }));
+    useAgentStatusStore.getState().markActive(termId);
+    return true;
+  },
+
   _enqueue: (req) => {
     let added = false;
     set((s) => {
@@ -63,7 +83,12 @@ export const useApprovalStore = create<ApprovalState>((set, get) => ({
     // You're in another window and the agent just blocked on you — the one
     // moment a system notification earns its interruption.
     if (added && !windowIsFocused()) {
-      notify("Agent Console — approval needed", `${req.tool} is waiting for your decision`);
+      notify(
+        "Agent Console — approval needed",
+        isPlanRequest(req)
+          ? "The agent presented a plan and is waiting for your decision"
+          : `${req.tool} is waiting for your decision`,
+      );
     }
   },
 

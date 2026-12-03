@@ -943,3 +943,83 @@ test("F11: the compliance pack is one click from the ledger — the result names
   );
   expect(call).toMatchObject({ projectRoot: "/home/demo/code/demo-playground", caseId: null });
 });
+
+// U4a: the plan is a decision. Roles and names only, like the rest of this file.
+const invokeLog = (page: Page) =>
+  page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog,
+  );
+
+test("a plan is a card with no approve button: reject, request changes, or go to the terminal", async ({
+  page,
+}) => {
+  await open(page, "app-v2--inbox-plan");
+  const card = page.locator("[data-testid='decision-apr-0050']");
+  await expect(card).toBeVisible();
+  // The plan itself, rendered — not a JSON blob of the tool input.
+  await expect(
+    card.getByRole("heading", { name: "Plan: rate-limit the login endpoint" }),
+  ).toBeVisible();
+  await expect(card).toContainText("Add a per-IP counter");
+  // The console does not approve a plan: there is no such button.
+  await expect(card.getByRole("button", { name: /^approve( once)?$/i })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Always…" })).toHaveCount(0);
+  await expect(card.getByRole("button", { name: "Reject" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "Approve in terminal" })).toBeVisible();
+  await expect(page.getByTestId("plan-approve-note")).toContainText("only in its own dialog");
+
+  // Request changes: nothing is sent until there is something to send.
+  await card.getByRole("button", { name: "Request changes…" }).click();
+  const send = page.getByRole("button", { name: "Send changes" });
+  await expect(send).toBeDisabled();
+  await page
+    .getByRole("textbox", { name: "What to change in the plan" })
+    .fill("Use 3 failures, not 5");
+  await send.click();
+  await expect
+    .poll(async () => (await invokeLog(page)).find((l) => l.cmd === "plan_respond")?.args)
+    .toMatchObject({ id: "apr-0050", decision: "request_changes" });
+  await expect(card).toHaveCount(0);
+  // Never an approval, by any command.
+  const log = await invokeLog(page);
+  expect(log.filter((l) => l.cmd === "approval_respond")).toHaveLength(0);
+});
+
+test("approve in terminal leaves the plan to the agent's own dialog and opens the session", async ({
+  page,
+}) => {
+  await open(page, "app-v2--inbox-plan");
+  await page
+    .locator("[data-testid='decision-apr-0050']")
+    .getByRole("button", { name: "Approve in terminal" })
+    .click();
+  await expect
+    .poll(async () => (await invokeLog(page)).find((l) => l.cmd === "plan_respond")?.args)
+    .toMatchObject({ id: "apr-0050", decision: "terminal" });
+  await expect.poll(async () => (await state(page)).destination).toBe("sessions");
+});
+
+test("outside the Inbox a plan still gets the plan card: the modal offers no approve and no rule", async ({
+  page,
+}) => {
+  await open(page, "app-v2--proof-plan-modal");
+  const modal = page.getByTestId("plan-modal");
+  await expect(modal).toBeVisible();
+  await expect(
+    modal.getByRole("heading", { name: "Plan: rate-limit the login endpoint" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve once" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Always…" })).toHaveCount(0);
+  await modal.getByRole("button", { name: "Reject" }).click();
+  await expect
+    .poll(async () => (await invokeLog(page)).find((l) => l.cmd === "plan_respond")?.args)
+    .toMatchObject({ id: "apr-0050", decision: "reject" });
+  const log = await invokeLog(page);
+  expect(log.filter((l) => l.cmd === "approval_respond")).toHaveLength(0);
+  expect(log.filter((l) => /permission/.test(l.cmd) && /add|save|set/.test(l.cmd))).toHaveLength(0);
+});
