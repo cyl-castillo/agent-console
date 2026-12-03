@@ -50,6 +50,7 @@ import type {
   StickyNote,
   ProofEvent,
   SessionTasks,
+  TurnFileDiff,
   TestigoVerifyReport,
   TestigoExportSummary,
   SigningKeyStatus,
@@ -166,6 +167,9 @@ export const ipc = {
 
   gitStatus: () => invoke<GitStatus>("git_status"),
   gitDiffFile: (file: string) => invoke<string>("git_diff_file", { file }),
+  /// U5b: what one file changed between a turn's pre- and post-turn snapshots.
+  gitDiffTurnFile: (file: string, preSha: string, postSha: string) =>
+    invoke<TurnFileDiff>("git_diff_turn_file", { file, preSha, postSha }),
   gitRevertFile: (file: string) => invoke<void>("git_revert_file", { file }),
   gitStageFile: (file: string) => invoke<void>("git_stage_file", { file }),
   gitUnstageFile: (file: string) => invoke<void>("git_unstage_file", { file }),

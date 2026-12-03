@@ -298,6 +298,13 @@ export interface HooksStatus {
 /// One link in the Testigo evidence chain (mirrors the Rust ProofEvent):
 /// hash-chained, append-only record of a prompt, approval, snapshot, or turn
 /// boundary, grouped by case (intent thread, e.g. "jira:FIXY-1").
+/// U5b: one file's diff between a turn's two snapshots (`git_diff_turn_file`).
+export interface TurnFileDiff {
+  diff: string;
+  /// The diff was cut to fit; the rest is in git.
+  truncated: boolean;
+}
+
 /// U4b: something an agent session delegated or left running, as the CLI's
 /// transcript records it (`session_tasks`). Claude only.
 export interface SessionTask {

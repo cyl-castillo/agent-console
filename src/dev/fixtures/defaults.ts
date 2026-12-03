@@ -187,6 +187,21 @@ index 3f1c2a9..b7e4d10 100644
  }
 `;
 
+/// U5b: what the demo's last finished turn did to its one file.
+export const diffRetryTest = `diff --git a/tests/retry.test.ts b/tests/retry.test.ts
+new file mode 100644
+index 0000000..4b1d2aa
+--- /dev/null
++++ b/tests/retry.test.ts
+@@ -0,0 +1,6 @@
++import { retry } from "../src/retry";
++
++test("gives up after the ceiling", async () => {
++  const calls = await retry(() => Promise.reject(new Error("x")), { max: 3 });
++  expect(calls.attempts).toBe(3);
++});
+`;
+
 export const preflight: Preflight = {
   tools: [
     { name: "claude", found: true, version: "2.1.296", fixCommand: null, fixNote: null },
@@ -1328,6 +1343,7 @@ export const defaultFixtures: FixtureMap = {
   ],
   git_branches: branches,
   git_diff_file: diffApi,
+  git_diff_turn_file: { diff: diffRetryTest, truncated: false },
   git_recent_messages: ["Fix expired token fixture in auth test", "Add retry regression test"],
   git_head_message: "Fix expired token fixture in auth test",
   git_file_log: [],

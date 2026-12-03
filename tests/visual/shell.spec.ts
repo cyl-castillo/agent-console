@@ -1772,3 +1772,56 @@ test("U5a: three line comments on the diff go to the agent as one prompt, in ord
   expect(order.every((i) => i >= 0)).toBe(true);
   expect([...order].sort((a, b) => a - b)).toEqual(order);
 });
+
+test("U5b: the diff can be scoped to the last finished turn, taken between its two snapshots", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions-changes-last-turn");
+  const scope = page.getByRole("group", { name: "Diff scope" });
+  await expect(scope.getByRole("button", { name: "all changes" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByTestId("scope-last-turn").click();
+  const panel = page.getByTestId("last-turn-scope");
+  // The last turn that ENDED: the one running now is said, not shown.
+  await expect(panel).toContainText("Changed by the last finished turn:");
+  await expect(panel).toContainText("A newer turn is running");
+  const file = panel.getByRole("button", { name: /tests\/retry\.test\.ts/ });
+  await expect(file).toHaveAttribute("aria-pressed", "true");
+  // The diff comes from the two snapshots the ledger recorded for that turn.
+  await expect
+    .poll(async () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+            }
+          ).__fixtures.invokeLog.find((l) => l.cmd === "git_diff_turn_file")?.args,
+      ),
+    )
+    .toEqual({
+      file: "tests/retry.test.ts",
+      preSha: "a1".repeat(20),
+      postSha: "b2".repeat(20),
+    });
+  await expect(page.getByText("gives up after the ceiling")).toBeVisible();
+  // A line of the turn's diff takes a review comment like any other.
+  await expect(
+    page.getByRole("button", { name: "Comment on tests/retry.test.ts:3", exact: true }),
+  ).toBeVisible();
+  // Back to everything not committed.
+  await scope.getByRole("button", { name: "all changes" }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByText("gives up after the ceiling")).toHaveCount(0);
+});
+
+test("U5b: with no finished turn that has both snapshots, last turn says so instead of an empty diff", async ({
+  page,
+}) => {
+  // The default fixtures' turns carry no snapshots.
+  await openV2(page, "app-v2--sessions-changes");
+  await page.getByTestId("scope-last-turn").click();
+  await expect(page.getByTestId("last-turn-none")).toContainText("No finished turn to show yet");
+});

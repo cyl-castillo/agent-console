@@ -71,6 +71,9 @@ export interface TimelineTurn {
   sessionId?: string;
   cwd?: string;
   postSha?: string;
+  /// The snapshot taken at the prompt: with `postSha`, the pair the turn's
+  /// own diff is taken between (U5b).
+  preSha?: string;
   /// True when a later rewind event points at this turn — the timeline shows
   /// where history was rewound to.
   rewound: boolean;
@@ -453,6 +456,7 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
       if (typeof p.error === "string") t.error = p.error;
       if (typeof p.errorDetails === "string") t.errorDetails = p.errorDetails;
       if (typeof p.postSha === "string" && p.postSha) t.postSha = p.postSha;
+      if (typeof p.preSha === "string" && p.preSha) t.preSha = p.preSha;
       if (p.usage && typeof p.usage === "object") {
         const u = p.usage as Record<string, unknown>;
         const tk = (u.tokens ?? {}) as Record<string, unknown>;

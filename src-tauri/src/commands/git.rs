@@ -30,6 +30,28 @@ pub fn git_diff_file(file: String, state: State<'_, AppState>) -> AppResult<Stri
     git_service::diff_file(&repo, &file)
 }
 
+/// U5b: one file's diff between a turn's pre- and post-turn snapshots, in
+/// the checkout the Changes view is on. Read-only.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnFileDiff {
+    pub diff: String,
+    /// The diff was cut to fit; the rest is in git.
+    pub truncated: bool,
+}
+
+#[tauri::command(async)]
+pub fn git_diff_turn_file(
+    file: String,
+    pre_sha: String,
+    post_sha: String,
+    state: State<'_, AppState>,
+) -> AppResult<TurnFileDiff> {
+    let repo = current_repo(&state)?;
+    let (diff, truncated) = git_service::diff_file_between(&repo, &pre_sha, &post_sha, &file)?;
+    Ok(TurnFileDiff { diff, truncated })
+}
+
 #[tauri::command(async)]
 pub fn git_revert_file(file: String, state: State<'_, AppState>) -> AppResult<()> {
     let repo = current_repo(&state)?;
