@@ -1577,3 +1577,20 @@ test("U4b: Agent tasks lists the session's subagents and background commands, re
   await expect(view.getByRole("button")).toHaveCount(1);
   await expect(view.getByRole("button", { name: "Refresh" })).toBeVisible();
 });
+
+test("U4b: a task with no end is running only while the agent's own process is alive", async ({
+  page,
+}) => {
+  // No agent process is found for this conversation (the fixtures' default):
+  // the terminal is live, but nothing says the agent in it still is.
+  await openV2(page, "app-v2--sessions");
+  await page.getByRole("tab", { name: "Agent tasks" }).click();
+  const first = page
+    .getByTestId("agent-tasks")
+    .getByRole("region", { name: "Subagents" })
+    .getByRole("listitem")
+    .first();
+  await expect(first).toContainText("Review the limiter tests");
+  await expect(first).toContainText("No end recorded");
+  await expect(page.getByTestId("agent-tasks")).not.toContainText("Running");
+});

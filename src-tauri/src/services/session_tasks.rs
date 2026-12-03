@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde::Serialize;
@@ -37,8 +37,8 @@ pub const TASKS_CAP: usize = 200;
 /// Titles and details are model- or command-derived text: bounded.
 const TITLE_MAX: usize = 160;
 const DETAIL_MAX: usize = 240;
-/// A line longer than this is skipped unread (pasted files, base64 images):
-/// nothing this reader looks for is that long.
+/// A line longer than this is skipped without being held in memory (pasted
+/// files, base64 images): nothing this reader looks for is that long.
 const LINE_MAX: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -104,17 +104,27 @@ pub fn for_session(engine: &str, session_id: &str) -> AppResult<SessionTasks> {
 }
 
 fn read_file(path: &Path) -> AppResult<SessionTasks> {
-    let mut reader = BufReader::new(File::open(path)?);
+    read_lines(BufReader::new(File::open(path)?), LINE_MAX)
+}
+
+/// Feed every line of `reader` no longer than `line_max` bytes to a reducer.
+/// A longer line is never held in memory: it is read up to the limit and the
+/// rest is consumed from the reader's own buffer until its newline.
+fn read_lines<R: BufRead>(mut reader: R, line_max: usize) -> AppResult<SessionTasks> {
     let mut reducer = Reducer::default();
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
         // Bytes, not `lines()`: a transcript line that is not UTF-8 must not
         // end the read.
-        if reader.read_until(b'\n', &mut buf)? == 0 {
+        let read = (&mut reader)
+            .take(line_max as u64 + 1)
+            .read_until(b'\n', &mut buf)?;
+        if read == 0 {
             break;
         }
-        if buf.len() > LINE_MAX {
+        if buf.last() != Some(&b'\n') && buf.len() > line_max {
+            skip_to_newline(&mut reader)?;
             continue;
         }
         let Ok(line) = std::str::from_utf8(&buf) else {
@@ -123,6 +133,26 @@ fn read_file(path: &Path) -> AppResult<SessionTasks> {
         reducer.feed(line);
     }
     Ok(reducer.finish())
+}
+
+/// Discard the rest of the current line without buffering it.
+fn skip_to_newline<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match chunk.iter().position(|b| *b == b'\n') {
+            Some(i) => {
+                reader.consume(i + 1);
+                return Ok(());
+            }
+            None => {
+                let n = chunk.len();
+                reader.consume(n);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -549,6 +579,27 @@ mod tests {
         assert_eq!(out.tasks.len(), TASKS_CAP);
         assert_eq!(out.tasks[0].title, "t5", "the oldest are the ones dropped");
         assert!(bounded(&"x".repeat(500), TITLE_MAX).chars().count() <= TITLE_MAX + 1);
+    }
+
+    /// A line over the limit is skipped without being held, and the lines
+    /// around it are still read — including one that ends exactly at the
+    /// limit and a last line with no newline.
+    #[test]
+    fn an_oversized_line_is_skipped_and_its_neighbours_are_read() {
+        let first = tool_use("toolu_a", "Agent", json!({ "description": "before" }));
+        let last = tool_use("toolu_z", "Agent", json!({ "description": "after" }));
+        let limit = first.len().max(last.len()) + 1;
+        let huge = format!("{{\"Agent\":\"{}\"}}", "x".repeat(limit * 40));
+        let exact = format!("{:<width$}", "", width = limit - 1);
+        let text = format!("{first}\n{huge}\n{exact}\n{huge}\n{last}");
+        // A small reader buffer: the skip must work across refills.
+        let reader = BufReader::with_capacity(16, text.as_bytes());
+        let out = read_lines(reader, limit).unwrap();
+        let titles: Vec<&str> = out.tasks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["before", "after"]);
+        // Only an oversized line, with no newline at all.
+        let only = BufReader::with_capacity(16, huge.as_bytes());
+        assert!(read_lines(only, limit).unwrap().tasks.is_empty());
     }
 
     #[test]

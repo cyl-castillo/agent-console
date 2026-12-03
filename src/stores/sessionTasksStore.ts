@@ -7,6 +7,11 @@ import type { SessionTasks } from "../types/domain";
 /// is up (the backend reads the whole transcript, so nothing here polls).
 interface Entry {
   data: SessionTasks | null;
+  /// Whether the agent's own process was found alive at the last read
+  /// (process ancestry from the terminal's shell, `term_agent_sessions`).
+  /// A live terminal is not enough: the agent may have exited back to the
+  /// shell. False also when it cannot be told (Windows, an ambiguous match).
+  agentAlive: boolean;
   loading: boolean;
   error: string | null;
 }
@@ -14,6 +19,17 @@ interface Entry {
 interface SessionTasksState {
   bySession: Record<string, Entry>;
   load: (agentSessionId: string, engine: string) => Promise<void>;
+}
+
+/// Is the agent process of this conversation alive right now? Asked only
+/// when it matters (a task with no end); never throws.
+async function agentIsAlive(agentSessionId: string, tasks: SessionTasks): Promise<boolean> {
+  if (!tasks.tasks.some((t) => t.status === "open")) return false;
+  try {
+    return (await ipc.termAgentSessions()).some((b) => b.sessionId === agentSessionId);
+  } catch {
+    return false;
+  }
 }
 
 const inFlight = new Set<string>();
@@ -30,6 +46,7 @@ export const useSessionTasksStore = create<SessionTasksState>((set, get) => ({
           ...s.bySession,
           [agentSessionId]: {
             data: s.bySession[agentSessionId]?.data ?? null,
+            agentAlive: s.bySession[agentSessionId]?.agentAlive ?? false,
             loading: false,
             error: null,
             ...e,
@@ -38,7 +55,9 @@ export const useSessionTasksStore = create<SessionTasksState>((set, get) => ({
       }));
     patch({ loading: true, error: get().bySession[agentSessionId]?.error ?? null });
     try {
-      patch({ data: await ipc.sessionTasks(agentSessionId, engine), loading: false, error: null });
+      const data = await ipc.sessionTasks(agentSessionId, engine);
+      const agentAlive = await agentIsAlive(agentSessionId, data);
+      patch({ data, agentAlive, loading: false, error: null });
     } catch (e) {
       // Keep what was shown; say the refresh failed.
       patch({ loading: false, error: String(e).slice(0, 200) });

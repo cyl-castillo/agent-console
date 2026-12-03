@@ -10,9 +10,17 @@ import { Button } from "../../ui/Button";
 import { Chip } from "../../ui/Chip";
 import { EmptyState } from "../../ui/EmptyState";
 
-/// How long after a ledger event the transcript is read again: a turn's
-/// burst of tool results becomes one read.
+/// How long after an event the transcript is read again: a turn's burst of
+/// tool results becomes one read.
 const REFRESH_AFTER_MS = 1200;
+const REFRESH_ON = [
+  "ledger://appended",
+  "hook://user_prompt",
+  "hook://notification",
+  "hook://turn_end",
+  "hook://turn_failed",
+  "hook://turn_interrupted",
+];
 
 /// U4b: what the session's agent delegated or left running — its subagents
 /// and its background commands. Read-only: this lists what the CLI's
@@ -24,7 +32,8 @@ export function AgentTasksView() {
   const entry = useSessionTasksStore((s) => (sid ? s.bySession[sid] : undefined));
   const load = useSessionTasksStore((s) => s.load);
   const [now, setNow] = useState(() => Date.now());
-  const live = session?.status === "live";
+  // A live terminal is the shell; the agent in it may have exited.
+  const alive = session?.status === "live" && entry?.agentAlive === true;
 
   useEffect(() => {
     // Only Claude's transcript is read: nothing to ask for the others.
@@ -32,18 +41,22 @@ export function AgentTasksView() {
     void load(sid, profile.kind);
     // Something happened in a session: read again, once the burst is over.
     let timer: number | undefined;
-    const unlisten = listen("ledger://appended", () => {
+    const again = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => void load(sid, profile.kind), REFRESH_AFTER_MS);
-    });
+    };
+    // The ledger, and the hooks themselves: a task that ends while the agent
+    // is idle wakes it (a prompt, then a turn end), and those reach here
+    // even when the ledger is not witnessing.
+    const unlisten = REFRESH_ON.map((name) => listen(name, again));
     return () => {
       window.clearTimeout(timer);
-      void unlisten.then((un) => un());
+      for (const u of unlisten) void u.then((un) => un());
     };
   }, [sid, profile.kind, load]);
 
   const data = entry?.data;
-  const anyOpen = live && (data?.tasks.some((t) => t.status === "open") ?? false);
+  const anyOpen = alive && (data?.tasks.some((t) => t.status === "open") ?? false);
   useEffect(() => {
     if (!anyOpen) return;
     // Only the elapsed time of what is running moves; nothing is fetched.
@@ -118,14 +131,14 @@ export function AgentTasksView() {
         title="Subagents"
         empty="This session has not launched a subagent."
         tasks={subagents}
-        live={!!live}
+        alive={alive}
         now={now}
       />
       <TaskSection
         title="Background commands"
         empty="This session has not left a command running in the background."
         tasks={commands}
-        live={!!live}
+        alive={alive}
         now={now}
       />
       <section aria-label="To-do list" className="px-3 py-2">
@@ -145,13 +158,14 @@ function TaskSection({
   title,
   empty,
   tasks,
-  live,
+  alive,
   now,
 }: {
   title: string;
   empty: string;
   tasks: SessionTask[];
-  live: boolean;
+  /// The agent's own process is alive: a task with no end is running.
+  alive: boolean;
   now: number;
 }) {
   return (
@@ -164,7 +178,7 @@ function TaskSection({
       ) : (
         <ul className="m-0 mt-1 flex list-none flex-col gap-1 p-0">
           {tasks.map((t) => {
-            const status = taskStatus(t, live);
+            const status = taskStatus(t, alive);
             return (
               <li
                 key={t.id}
@@ -177,7 +191,7 @@ function TaskSection({
                 </span>
                 {t.background && t.kind === "subagent" && <Chip>background</Chip>}
                 <span className="font-code text-caption text-faint-foreground tabular-nums">
-                  {taskDuration(t, now)}
+                  {taskDuration(t, now, alive)}
                 </span>
                 {t.detail && (
                   <span className="w-full truncate font-code text-caption text-muted-foreground">

@@ -14,6 +14,7 @@ import {
   gitStatus,
   defaultFixtures,
   NOW,
+  sessions,
 } from "../dev/fixtures/defaults";
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
@@ -236,6 +237,10 @@ export const SessionsApprovalInline = scenario({
 export const SessionsAgentTasks = scenario({
   destination: "sessions",
   centerTab: "agentTasks",
+  // The demo session's agent process is alive: its open tasks are running.
+  fixtures: {
+    term_agent_sessions: [{ termKey: "sess-auth", sessionId: sessions[0].agentSessionId }],
+  },
 });
 export const SessionsBooting = scenario({
   destination: "sessions",

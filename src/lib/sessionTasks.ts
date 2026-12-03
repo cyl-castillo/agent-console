@@ -13,13 +13,13 @@ export interface TaskStatusView {
 /// The status as the human reads it.
 ///
 /// `open` only means the transcript holds no end for the task. While the
-/// session's agent is running that is "Running"; once the session has
-/// stopped, the task went with its process and nothing recorded how — it is
-/// not shown as still running.
-export function taskStatus(task: SessionTask, sessionLive: boolean): TaskStatusView {
+/// agent's own process is alive that is "Running"; once it is gone — the
+/// session stopped, or the agent exited back to the shell — the task went
+/// with it and nothing recorded how: it is not shown as still running.
+export function taskStatus(task: SessionTask, agentAlive: boolean): TaskStatusView {
   switch (task.status) {
     case "open":
-      return sessionLive
+      return agentAlive
         ? { label: "Running", tone: "accent" }
         : { label: "No end recorded", tone: "neutral" };
     case "completed":
@@ -46,15 +46,17 @@ export function splitTasks(tasks: readonly SessionTask[]): {
   };
 }
 
-/// Tasks with no end recorded, for a session whose agent is running.
-export function runningCount(tasks: readonly SessionTask[], sessionLive: boolean): number {
-  return sessionLive ? tasks.filter((t) => t.status === "open").length : 0;
+/// Tasks with no end recorded, while the agent's process is alive.
+export function runningCount(tasks: readonly SessionTask[], agentAlive: boolean): number {
+  return agentAlive ? tasks.filter((t) => t.status === "open").length : 0;
 }
 
-/// "42s", "3m 05s", "1h 02m" — how long it ran, or has been running.
-export function taskDuration(task: SessionTask, now: number): string {
+/// "42s", "3m 05s", "1h 02m" — how long it ran, or has been running. Empty
+/// for a task with no end whose agent is gone: nobody knows when it stopped.
+export function taskDuration(task: SessionTask, now: number, agentAlive: boolean): string {
   if (!task.startedMs) return "";
-  const end = task.endedMs ?? (task.status === "open" ? now : task.startedMs);
+  if (task.endedMs === undefined && !(task.status === "open" && agentAlive)) return "";
+  const end = task.endedMs ?? now;
   const s = Math.max(0, Math.round((end - task.startedMs) / 1000));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);

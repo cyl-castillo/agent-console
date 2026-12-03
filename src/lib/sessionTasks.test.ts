@@ -14,7 +14,7 @@ const task = (over: Partial<SessionTask>): SessionTask => ({
 });
 
 describe("taskStatus", () => {
-  it("a task with no end is running only while the session's agent is", () => {
+  it("a task with no end is running only while the agent's own process is alive", () => {
     expect(taskStatus(task({}), true).label).toBe("Running");
     expect(taskStatus(task({}), false).label).toBe("No end recorded");
   });
@@ -56,11 +56,12 @@ describe("runningCount", () => {
 
 describe("taskDuration", () => {
   it("measures to the end, or to now while it runs", () => {
-    expect(taskDuration(task({ status: "completed", endedMs: 43_000 }), 0)).toBe("42s");
-    expect(taskDuration(task({}), 186_000)).toBe("3m 05s");
-    expect(taskDuration(task({ status: "completed", endedMs: 3_721_000 }), 0)).toBe("1h 02m");
+    expect(taskDuration(task({ status: "completed", endedMs: 43_000 }), 0, false)).toBe("42s");
+    expect(taskDuration(task({}), 186_000, true)).toBe("3m 05s");
+    expect(taskDuration(task({ status: "completed", endedMs: 3_721_000 }), 0, true)).toBe("1h 02m");
   });
-  it("says nothing without a start", () => {
-    expect(taskDuration(task({ startedMs: 0 }), 5)).toBe("");
+  it("says nothing without a start, or for a task whose agent is gone with no end", () => {
+    expect(taskDuration(task({ startedMs: 0 }), 5, true)).toBe("");
+    expect(taskDuration(task({}), 186_000, false)).toBe("");
   });
 });
