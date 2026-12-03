@@ -334,6 +334,7 @@ export function SessionsList() {
   const sessions = useTerminalsStore((s) => s.sessions);
   const setActive = useTerminalsStore((s) => s.setActive);
   const archive = useTerminalsStore((s) => s.archive);
+  const restore = useTerminalsStore((s) => s.restore);
   const resume = useTerminalsStore((s) => s.resume);
   const close = useTerminalsStore((s) => s.close);
   const requestHandoff = useHandoffStore((s) => s.request);
@@ -488,8 +489,8 @@ export function SessionsList() {
       ? {
           label: "Restore",
           icon: <RotateCcw />,
-          title: "Back to the list, resumed",
-          onSelect: () => resume(s.id),
+          title: "Back to the list, stopped — Resume starts it",
+          onSelect: () => restore(s.id),
         }
       : {
           label: "Archive",
@@ -642,10 +643,12 @@ export function SessionsList() {
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
                 focusRow("first");
-              } else if (e.key === "Enter" && filtering && shown.length > 0) {
-                // Enter opens the first match — selected, never started.
+              } else if (e.key === "Enter" && filtering) {
+                // Enter opens the first match — selected, never started. A
+                // match that is only in History comes back to the list.
                 e.preventDefault();
-                setActive(shown[0].id);
+                if (shown.length > 0) setActive(shown[0].id);
+                else if (archived.length > 0) restore(archived[0].id);
               }
             }}
             className="pl-7 text-small"
@@ -743,9 +746,10 @@ export function SessionsList() {
                   lastActive={lastActive.get(s.id) ?? s.createdAtMs}
                   now={now}
                   active={false}
-                  // Archived sessions are not in the list to be selected:
-                  // a click restores (and resumes), as the menu's Restore.
-                  onActivate={() => resume(s.id)}
+                  // An archived session is not in the list to be selected:
+                  // a click brings it back, stopped and selected, as the
+                  // menu's Restore. Nothing is started.
+                  onActivate={() => restore(s.id)}
                   renaming={renaming === s.id}
                   onRenameStart={() => setRenaming(s.id)}
                   onRenameCommit={(name) => commitRename(s.id, name)}

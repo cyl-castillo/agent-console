@@ -1224,6 +1224,56 @@ test("sidebar filter: name, branch or engine; / goes to it, folds give way, Ente
   await expect(row.locator("[data-session-row]")).toBeFocused();
 });
 
+test("History: a session comes back to the list stopped — by a click or by the filter's Enter — and nothing starts", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  const list = page.getByTestId("sessions-list");
+  const filter = page.getByTestId("sessions-filter");
+  const retry = page.getByTestId("session-sess-retry");
+  const spawns = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
+    );
+  const archiveRetry = async () => {
+    await retry.hover();
+    await retry.getByTestId("session-menu").click();
+    await page.getByRole("menuitem", { name: "Archive" }).click();
+    await expect(page.getByTestId("sessions-stopped")).toHaveCount(0);
+    await expect(page.getByTestId("sessions-history-toggle")).toContainText("History1");
+  };
+  const before = await spawns();
+
+  // A click on the row in History.
+  await archiveRetry();
+  await page.getByTestId("sessions-history-toggle").click();
+  await retry.locator("[data-session-row]").click();
+  await expect(
+    page.getByTestId("sessions-stopped").getByTestId("session-sess-retry"),
+  ).toBeVisible();
+  await expect(retry.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(retry).toHaveAttribute("data-state", "stopped");
+  await expect(page.getByTestId("resume-banner")).toBeVisible();
+  await expect(page.getByTestId("sessions-history-toggle")).toHaveCount(0);
+
+  // The filter's Enter, when the only match is in History.
+  await page.getByTestId("session-sess-auth").locator("[data-session-row]").click();
+  await archiveRetry();
+  await filter.fill("retry");
+  await expect(list.getByTestId("session-name")).toHaveText(["retry path regression"]);
+  await filter.press("Enter");
+  await filter.fill("");
+  await expect(
+    page.getByTestId("sessions-stopped").getByTestId("session-sess-retry"),
+  ).toBeVisible();
+  await expect(retry.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(retry).toHaveAttribute("data-state", "stopped");
+  expect(await spawns()).toBe(before);
+});
+
 test("session.filter: the action brings Sessions up with the cursor in the filter", async ({
   page,
 }) => {

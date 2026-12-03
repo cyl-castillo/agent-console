@@ -147,6 +147,9 @@ interface TerminalsState {
   autoName: (id: string, name: string) => void;
   /// Hide a stopped session in the History section (nothing is deleted).
   archive: (id: string) => void;
+  /// Bring an archived session back to the list, stopped and selected:
+  /// nothing is started (that is `resume`).
+  restore: (id: string) => void;
   /// Buffer output bytes into the live scrollback (called frequently — does not notify subscribers).
   appendOutput: (id: string, chunk: string) => void;
   /// Remove session entirely (kill+delete).
@@ -342,6 +345,22 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
       sessions: sessions.map((s) => (s.id === id ? { ...s, archived: true } : s)),
       activeId: activeId === id ? null : activeId,
     });
+    get().persist();
+  },
+
+  restore: (id) => {
+    const { sessions } = get();
+    const target = sessions.find((s) => s.id === id);
+    if (!target || !target.archived) return;
+    set({
+      // Coming back is a use: without the stamp, a session archived for its
+      // age would be archived again on the next hydrate.
+      sessions: sessions.map((s) =>
+        s.id === id ? { ...s, archived: false, lastActiveMs: Date.now() } : s,
+      ),
+      activeId: id,
+    });
+    saveActive(get().projectRoot, id);
     get().persist();
   },
 
