@@ -13,14 +13,24 @@ import { defineConfig, devices } from "@playwright/test";
 // VISUAL_PORT pins it: for a clash between two paths, or to reuse a server
 // you started yourself (with VISUAL_REUSE_SERVER=1). CI keeps 6006.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+// Ports a browser refuses to open whatever listens there (Chromium's
+// restricted list, the part above 1023): a run on one fails every story with
+// ERR_UNSAFE_PORT, and Node's fetch answers "bad port".
+const BROWSER_BLOCKED = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+  6679, 6697, 10080,
+]);
 function checkoutPort(path: string): number {
-  // 6100–6999: clear of Storybook's own 6006 (`npm run storybook`).
-  return 6100 + (createHash("sha256").update(path).digest().readUInt16BE(0) % 900);
+  // 6100–6499: clear of Storybook's own 6006 (`npm run storybook`) and of
+  // every port in BROWSER_BLOCKED.
+  return 6100 + (createHash("sha256").update(path).digest().readUInt16BE(0) % 400);
 }
 function pinnedPort(raw: string): number {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1024 || n > 65535)
     throw new Error(`VISUAL_PORT must be a port between 1024 and 65535, got "${raw}"`);
+  if (BROWSER_BLOCKED.has(n))
+    throw new Error(`VISUAL_PORT ${n} is a port browsers refuse to open; pick another`);
   return n;
 }
 const port = process.env.VISUAL_PORT
