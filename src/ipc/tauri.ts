@@ -105,6 +105,7 @@ import type {
   LabConfig,
   LabSummary,
   TrustStatus,
+  PrDraft,
   PrOverview,
   RemoteStatus,
   FanOut,
@@ -457,6 +458,11 @@ export const ipc = {
     invoke<TrustStatus>("trust_decide", { projectRoot, decision }),
   /// F7: the checked-out branch's PR, its CI and the evidence behind it.
   prStatus: () => invoke<PrOverview>("pr_status"),
+  /// U6a: the proposed pull request for the checked-out branch (read-only).
+  prDraft: () => invoke<PrDraft>("pr_draft"),
+  /// U6a: create the pull request through the user's `gh`. Returns its URL.
+  prCreate: (title: string, body: string, base: string, draft: boolean) =>
+    invoke<string>("pr_create", { title, body, base, draft }),
   prAutofix: (number: number, commentIds: number[]) =>
     invoke<void>("pr_autofix", { number, commentIds }),
   prMerge: (number: number, gate: "verified" | "human", reason?: string) =>

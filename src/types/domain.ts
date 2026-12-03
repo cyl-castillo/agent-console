@@ -581,6 +581,17 @@ export interface BranchEvidence {
   unbound: number;
   allVerified: boolean;
 }
+/// U6a: the pull request the console proposes for the checked-out branch
+/// (`pr_draft`): what the human edits before creating it.
+export interface PrDraft {
+  branch: string;
+  base: string;
+  title: string;
+  body: string;
+  /// Commits on the branch that are not on the base.
+  commits: number;
+}
+
 export interface PrOverview {
   branch: string;
   pr?: PrInfo;

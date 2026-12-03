@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useChangesStore } from "../stores/changesStore";
 import { DiffViewer } from "./DiffViewer";
+import { CreatePrDialog } from "./CreatePrDialog";
 import { LastTurnScope } from "./LastTurnScope";
+import { usePrStore } from "../stores/prStore";
 import { ReviewCommentsBar } from "./ReviewCommentsBar";
 import { lastTurnOf, turnFileFor } from "../lib/lastTurn";
 import { ipc } from "../ipc/tauri";
@@ -46,6 +48,9 @@ export function ChangesView() {
   } = useChangesStore();
 
   const [diffMode, setDiffMode] = useState<"unified" | "split">("split");
+  // U6a: the pull request can be created from here.
+  const [createPrOpen, setCreatePrOpen] = useState(false);
+  const hasPr = usePrStore((s) => !!s.overview?.pr);
   // U5a: line comments go to the agent of the session on stage.
   const activeSession = useTerminalsStore((s) => s.sessions.find((t) => t.id === s.activeId));
   const projectRoot = useSessionStore((s) => s.project?.root);
@@ -354,7 +359,8 @@ export function ChangesView() {
             disabled={committing}
           />
 
-          <div className="commit-meta">
+          {/* The row wraps: four actions do not fit the list column on one line. */}
+          <div className="commit-meta flex-wrap gap-y-1.5">
             <span className={`commit-counter ${subjectOver ? "over" : ""}`}>
               {subjectLine.length}/{SUBJECT_LIMIT}
             </span>
@@ -389,6 +395,19 @@ export function ChangesView() {
               }
             >
               Open PR
+            </button>
+            <button
+              className="btn commit-pr"
+              onClick={() => setCreatePrOpen(true)}
+              disabled={hasPr}
+              title={
+                hasPr
+                  ? "This branch already has a pull request"
+                  : "Review a proposed title and description, then create the pull request from here"
+              }
+              data-testid="create-pr-open"
+            >
+              Create PR…
             </button>
             <button
               className="btn btn-solid commit-button"
@@ -481,6 +500,7 @@ export function ChangesView() {
           <div className="placeholder">Select a file.</div>
         )}
       </div>
+      <CreatePrDialog open={createPrOpen} onOpenChange={setCreatePrOpen} />
     </div>
   );
 }

@@ -34,6 +34,18 @@ interface ChangesState {
   /// packet under `.testigo/proofs/` and pushes, so the PR carries its own
   /// evidence (P2) — and degrades to a plain open when there is no case.
   openPr: () => Promise<void>;
+  /// U6a: create the pull request from here, with the title and
+  /// description the human approved, through their own `gh`. Publishes the
+  /// branch first (with the proof packet when `attachProof` is on): gh
+  /// cannot create a PR for a branch the remote does not have. Returns the
+  /// PR's URL, or null when it was not created (the reason was toasted).
+  createPr: (pr: {
+    title: string;
+    body: string;
+    base: string;
+    draft: boolean;
+  }) => Promise<string | null>;
+  creatingPr: boolean;
   /// P2 proof-on-PR toggle, persisted. The packet is an upgrade, not a
   /// gate: attach failures never block opening the PR.
   attachProof: boolean;
@@ -256,6 +268,41 @@ export const useChangesStore = create<ChangesState>((set, get) => ({
       // storage unavailable: the toggle still works for this session
     }
     set({ attachProof: v });
+  },
+
+  creatingPr: false,
+  createPr: async ({ title, body, base, draft }) => {
+    if (get().creatingPr) return null;
+    set({ creatingPr: true });
+    try {
+      if (get().attachProof) {
+        try {
+          const a = await ipc.gitAttachProof();
+          useToastStore
+            .getState()
+            .show(`Proof packet attached: ${a.eventCount} events (${a.caseId})`, "success");
+        } catch (e) {
+          // The packet is an upgrade, not a gate (same rule as Open PR).
+          useToastStore
+            .getState()
+            .show(`No proof packet attached: ${String(e).slice(0, 180)}`, "info");
+        }
+      }
+      // A failed push already said why.
+      if (!(await get().push())) return null;
+      const url = await ipc.prCreate(title, body, base, draft);
+      set({ lastPrUrl: url });
+      useToastStore.getState().show(`Pull request created: ${url}`, "success");
+      await get().refresh();
+      return url;
+    } catch (e) {
+      useToastStore
+        .getState()
+        .show(`The pull request was not created: ${String(e).slice(0, 220)}`, "error");
+      return null;
+    } finally {
+      set({ creatingPr: false });
+    }
   },
 
   openPr: async () => {

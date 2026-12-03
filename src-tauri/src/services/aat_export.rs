@@ -276,6 +276,12 @@ fn map_kind(e: &ProofEvent) -> Mapped {
             outcome: "success",
             phase: "pre_execution",
         },
+        // U6a: the human opened the pull request from the console.
+        "pr_created" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "post_execution",
+        },
         "pr_link" => Mapped {
             action_type: "lifecycle",
             outcome: "success",
@@ -783,6 +789,7 @@ Mapping from the Testigo ledger (the console's native chain):
 | trust_decision | decision | pre_execution | success (trusted) / denied (declined) |
 | policy_set | decision | pre_execution | success (the approval policy in force; its hash rides on later approval_decision lines) |
 | signing_key_created | lifecycle (first key) / decision (the human replaced a key the keychain lost, or accepted one the keychain holds that this install had not announced: `reason` says which) | pre_execution | success (key ids only; `previousKeyId` names the key earlier packets carry) |
+| pr_created | decision | post_execution | success (the human created the pull request from the console, through their own `gh`) |
 | pr_link | lifecycle | post_execution | success (the PR bound to the branch's commits, turns and verdicts) |
 | fanout_result | lifecycle | post_execution | success (N agents on the same prompt in twin worktrees: each one's diff, checks and verdict) |
 | fanout_decision | decision | post_execution | success (the human applied one candidate, or discarded all) |
@@ -917,6 +924,19 @@ mod tests {
         assert_eq!(p("approved").outcome, "success");
         assert_eq!(p("rejected").outcome, "denied");
         assert_eq!(p("changes_requested").outcome, "denied");
+        // U6a: opening the pull request is the human's decision, after the work.
+        let created = map_kind(&ev(
+            1,
+            1,
+            "pr_created",
+            "t",
+            "human",
+            json!({ "number": 7 }),
+        ));
+        assert_eq!(
+            (created.action_type, created.phase, created.outcome),
+            ("decision", "post_execution", "success")
+        );
         // U5a: a review sent back to the agent is a decision after the work.
         let review = map_kind(&ev(
             1,

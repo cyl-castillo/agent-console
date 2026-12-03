@@ -473,6 +473,16 @@ ProofEvent {
   2.1.333). Codex 0.172 solo emite `default` o `bypassPermissions`: no distingue su modo Plan
   ni sus perfiles de permisos. OpenCode no lo informa y el campo queda ausente. Solo se acepta
   una palabra de letras ASCII (≤ 32); cualquier otra cosa se descarta. Sin bump de formato.
+- **U6a — El PR se crea desde la consola (`pr_created`, aditivo)** 2026-12-04: cuando el
+  humano crea el pull request desde Changes (título y descripción propuestos, editados y
+  enviados por él con un clic), queda un evento `pr_created` (actor `human`): `number`, `url`,
+  `headRef`, `baseRef`, `headSha`, `draft`, `title` (redactado) y los conteos de `evidence`
+  de la rama. Se escribe DESPUÉS de que `gh pr create` confirma: si gh lo rechaza no queda
+  ninguna línea diciendo que existe un PR. El `pr_link` de siempre (actor `console`) aparece
+  aparte, la primera vez que `pr_status` ve el PR. La descripción no se guarda en el ledger:
+  vive en GitHub. El PR se crea con el `gh` y el login del usuario; el cuerpo va por stdin.
+  No depende del engine. Export AAT: `decision` / `post_execution` / `success`. Sin bump de
+  formato.
 - **U5a — La revisión vuelve al agente (`review_comment`, aditivo)** 2026-12-03: cuando el
   humano comenta líneas del diff en Changes y envía la revisión, queda UN evento
   `review_comment` por lote (actor `human`): `count`, `comments` (cada uno con `path`

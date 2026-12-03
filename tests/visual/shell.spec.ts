@@ -1825,3 +1825,69 @@ test("U5b: with no finished turn that has both snapshots, last turn says so inst
   await page.getByTestId("scope-last-turn").click();
   await expect(page.getByTestId("last-turn-none")).toContainText("No finished turn to show yet");
 });
+
+test("U6a: the pull request is created from Changes — a proposed, editable message and one explicit click", async ({
+  page,
+}) => {
+  // Tall enough for the commit row: at the default height the terminal
+  // drawer covers the bottom of the changes list.
+  await page.setViewportSize({ width: 1280, height: 1200 });
+  await openV2(page, "app-v2--sessions-changes-no-pr");
+  const calls = (cmd: string) =>
+    page.evaluate(
+      (c) =>
+        (
+          window as unknown as {
+            __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+          }
+        ).__fixtures.invokeLog
+          .filter((l) => l.cmd === c)
+          .map((l) => l.args),
+      cmd,
+    );
+  await page.getByTestId("create-pr-open").click();
+  const dialog = page.getByRole("dialog", { name: "Create pull request" });
+  await expect(dialog).toContainText("ac/fix-auth-test → main · 1 commit");
+  // Proposed, not sent: opening the dialog publishes nothing.
+  const title = dialog.getByRole("textbox", { name: "Title" });
+  await expect(title).toHaveValue("Fix auth test");
+  await expect(title).toBeFocused();
+  const body = dialog.getByRole("textbox", { name: "Description" });
+  await expect(body).toHaveValue(/## Evidence[\s\S]*\| `a1b2c3d` \| yes \| verified \|/);
+  await expect(page.getByTestId("create-pr-note")).toContainText("your own gh login");
+  expect(await calls("pr_create")).toEqual([]);
+  expect(await calls("git_push")).toEqual([]);
+  // No title, no pull request.
+  await title.fill("   ");
+  await expect(page.getByTestId("create-pr-submit")).toBeDisabled();
+  // The human's words are what is sent.
+  await title.fill("Fix the expired fixture token");
+  await body.fill("Edited by hand.\n\nSecond line.");
+  await dialog.getByRole("checkbox", { name: "Create as a draft" }).click();
+  await page.getByTestId("create-pr-submit").click();
+  await expect
+    .poll(() => calls("pr_create"))
+    .toEqual([
+      {
+        title: "Fix the expired fixture token",
+        body: "Edited by hand.\n\nSecond line.",
+        base: "main",
+        draft: true,
+      },
+    ]);
+  // The branch is published before gh is asked to create anything.
+  const order = await page.evaluate(() =>
+    (window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }).__fixtures.invokeLog
+      .map((l) => l.cmd)
+      .filter((c) => c === "git_push" || c === "pr_create"),
+  );
+  expect(order).toEqual(["git_push", "pr_create"]);
+  await expect(dialog).toHaveCount(0);
+});
+
+test("U6a: a branch that already has a pull request does not offer to create another", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions-changes");
+  await expect(page.getByTestId("create-pr-open")).toBeDisabled();
+});
