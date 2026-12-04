@@ -234,10 +234,13 @@ ProofEvent {
   `budget_decision`.
 - **Trust de workspace (COMPETENCIA-2026-10 F4, 2026-10-23)**: antes de auto-lanzar un agente en una
   carpeta, la consola lista y hashea lo que esa carpeta inyecta en los agentes — hooks (`.claude/
-  settings*.json` con `hooks`, `.claude/hooks/`, `.codex/hooks.json`, `[hooks]` de `.codex/config.toml`),
+  settings*.json` con `hooks`, `statusLine`, `apiKeyHelper` u otro comando auxiliar, `.claude/hooks/`,
+  `.codex/hooks.json`, `[hooks]` o `notify` de `.codex/config.toml`),
   comando de setup (`.claude/worktree-setup.json`), plugins (`.opencode/plugins/`), MCP (`.mcp.json`,
-  `opencode.json(c)`, `mcp_servers` de Codex), rules (`.codex/rules/*.rules`), skills
-  (`.claude/skills/*/SKILL.md`), instrucciones (`CLAUDE.md`, `AGENTS.md`) — y pide la palabra del humano
+  `opencode.json(c)`, `mcp_servers` de Codex), rules (`.codex/rules/*.rules`, y `.claude/settings*.json`
+  sin comandos: `permissions` y `env` también cambian lo confiado), skills
+  (`.claude/skills/*/SKILL.md`), instrucciones (`CLAUDE.md`, `AGENTS.md`, `.claude/agents/`,
+  `.claude/commands/`) — y pide la palabra del humano
   en el Inbox (tier alto si hay archivos que ejecutan, medio si sólo instrucciones). Ambas respuestas
   se registran como `trust_decision {decision, digest, surface}` (actor `human`, `unbound`); el digest
   cambia → vuelve a preguntar (`changed`). Sin "trusted" el terminal no tipea el comando del agente:
