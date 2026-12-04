@@ -91,6 +91,39 @@ describe("tierFor", () => {
       expect(tier(c).tier, c).toBe("high");
       expect(tier(c).label, c).toBe("Reads or touches secrets");
     }
+    // The shell rewrites these before `cat` sees them: a pattern, an empty
+    // quote, a brace or an escape names the same file.
+    for (const c of [
+      "cat ~/.s?h/id_*",
+      "cat ~/.a*s/credentials",
+      'cat .e""nv',
+      "cat .e''nv",
+      "cat ~/.ss[h]/id_rsa",
+      "cat ~/.{ssh,x}/id_rsa",
+      "cat ~/.s\\sh/id_rsa",
+      "cat ~/.*/id_rsa",
+      "head .env.l?cal",
+      "cat certs/server.p[e]m",
+      "cat certs/*.k?y",
+      "cat ~/.c?dex/auth.json",
+      "cat ~/.claude/.cred*",
+      "cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}",
+    ]) {
+      expect(tier(c).tier, c).toBe("high");
+      expect(tier(c).label, c).toBe("Reads or touches secrets");
+    }
+    // Patterns that cannot select a secret stay what they were.
+    for (const c of [
+      "ls src/*.rs",
+      "ls *",
+      "wc -l src/**/*.ts",
+      "cat docs/{a,b}.md",
+      'rg "foo.*bar" src',
+      "grep -n 'a[0-9]' README.md",
+      "git log --format='%h %s'",
+      "ls .claude/skills/*",
+    ])
+      expect(tier(c).tier, c).toBe("low");
     for (const c of [
       "cat .env.example",
       "ls .claude/skills",
