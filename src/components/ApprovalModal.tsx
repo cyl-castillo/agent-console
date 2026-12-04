@@ -265,7 +265,8 @@ export function ApprovalModal() {
           onClick={(e) => e.stopPropagation()}
           data-testid="high-tier-modal"
         >
-          <ApprovalDecision req={req} index={0} total={queue.length} />
+          {/* Keyed: the typed word and the busy state belong to one request. */}
+          <ApprovalDecision key={req.id} req={req} index={0} total={queue.length} />
         </div>
       </div>
     );
