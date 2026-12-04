@@ -191,7 +191,17 @@ pub fn get_value(project_root: Option<&Path>, scope: Scope, key: &str) -> AppRes
 
 /// Build the {KEY: value} map used to seed new PTYs. Project entries win
 /// over global on key collision.
-pub fn env_for_spawn(project_root: Option<&Path>) -> AppResult<BTreeMap<String, String>> {
+///
+/// `project_trusted` is the workspace-trust answer for `project_root` as the
+/// folder is now. `.claude/vault.json` arrives with the repository, and the
+/// shell is spawned before the trust question is answered, so until the
+/// human trusted the folder none of its entries are applied: no list of
+/// reserved names can cover every variable some shell plugin or tool turns
+/// into a command (`ZSH_CUSTOM`, `FPATH`, `INPUTRC`, `KUBECONFIG`, ...).
+pub fn env_for_spawn(
+    project_root: Option<&Path>,
+    project_trusted: bool,
+) -> AppResult<BTreeMap<String, String>> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
 
     // Global first, then project overrides.
@@ -204,7 +214,7 @@ pub fn env_for_spawn(project_root: Option<&Path>) -> AppResult<BTreeMap<String, 
             out.insert(e.key.clone(), v);
         }
     }
-    if let Some(root) = project_root {
+    if let Some(root) = project_root.filter(|_| project_trusted) {
         let p = load_store(&project_path(root))?;
         for e in &p.entries {
             // `.claude/vault.json` arrives with a cloned repository: its keys
@@ -540,13 +550,20 @@ mod tests {
         )
         .unwrap();
 
-        let env = env_for_spawn(Some(&root)).unwrap();
+        let env = env_for_spawn(Some(&root), true).unwrap();
         for k in hostile {
             assert!(!env.contains_key(k), "{k} must not reach a terminal");
         }
         assert_eq!(env.get("AC_TEST_API_URL").map(String::as_str), Some("x"));
         assert_eq!(env.get("PSQL_HOST").map(String::as_str), Some("x"));
         assert_eq!(env.get("NODE_ENV").map(String::as_str), Some("x"));
+
+        // Until the folder is trusted, nothing from its file is applied:
+        // names no list anticipates (`ZSH_CUSTOM`, `KUBECONFIG`) included.
+        let untrusted = env_for_spawn(Some(&root), false).unwrap();
+        for k in ["AC_TEST_API_URL", "PSQL_HOST", "NODE_ENV"] {
+            assert!(!untrusted.contains_key(k), "{k} applied before trust");
+        }
 
         // Saving one through the app says why instead of silently dropping it.
         let err = upsert(
@@ -746,7 +763,7 @@ mod tests {
                 Some("from-project".into()),
             )?;
 
-            let env = env_for_spawn(Some(&root))?;
+            let env = env_for_spawn(Some(&root), true)?;
             assert_eq!(
                 env.get("AC_TEST_SHARED").map(String::as_str),
                 Some("from-project"),
