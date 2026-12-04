@@ -31,6 +31,7 @@ export const ACTION_IDS = [
   "nav.schedule",
   "nav.watch",
   "nav.assistant",
+  "nav.worktrees",
   "nav.transfer",
   "modules.configure",
   // Git

@@ -1321,6 +1321,21 @@ export const defaultFixtures: FixtureMap = {
   worktree_setup_get: { copy: [".env"], setup: "npm install" },
   worktree_prune_orphans: [],
   worktree_status: { dirtyFiles: 0, ahead: 2, behind: 0 },
+  worktree_overview: {
+    baseBranch: "main",
+    worktrees: [
+      {
+        path: sessions[1].worktree?.path ?? "",
+        branch: "ac/retry-path",
+        managed: true,
+        dirtyFiles: 0,
+        ahead: 2,
+        behind: 0,
+      },
+    ],
+  },
+  worktree_merge: { merged: true, mergeCommit: "9f3c2ab", conflictFiles: [], detail: "" },
+  worktree_discard: undefined,
   // sessions & terminal
   sessions_list: sessions,
   sessions_save: undefined,

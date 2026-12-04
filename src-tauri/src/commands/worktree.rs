@@ -152,6 +152,17 @@ pub fn worktree_list(state: State<'_, AppState>) -> AppResult<Vec<WorktreeEntry>
     worktree_service::list(&repo)
 }
 
+/// The worktrees view: every linked worktree of the open project with where
+/// it stands against the branch the main checkout is on. Read-only.
+#[tauri::command(async)]
+pub fn worktree_overview(
+    state: State<'_, AppState>,
+) -> AppResult<worktree_service::WorktreeOverview> {
+    let repo = repo(&state)?;
+    let root = worktree_root(&repo)?;
+    worktree_service::overview(&repo, &root)
+}
+
 /// Point git/snapshot commands (and the change watcher) at the active
 /// session's checkout. `None` or the project root itself clears the override.
 /// Anything else must be a registered worktree of the open project or a folder

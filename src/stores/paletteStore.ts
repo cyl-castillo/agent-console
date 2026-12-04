@@ -196,6 +196,13 @@ const ACTIONS: PaletteAction[] = [
     run: () => emit("ac:open-workbench-tab", "watch"),
   },
   {
+    id: "nav.worktrees",
+    label: "Open Worktrees",
+    hint: "Work → Worktrees (every worktree of the project: merge or discard)",
+    keywords: ["branch", "merge", "discard", "clean", "checkout", "rama"],
+    run: () => emit("ac:open-workbench-tab", "worktrees"),
+  },
+  {
     id: "nav.assistant",
     label: "Open Assistant",
     hint: "Work → Assistant (experimental: ask the console how it works or where to go)",

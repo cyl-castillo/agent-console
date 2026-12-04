@@ -185,6 +185,7 @@ pub fn run() {
             commands::worktree::worktree_merge,
             commands::worktree::worktree_discard,
             commands::worktree::worktree_list,
+            commands::worktree::worktree_overview,
             commands::worktree::worktree_setup_get,
             commands::worktree::worktree_setup_set,
             commands::worktree::set_active_repo,

@@ -35,6 +35,7 @@ palette registry and to this document.
 | `nav.jobs` | Jobs board |
 | `nav.schedule` | Schedule |
 | `nav.watch` | Watch (experimental module, off by default) |
+| `nav.worktrees` | Worktrees (every worktree of the project; merge or discard, each behind its own confirmation) |
 | `nav.assistant` | Assistant (experimental module, off by default) |
 | `nav.transfer` | Export / import |
 | `nav.feedback` | Feedback |
