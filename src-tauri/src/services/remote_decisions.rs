@@ -245,11 +245,8 @@ fn secret_arg(cmd: &str) -> Option<String> {
     cmd.split(|c: char| c.is_whitespace() || "=|;&<>()`,:".contains(c))
         .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
         .find(|w| !w.is_empty() && secret_path(w))
-        .or_else(|| {
-            cmd.split(|c: char| c.is_whitespace() || "=|;&<>()`".contains(c))
-                .find(|w| expands_to_secret(w))
-        })
         .map(str::to_string)
+        .or_else(|| expands_to_secret(cmd))
 }
 
 /// Names the shell can reach with a pattern. Kept beside `SECRET_PATH`: a
@@ -270,28 +267,76 @@ const AGENT_DIRS: [&str; 2] = [".claude", ".codex"];
 /// More alternatives than this in one word and nobody is reading a file.
 const MAX_BRACE_WORDS: usize = 64;
 
-/// Whether a shell word names a credential path once the shell is done with
-/// it: quotes and backslash escapes removed, braces expanded, and each path
-/// component with `*`, `?` or `[…]` matched against the secret names. The
-/// classifier sees the command, not the file system, so a pattern that can
-/// select a secret is treated as selecting it. Mirrors `expandsToSecret` in
-/// `lib/decisions.ts`.
-fn expands_to_secret(word: &str) -> bool {
-    if !word.contains(['*', '?', '[', '{', '\\', '"', '\'']) {
-        return false;
+/// Stands for a `*`, `?`, `[`, `]`, `{`, `}` or `,` the shell takes literally
+/// because it was quoted or escaped: `rg '.*[0-9]' src` passes a regex, not a
+/// pattern, and must not be read as one.
+const QUOTED_META: char = '\u{1}';
+
+/// The words of a command as the shell hands them over: split on unquoted
+/// whitespace and on the unquoted characters that glue a path to something
+/// else, quotes removed, quoted metacharacters neutralised. A backslash is an
+/// escape in a POSIX shell and a separator on Windows; `escapes` picks the
+/// reading.
+fn shell_words(cmd: &str, escapes: bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let literal = |c: char| {
+        if "*?[]{},".contains(c) {
+            QUOTED_META
+        } else {
+            c
+        }
+    };
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (q, '\\') if q != Some('\'') => {
+                if !escapes {
+                    word.push('/');
+                } else if let Some(next) = chars.next() {
+                    word.push(literal(next));
+                }
+            }
+            (Some(_), c) => word.push(literal(c)),
+            (None, c) if c.is_whitespace() || "=|;&<>()`".contains(c) => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, c) => word.push(c),
+        }
     }
-    let unquoted = word.replace(['"', '\''], "");
-    // A backslash is an escape in a POSIX shell and a separator on Windows:
-    // both readings are tried.
-    let readings = [unquoted.replace('\\', ""), unquoted.replace('\\', "/")];
-    readings.iter().any(|reading| {
-        let Some(words) = brace_words(reading) else {
-            return true;
-        };
-        words
-            .iter()
-            .any(|w| secret_path(w) || glob_selects_secret(w))
-    })
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// The first word of a command that names a credential path once the shell
+/// is done with it: quotes and backslash escapes removed, braces expanded,
+/// and each path component with a live `*`, `?` or `[…]` matched against the
+/// secret names. The classifier sees the command, not the file system, so a
+/// pattern that can select a secret is treated as selecting it. Mirrors
+/// `expandsToSecret` in `lib/decisions.ts`.
+fn expands_to_secret(cmd: &str) -> Option<String> {
+    if !cmd.contains(['*', '?', '[', '{', '\\', '"', '\'']) {
+        return None;
+    }
+    [true, false]
+        .into_iter()
+        .find_map(|escapes| {
+            shell_words(cmd, escapes).into_iter().find(|word| {
+                brace_words(word).is_none_or(|words| {
+                    words
+                        .iter()
+                        .any(|w| secret_path(w) || glob_selects_secret(w))
+                })
+            })
+        })
+        .map(|word| word.replace(QUOTED_META, "?"))
 }
 
 /// `a{b,c}d` → `abd`, `acd`, nested and repeated. `None` when the word
@@ -1664,6 +1709,8 @@ mod tests {
             "cat ~/.c?dex/auth.json",
             "cat ~/.claude/.cred*",
             "cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}",
+            "cat '.env'*",
+            "cat \"$HOME\"/.s?h/id_rsa",
         ] {
             let (t, label, _) = tier(c);
             assert_eq!(t, "high", "{c}");
@@ -1679,6 +1726,11 @@ mod tests {
             "grep -n 'a[0-9]' README.md",
             "git log --format='%h %s'",
             "ls .claude/skills/*",
+            // Quoted or escaped, a metacharacter is a regex, not a pattern.
+            "rg '.*[0-9]' src",
+            "grep '.*[a-z]' README.md",
+            "rg \"foo .*\" src",
+            "grep -n foo\\.\\*bar README.md",
         ] {
             assert_eq!(tier(c).0, "low", "{c}");
         }

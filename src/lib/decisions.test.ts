@@ -108,6 +108,8 @@ describe("tierFor", () => {
       "cat ~/.c?dex/auth.json",
       "cat ~/.claude/.cred*",
       "cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}",
+      "cat '.env'*",
+      'cat "$HOME"/.s?h/id_rsa',
     ]) {
       expect(tier(c).tier, c).toBe("high");
       expect(tier(c).label, c).toBe("Reads or touches secrets");
@@ -122,6 +124,11 @@ describe("tierFor", () => {
       "grep -n 'a[0-9]' README.md",
       "git log --format='%h %s'",
       "ls .claude/skills/*",
+      // Quoted or escaped, a metacharacter is a regex, not a pattern.
+      "rg '.*[0-9]' src",
+      "grep '.*[a-z]' README.md",
+      'rg "foo .*" src',
+      "grep -n foo\\.\\*bar README.md",
     ])
       expect(tier(c).tier, c).toBe("low");
     for (const c of [

@@ -98,10 +98,7 @@ function secretArg(cmd: string): string | null {
     const word = raw.replace(/^["']+|["']+$/g, "");
     if (word && isSecretPath(word)) return word;
   }
-  for (const word of cmd.split(/[\s=|;&<>()`]+/)) {
-    if (expandsToSecret(word)) return word;
-  }
-  return null;
+  return expandsToSecret(cmd);
 }
 
 /// Names the shell can reach with a pattern. Kept beside `SECRET_PATH`: a
@@ -122,22 +119,56 @@ const AGENT_DIRS = [".claude", ".codex"];
 /// More alternatives than this in one word and nobody is reading a file.
 const MAX_BRACE_WORDS = 64;
 
-/// Whether a shell word names a credential path once the shell is done with
-/// it: quotes and backslash escapes removed, braces expanded, and each path
-/// component with `*`, `?` or `[…]` matched against the secret names. The
-/// classifier sees the command, not the file system, so a pattern that can
-/// select a secret is treated as selecting it. Mirrors `expands_to_secret`.
-function expandsToSecret(word: string): boolean {
-  if (!/[*?[{\\"']/.test(word)) return false;
-  const unquoted = word.replace(/["']/g, "");
-  // A backslash is an escape in a POSIX shell and a separator on Windows:
-  // both readings are tried.
-  for (const reading of [unquoted.replace(/\\/g, ""), unquoted.replace(/\\/g, "/")]) {
-    const words = braceWords(reading);
-    if (!words) return true;
-    if (words.some((w) => isSecretPath(w) || globSelectsSecret(w))) return true;
+/// Stands for a `*`, `?`, `[`, `]`, `{`, `}` or `,` the shell takes literally
+/// because it was quoted or escaped: `rg '.*[0-9]' src` passes a regex, not a
+/// pattern, and must not be read as one.
+const QUOTED_META = "\u0001";
+const literal = (c: string) => ("*?[]{},".includes(c) ? QUOTED_META : c);
+
+/// The words of a command as the shell hands them over: split on unquoted
+/// whitespace and on the unquoted characters that glue a path to something
+/// else, quotes removed, quoted metacharacters neutralised. A backslash is an
+/// escape in a POSIX shell and a separator on Windows; `escapes` picks the
+/// reading. Mirrors `shell_words` in Rust.
+function shellWords(cmd: string, escapes: boolean): string[] {
+  const words: string[] = [];
+  let word = "";
+  let quote: string | null = null;
+  const chars = [...cmd];
+  for (let i = 0; i < chars.length; i++) {
+    const c = chars[i];
+    if (quote !== null && c === quote) quote = null;
+    else if (quote === null && (c === '"' || c === "'")) quote = c;
+    else if (c === "\\" && quote !== "'") {
+      if (!escapes) word += "/";
+      else if (i + 1 < chars.length) word += literal(chars[++i]);
+    } else if (quote !== null) word += literal(c);
+    else if (/[\s=|;&<>()`]/.test(c)) {
+      if (word) words.push(word);
+      word = "";
+    } else word += c;
   }
-  return false;
+  if (word) words.push(word);
+  return words;
+}
+
+/// The first word of a command that names a credential path once the shell
+/// is done with it: quotes and backslash escapes removed, braces expanded,
+/// and each path component with a live `*`, `?` or `[…]` matched against the
+/// secret names. The classifier sees the command, not the file system, so a
+/// pattern that can select a secret is treated as selecting it. Mirrors
+/// `expands_to_secret` in Rust.
+function expandsToSecret(cmd: string): string | null {
+  if (!/[*?[{\\"']/.test(cmd)) return null;
+  for (const escapes of [true, false]) {
+    for (const word of shellWords(cmd, escapes)) {
+      const words = braceWords(word);
+      if (!words || words.some((w) => isSecretPath(w) || globSelectsSecret(w))) {
+        return word.split(QUOTED_META).join("?");
+      }
+    }
+  }
+  return null;
 }
 
 /// `a{b,c}d` → `abd`, `acd`, nested and repeated; null past
