@@ -63,8 +63,11 @@ pub fn redact_secrets(text: &str) -> String {
     out
 }
 
+/// The account name is the whole path component: `Jane Smith`, `élise` and
+/// `张伟` are account names too. In running prose that can take a few words
+/// after a bare `/home/ana`; too much masked is the side to err on.
 static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(/home/|/Users/|[A-Z]:[\\/]+Users[\\/]+)[A-Za-z0-9._-]+")
+    Regex::new(r#"(?i)(/home/|/Users/|[A-Z]:[\\/]+Users[\\/]+)[^/\\\n\r"'<>|:*?]+"#)
         .expect("static regex")
 });
 
@@ -151,6 +154,14 @@ mod tests {
         assert!(!text.contains("abc.def-123456"), "{text}");
         assert_eq!(out["cwd"], "/home/[redacted]/work/proj");
         assert_eq!(out["inputTokens"], 1200);
+        for (path, masked) in [
+            ("C:\\Users\\Jane Smith\\proj", "C:\\Users\\[redacted]\\proj"),
+            ("/Users/élise/proj", "/Users/[redacted]/proj"),
+            ("/home/张伟/proj", "/home/[redacted]/proj"),
+            ("/home/张伟", "/home/[redacted]"),
+        ] {
+            assert_eq!(redact_home_paths(path), masked);
+        }
         // Clean text is returned as it was.
         let clean = json!({ "tool": "Bash", "exitCode": 0, "path": "src/main.rs" });
         assert_eq!(redact_strings_for_export(&clean), clean);
