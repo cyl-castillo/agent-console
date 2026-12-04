@@ -210,6 +210,7 @@ describe("sessionPr (U6b)", () => {
       url: "https://h/pull/60",
       title: "t",
       mergedAt: "2026-12-04T00:00:00Z",
+      headSha: "b".repeat(40),
     };
     const list = [
       { path: "/p", branch: "main" },

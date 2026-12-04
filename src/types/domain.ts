@@ -636,6 +636,8 @@ export interface MergedPr {
   url: string;
   title: string;
   mergedAt: string;
+  /// The merged commit: a cleanup is refused if the worktree left it.
+  headSha: string;
 }
 
 export interface CheckoutPrs {

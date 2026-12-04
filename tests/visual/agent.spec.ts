@@ -1095,7 +1095,7 @@ test("U6b: a merged pull request offers to archive the session and clean up, and
           __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
         }
       ).__fixtures.invokeLog
-        .filter((e) => e.cmd === "worktree_discard")
+        .filter((e) => e.cmd === "worktree_discard_merged" || e.cmd === "worktree_discard")
         .map((e) => e.args),
     );
   // Offered: nothing has been removed by the merge itself.
@@ -1111,7 +1111,11 @@ test("U6b: a merged pull request offers to archive the session and clean up, and
   await page.getByRole("button", { name: "Archive and clean up…" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Archive and clean up" }).click();
   await expect(row).toHaveCount(0);
-  expect(await discards()).toMatchObject([{ branch: "ac/retry-path", deleteBranch: true }]);
+  // The backend is given the merged commit to check the worktree against,
+  // and is not told to lose files the dialog did not name.
+  expect(await discards()).toMatchObject([
+    { branch: "ac/retry-path", expectedHead: "5e1f9d2c".repeat(5), acceptDirty: false },
+  ]);
   // The session is in History, not gone.
   await page.getByRole("button", { name: /History/ }).click();
   await expect(page.getByTestId("session-sess-retry")).toBeVisible();

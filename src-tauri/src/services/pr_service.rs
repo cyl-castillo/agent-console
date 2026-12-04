@@ -604,6 +604,9 @@ pub struct MergedPr {
     pub url: String,
     pub title: String,
     pub merged_at: String,
+    /// The commit that was merged: what a cleanup checks the worktree
+    /// against again before it removes anything.
+    pub head_sha: String,
 }
 
 /// `gh pr list --state merged --json …` → (head branch, head commit, pull
@@ -622,12 +625,13 @@ pub fn parse_merged_list(v: &Value) -> Vec<(String, String, MergedPr)> {
                     }
                     Some((
                         branch,
-                        head,
+                        head.clone(),
                         MergedPr {
                             number,
                             url: s(p, "url"),
                             title: s(p, "title"),
                             merged_at: s(p, "mergedAt"),
+                            head_sha: head.clone(),
                         },
                     ))
                 })
@@ -1178,6 +1182,7 @@ mod tests {
         assert_eq!(merged.len(), 3);
         let (branch, head, pr) = merged[0].clone();
         assert_eq!(head.len(), 40);
+        assert_eq!(pr.head_sha, head);
         assert!(pr.url.ends_with(&format!("/pull/{}", pr.number)));
         assert!(pr.merged_at.ends_with('Z'), "{}", pr.merged_at);
 

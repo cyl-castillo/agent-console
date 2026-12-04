@@ -338,6 +338,7 @@ export const SessionsPrMerged = scenario({
             url: "https://github.com/demo/demo-playground/pull/52",
             title: "Retry path regression",
             mergedAt: "2026-12-04T02:24:10Z",
+            headSha: "5e1f9d2c".repeat(5),
           },
         },
       ],
