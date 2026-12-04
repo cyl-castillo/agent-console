@@ -286,6 +286,13 @@ export const ipc = {
       branch: wt.branch,
       deleteBranch,
     }),
+  worktreeDiscardMerged: (wt: WorktreeRef, expectedHead: string, acceptDirty: boolean) =>
+    invoke<void>("worktree_discard_merged", {
+      path: wt.path,
+      branch: wt.branch,
+      expectedHead,
+      acceptDirty,
+    }),
   worktreeOverview: () => invoke<WorktreeOverview>("worktree_overview"),
   worktreeSetupGet: () => invoke<WorktreeSetupConfig>("worktree_setup_get"),
   worktreeSetupSet: (config: WorktreeSetupConfig) => invoke<void>("worktree_setup_set", { config }),

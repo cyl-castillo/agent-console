@@ -470,6 +470,35 @@ pub fn discard(repo: &Path, worktree: &Path, branch: &str, delete_branch: bool) 
     Ok(())
 }
 
+/// Tear down a worktree whose pull request was merged: checkout and branch.
+/// Checked here, at the moment of removing, not on what a screen showed a
+/// while ago: the worktree must still stand on `expected_head` (the merged
+/// commit — a later commit is work the pull request does not have, and
+/// `branch -D` would lose it), and uncommitted files are only lost when
+/// the caller was told about them (`accept_dirty`). Either refusal removes
+/// nothing.
+pub fn discard_merged(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    expected_head: &str,
+    accept_dirty: bool,
+) -> AppResult<()> {
+    assert_registered(repo, worktree)?;
+    let head = git_ok(worktree, &["rev-parse", "HEAD"], "git rev-parse")?;
+    if expected_head.is_empty() || stdout_line(&head) != expected_head {
+        return Err(AppError::InvalidArgument(format!(
+            "'{branch}' has moved since its pull request was merged — nothing was removed"
+        )));
+    }
+    if !accept_dirty && has_uncommitted_work(worktree) {
+        return Err(AppError::InvalidArgument(format!(
+            "'{branch}' has uncommitted files — nothing was removed"
+        )));
+    }
+    discard(repo, worktree, branch, true)
+}
+
 // ----- Per-project setup config (.claude/worktree-setup.json) -----
 
 /// True when the checkout holds anything git would lose with it: modified,
@@ -705,6 +734,42 @@ mod tests {
         assert_eq!(entries[0].branch, "agent/s1");
 
         cleanup(&[&dest, &repo]);
+    }
+
+    #[test]
+    fn a_merged_cleanup_refuses_a_worktree_that_moved_or_has_unseen_files() {
+        let repo = init_repo("merged");
+        let dest = wt_dest(&repo, "m1");
+        create(&repo, &dest, "agent/m1", None).unwrap();
+        fs::write(dest.join("a.txt"), "work").unwrap();
+        assert!(commit_all(&dest, "work").unwrap());
+        let merged_head = String::from_utf8_lossy(&run(&["rev-parse", "HEAD"], &dest).stdout)
+            .trim()
+            .to_string();
+
+        // A file nobody was told about: refused, nothing removed.
+        fs::write(dest.join("left.txt"), "x").unwrap();
+        let err = discard_merged(&repo, &dest, "agent/m1", &merged_head, false).unwrap_err();
+        assert!(err.to_string().contains("uncommitted"), "{err}");
+        assert!(dest.join("left.txt").exists());
+
+        // A commit after the merge: refused even when dirty was accepted.
+        assert!(commit_all(&dest, "after the merge").unwrap());
+        let err = discard_merged(&repo, &dest, "agent/m1", &merged_head, true).unwrap_err();
+        assert!(err.to_string().contains("moved"), "{err}");
+        assert!(discard_merged(&repo, &dest, "agent/m1", "", true).is_err());
+        assert!(dest.exists());
+        assert_eq!(list(&repo).unwrap().len(), 1);
+
+        // Back on the merged commit and clean: checkout and branch go.
+        run(&["reset", "-q", "--hard", &merged_head], &dest);
+        discard_merged(&repo, &dest, "agent/m1", &merged_head, false).unwrap();
+        assert!(!dest.exists());
+        assert!(list(&repo).unwrap().is_empty());
+        let branches = run(&["branch", "--list", "agent/m1"], &repo);
+        assert!(branches.stdout.is_empty());
+
+        cleanup(&[&repo]);
     }
 
     #[test]

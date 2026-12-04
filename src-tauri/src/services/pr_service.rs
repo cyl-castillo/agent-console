@@ -589,6 +589,73 @@ pub struct CheckoutPr {
     pub branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<BranchPr>,
+    /// U6b: the branch's pull request was merged and the checkout still
+    /// stands on the commit that was merged. Only for a worktree with no
+    /// open pull request; never for the project's own checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<MergedPr>,
+}
+
+/// U6b: a merged pull request, as far as a checkout needs to know.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub merged_at: String,
+    /// The commit that was merged: what a cleanup checks the worktree
+    /// against again before it removes anything.
+    pub head_sha: String,
+}
+
+/// `gh pr list --state merged --json …` → (head branch, head commit, pull
+/// request) for THIS repository's branches (forks skipped, as for open ones).
+pub fn parse_merged_list(v: &Value) -> Vec<(String, String, MergedPr)> {
+    v.as_array()
+        .map(|prs| {
+            prs.iter()
+                .filter(|p| p.get("isCrossRepository").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| {
+                    let branch = s(p, "headRefName");
+                    let head = s(p, "headRefOid");
+                    let number = p.get("number").and_then(Value::as_u64)?;
+                    if branch.is_empty() || head.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        branch,
+                        head.clone(),
+                        MergedPr {
+                            number,
+                            url: s(p, "url"),
+                            title: s(p, "title"),
+                            merged_at: s(p, "mergedAt"),
+                            head_sha: head.clone(),
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The merged pull request a checkout's work went in with: same branch AND
+/// the checkout's HEAD is the commit that was merged. A branch name used
+/// again, or a commit made after the merge, matches nothing — that work is
+/// not in the pull request. Pure.
+pub fn merged_for(
+    branch: &str,
+    head: &str,
+    merged: &[(String, String, MergedPr)],
+) -> Option<MergedPr> {
+    if branch.is_empty() || head.is_empty() {
+        return None;
+    }
+    merged
+        .iter()
+        .find(|(b, h, _)| b == branch && h == head)
+        .map(|(_, _, pr)| pr.clone())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -642,17 +709,18 @@ pub fn parse_pr_list(v: &Value) -> Vec<(String, BranchPr)> {
 }
 
 fn gh_pr_list(repo: &Path) -> AppResult<Value> {
+    gh_pr_list_of(
+        repo,
+        "open",
+        "number,url,title,isDraft,headRefName,headRefOid,isCrossRepository,statusCheckRollup",
+    )
+}
+
+fn gh_pr_list_of(repo: &Path, state: &str, fields: &str) -> AppResult<Value> {
     let limit = PR_LIST_LIMIT.to_string();
     let out = proc::command("gh")
         .args([
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            &limit,
-            "--json",
-            "number,url,title,isDraft,headRefName,headRefOid,isCrossRepository,statusCheckRollup",
+            "pr", "list", "--state", state, "--limit", &limit, "--json", fields,
         ])
         .current_dir(repo)
         .env("GH_PROMPT_DISABLED", "1")
@@ -685,7 +753,12 @@ pub fn match_checkouts(
                         .map(|(_, pr)| pr.clone())
                 })
                 .flatten();
-            CheckoutPr { path, branch, pr }
+            CheckoutPr {
+                path,
+                branch,
+                pr,
+                merged: None,
+            }
         })
         .collect()
 }
@@ -717,10 +790,28 @@ pub fn checkout_prs(root: &Path) -> AppResult<CheckoutPrs> {
             (Vec::new(), gh.to_string(), Some(msg))
         }
     };
+    let mut checkouts = match_checkouts(checkouts, &prs);
+    // Merged pull requests are asked for only when a worktree could have
+    // one: it is on a branch and no open pull request is. A failure here
+    // leaves `merged` empty; the open ones above are still good.
+    let wants = |c: &CheckoutPr| c.pr.is_none() && !c.branch.is_empty();
+    if gh == "ok" && checkouts.iter().skip(1).any(wants) {
+        if let Ok(v) = gh_pr_list_of(
+            root,
+            "merged",
+            "number,url,title,headRefName,headRefOid,isCrossRepository,mergedAt",
+        ) {
+            let merged = parse_merged_list(&v);
+            for c in checkouts.iter_mut().skip(1).filter(|c| wants(c)) {
+                let head = git_service::head_sha(Path::new(&c.path)).unwrap_or_default();
+                c.merged = merged_for(&c.branch, &head, &merged);
+            }
+        }
+    }
     Ok(CheckoutPrs {
         gh,
         error,
-        checkouts: match_checkouts(checkouts, &prs),
+        checkouts,
     })
 }
 
@@ -1085,6 +1176,31 @@ mod tests {
     /// U6b, real `gh pr list` output (gh 2.46): every open pull request by
     /// its head branch, with its CI in one word; then each checkout gets the
     /// pull request of the branch it is on, and only that one.
+    #[test]
+    fn a_merged_pull_request_matches_only_the_commit_that_was_merged() {
+        let merged = parse_merged_list(&fixture("gh-2.46-pr-list-merged.json"));
+        assert_eq!(merged.len(), 3);
+        let (branch, head, pr) = merged[0].clone();
+        assert_eq!(head.len(), 40);
+        assert_eq!(pr.head_sha, head);
+        assert!(pr.url.ends_with(&format!("/pull/{}", pr.number)));
+        assert!(pr.merged_at.ends_with('Z'), "{}", pr.merged_at);
+
+        assert_eq!(merged_for(&branch, &head, &merged), Some(pr));
+        // A commit made after the merge, or the branch name used again:
+        // that work is not in the pull request.
+        assert_eq!(merged_for(&branch, &"0".repeat(40), &merged), None);
+        assert_eq!(merged_for("another", &head, &merged), None);
+        assert_eq!(merged_for("", "", &merged), None);
+
+        let forked = json!([
+            { "number": 9, "headRefName": "x", "headRefOid": "a", "isCrossRepository": true },
+            { "number": 10, "headRefName": "x", "headRefOid": "" },
+            { "headRefName": "x", "headRefOid": "a" },
+        ]);
+        assert!(parse_merged_list(&forked).is_empty());
+    }
+
     #[test]
     fn each_checkout_gets_the_pull_request_of_its_own_branch() {
         let prs = parse_pr_list(&fixture("gh-2.46-pr-list.json"));

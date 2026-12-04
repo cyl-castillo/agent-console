@@ -210,7 +210,9 @@ function SessionRow({
                 </Chip>
               )}
               {session.worktree && (
-                <span className="font-code text-caption text-faint-foreground">
+                // Muted, not faint: on the selected row's wash the faint ink
+                // falls under 4.5:1 (axe).
+                <span className="font-code text-caption text-muted-foreground">
                   {session.worktree.branch}
                 </span>
               )}
