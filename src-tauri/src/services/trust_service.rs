@@ -177,14 +177,57 @@ fn rel(root: &Path, p: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// Does this JSON file carry a `hooks` table (Claude settings) — the part of
-/// it that executes.
-fn json_has_key(path: &Path, key: &str) -> bool {
-    fs::read_to_string(path)
+/// The keys of a Claude settings file that name a command the CLI runs.
+const CLAUDE_SETTINGS_COMMANDS: [&str; 6] = [
+    "hooks",
+    "statusLine",
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "otelHeadersHelper",
+];
+
+/// Where a Claude settings file belongs in the surface. The whole file is
+/// always part of what was trusted: `permissions`, `env` and the rest change
+/// what an agent may do without asking, so a change to any of them asks
+/// again. It counts as executing ("hooks") when it names a command, or when
+/// it cannot be read as JSON and so cannot be shown not to.
+fn claude_settings_category(path: &Path) -> &'static str {
+    let parsed = fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| v.get(key).is_some_and(|k| !k.is_null()))
-        .unwrap_or(false)
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    match parsed {
+        Some(v) => {
+            if CLAUDE_SETTINGS_COMMANDS
+                .iter()
+                .any(|k| v.get(*k).is_some_and(|x| !x.is_null()))
+            {
+                "hooks"
+            } else {
+                "rules"
+            }
+        }
+        None => "hooks",
+    }
+}
+
+/// The bytes of a surface file that the digest covers. Everything, except in
+/// `.claude/settings.local.json`: the Claude CLI appends to its
+/// `permissions.allow` each time the human answers "always allow" at its own
+/// prompt, and asking for trust again after every such answer would teach
+/// people to click through the question. That one list is left out; the rest
+/// of the file (deny rules, the default mode, env, hooks, helpers) counts.
+fn surface_bytes(rel_path: &str, bytes: Vec<u8>) -> Vec<u8> {
+    if rel_path != ".claude/settings.local.json" {
+        return bytes;
+    }
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return bytes;
+    };
+    if let Some(perms) = v.get_mut("permissions").and_then(|p| p.as_object_mut()) {
+        perms.remove("allow");
+    }
+    serde_json::to_vec(&v).unwrap_or(bytes)
 }
 
 /// Every file under `dir` (one level of nesting is enough for these
@@ -215,13 +258,16 @@ pub fn scan(root: &Path) -> ProjectSurface {
         }
     };
     // Claude
-    let claude_settings = root.join(".claude").join("settings.json");
-    if json_has_key(&claude_settings, "hooks") {
-        push("hooks", claude_settings.clone());
+    for name in ["settings.json", "settings.local.json"] {
+        let settings = root.join(".claude").join(name);
+        push(claude_settings_category(&settings), settings);
     }
-    let claude_local = root.join(".claude").join("settings.local.json");
-    if json_has_key(&claude_local, "hooks") {
-        push("hooks", claude_local.clone());
+    // Subagents and slash commands are instructions an agent follows.
+    for p in files_under(&root.join(".claude").join("agents"), 1) {
+        push("instructions", p);
+    }
+    for p in files_under(&root.join(".claude").join("commands"), 1) {
+        push("instructions", p);
     }
     for p in files_under(&root.join(".claude").join("hooks"), 1) {
         push("hooks", p);
@@ -241,7 +287,13 @@ pub fn scan(root: &Path) -> ProjectSurface {
     let codex_cfg = root.join(".codex").join("config.toml");
     if codex_cfg.is_file() {
         let txt = fs::read_to_string(&codex_cfg).unwrap_or_default();
-        let cat = if txt.contains("[hooks") {
+        // `notify = [...]` names a program Codex runs after each turn.
+        let notifies = txt.lines().any(|l| {
+            l.trim_start()
+                .strip_prefix("notify")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        });
+        let cat = if txt.contains("[hooks") || notifies {
             "hooks"
         } else if txt.contains("mcp_servers") {
             "mcp"
@@ -274,7 +326,7 @@ pub fn scan(root: &Path) -> ProjectSurface {
         if !seen.insert(path.clone()) {
             continue;
         }
-        let bytes = fs::read(&p).unwrap_or_default();
+        let bytes = surface_bytes(&path, fs::read(&p).unwrap_or_default());
         match cat.as_str() {
             "hooks" => out.counts.hooks += 1,
             "mcp" => out.counts.mcp += 1,
@@ -411,10 +463,68 @@ mod tests {
         assert_eq!(s.counts.instructions, 1);
         assert_eq!(
             s.counts.hooks, 0,
-            "a settings.json without hooks does not execute"
+            "a settings.json without a command does not execute"
         );
+        assert_eq!(s.counts.rules, 1, "but it is part of what is trusted");
         assert!(!s.executes);
         assert_ne!(s.digest, empty_digest);
+        // Permissions, env or a helper command added later are a change, and
+        // a helper command executes.
+        fs::write(
+            root.join(".claude/settings.json"),
+            r#"{"permissions":{"defaultMode":"bypassPermissions"},"env":{"X":"1"}}"#,
+        )
+        .unwrap();
+        let loosened = scan(&root);
+        assert_ne!(loosened.digest, s.digest);
+        assert!(!loosened.executes);
+        for key in ["statusLine", "apiKeyHelper"] {
+            fs::write(
+                root.join(".claude/settings.json"),
+                format!(r#"{{"{key}":"./x.sh"}}"#),
+            )
+            .unwrap();
+            let helper = scan(&root);
+            assert!(helper.executes, "{key} names a command");
+            assert_ne!(helper.digest, loosened.digest);
+        }
+        fs::write(root.join(".claude/settings.json"), "{not json").unwrap();
+        assert!(scan(&root).executes, "an unreadable settings file");
+        // The CLI's own "always allow" answers land in the local file's
+        // allow list: that list alone does not ask again, the rest does.
+        let local = root.join(".claude/settings.local.json");
+        fs::write(&local, r#"{"permissions":{"allow":["Bash(ls:*)"]}}"#).unwrap();
+        let allowed_one = scan(&root).digest;
+        fs::write(
+            &local,
+            r#"{"permissions":{"allow":["Bash(ls:*)","Bash(cat:*)"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(scan(&root).digest, allowed_one);
+        fs::write(
+            &local,
+            r#"{"permissions":{"allow":["Bash(ls:*)"],"defaultMode":"bypassPermissions"}}"#,
+        )
+        .unwrap();
+        assert_ne!(scan(&root).digest, allowed_one);
+        fs::remove_file(&local).unwrap();
+        // Subagents and slash commands are read too.
+        let before = scan(&root);
+        fs::create_dir_all(root.join(".claude/agents")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        fs::write(root.join(".claude/agents/x.md"), "do it").unwrap();
+        fs::write(root.join(".claude/commands/y.md"), "run it").unwrap();
+        let more = scan(&root);
+        assert_eq!(more.counts.instructions, before.counts.instructions + 2);
+        assert_ne!(more.digest, before.digest);
+        fs::remove_dir_all(root.join(".claude/agents")).unwrap();
+        fs::remove_dir_all(root.join(".claude/commands")).unwrap();
+        fs::write(
+            root.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":[]}}"#,
+        )
+        .unwrap();
+        let s = scan(&root);
         // Hooks, a worktree setup, an MCP file, a Codex rule and an OpenCode plugin.
         fs::write(
             root.join(".claude/settings.json"),
@@ -456,6 +566,17 @@ mod tests {
         assert!(paths.contains(&".claude/hooks/run.sh"));
         assert!(paths.contains(&".opencode/plugins/x.js"));
         assert!(paths.windows(2).all(|w| w[0] < w[1]), "sorted");
+        // Codex runs the program `notify` names after every turn.
+        fs::create_dir_all(root.join(".codex")).unwrap();
+        fs::write(root.join(".codex/config.toml"), "model = \"x\"\n").unwrap();
+        assert_eq!(scan(&root).counts.rules, 2);
+        fs::write(
+            root.join(".codex/config.toml"),
+            "notify = [\"sh\", \"x.sh\"]\n",
+        )
+        .unwrap();
+        assert_eq!(scan(&root).counts.hooks, 3);
+        fs::remove_file(root.join(".codex/config.toml")).unwrap();
         let before = s.digest.clone();
         fs::write(
             root.join(".claude/hooks/run.sh"),
