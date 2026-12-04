@@ -103,7 +103,7 @@ describe("revertAll (mass discard — UX P0.3)", () => {
     ];
     useChangesStore.setState({ status: status(changes) });
 
-    await store().revertAll();
+    await store().revertAll(changes.map((c) => c.path));
 
     expect(mockRevert).toHaveBeenCalledTimes(3);
     expect(mockRevert).toHaveBeenCalledWith("a.ts");
@@ -121,17 +121,34 @@ describe("revertAll (mass discard — UX P0.3)", () => {
     });
     mockRevert.mockRejectedValueOnce(new Error("locked")); // a.ts fails
 
-    await store().revertAll();
+    await store().revertAll(["a.ts", "b.ts", "c.ts"]);
 
     // The batch must not abort on the first failure.
     expect(mockRevert).toHaveBeenCalledTimes(3);
     // refresh() runs afterwards to re-read the (partially reverted) tree.
     expect(mockStatus).toHaveBeenCalled();
+    // A partial discard says so instead of looking like a success.
+    expect(showToast).toHaveBeenCalledWith("1 of 3 could not be discarded: a.ts", "error");
   });
 
-  it("no-ops when there is no status (nothing to revert)", async () => {
-    useChangesStore.setState({ status: null });
-    await store().revertAll();
+  it("discards the confirmed set, not what the tree holds by then", async () => {
+    // The dialog counted a.ts. While it was open the watcher refreshed the
+    // status: the agent created new.ts. Confirming must not delete it.
+    useChangesStore.setState({ status: status([change({ path: "a.ts" })]) });
+    const confirmed = store().status!.changes.map((c) => c.path);
+    useChangesStore.setState({
+      status: status([change({ path: "a.ts" }), change({ path: "new.ts", untracked: true })]),
+    });
+
+    await store().revertAll(confirmed);
+
+    expect(mockRevert).toHaveBeenCalledTimes(1);
+    expect(mockRevert).toHaveBeenCalledWith("a.ts");
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it("no-ops when nothing was confirmed", async () => {
+    await store().revertAll([]);
     expect(mockRevert).not.toHaveBeenCalled();
     expect(mockStatus).not.toHaveBeenCalled();
   });

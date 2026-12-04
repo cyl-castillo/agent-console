@@ -205,6 +205,9 @@ export function ChangesView() {
   };
 
   const confirmRevertAll = async () => {
+    // The set the dialog counts is the set that gets discarded, whatever the
+    // tree looks like by the time the human confirms.
+    const confirmed = allChanges.map((c) => c.path);
     const untracked = allChanges.filter((c) => c.untracked).length;
     const tracked = allChanges.length - untracked;
     const lines = [`Discard all ${allChanges.length} change(s)?`, ""];
@@ -219,7 +222,7 @@ export function ChangesView() {
         danger: true,
       })
     )
-      revertAll();
+      revertAll(confirmed);
   };
 
   const canCommit = (amend || stagedCount > 0) && commitMessage.trim().length > 0 && !committing;
