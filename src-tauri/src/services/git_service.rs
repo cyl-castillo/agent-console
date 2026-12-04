@@ -685,6 +685,47 @@ mod tests {
         repo
     }
 
+    /// A repository's own config names a program in `core.fsmonitor`, and git
+    /// runs it when `git status` refreshes the index. Reading the status of a
+    /// folder nobody trusted yet must not run it.
+    #[cfg(unix)]
+    #[test]
+    fn status_does_not_run_the_repos_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = init_repo("fsmonitor");
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        let marker = repo.join(".git").join("fsmonitor-ran");
+        let script = repo.join(".git").join("monitor.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // Written with plain git, the way a delivered checkout would carry it.
+        let set = std::process::Command::new("git")
+            .args(["config", "core.fsmonitor", &script.to_string_lossy()])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(set.status.success());
+
+        let st = status(&repo).unwrap();
+        assert!(st.is_repo);
+        assert_eq!(st.changes.len(), 1);
+        assert!(!marker.exists(), "git status ran the repo's fsmonitor");
+
+        // The key is live: the same status without the override runs it.
+        let plain = std::process::Command::new("git")
+            .args(["status", "--porcelain=v1"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(plain.status.success());
+        assert!(marker.exists(), "the fixture does not exercise fsmonitor");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
     /// U5b: the diff of one file between two commits, whatever the working
     /// tree holds now; ids and paths that are not plainly that are refused.
     #[test]
