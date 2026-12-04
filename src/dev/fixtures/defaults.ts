@@ -1342,6 +1342,13 @@ export const defaultFixtures: FixtureMap = {
     { path: `${ROOT}/web`, name: "web", branch: "develop" },
   ],
   git_branches: branches,
+  git_push: {
+    branch: "ac/fix-auth-test",
+    remote: "origin",
+    setUpstream: false,
+    defaultBranch: "main",
+    prUrl: null,
+  },
   git_diff_file: diffApi,
   git_diff_turn_file: { diff: diffRetryTest, truncated: false },
   git_recent_messages: ["Fix expired token fixture in auth test", "Add retry regression test"],
@@ -1798,6 +1805,19 @@ export const defaultFixtures: FixtureMap = {
   remote_set_scope: undefined,
   remote_pending: [],
   remote_devices: [],
+  pr_draft: {
+    branch: "ac/fix-auth-test",
+    base: "main",
+    title: "Fix auth test",
+    body: "## Changes\n\n- Fix the expired fixture token (`a1b2c3d`)\n\n## Evidence\n\nRecorded by Agent Console in its Testigo ledger, per commit on this branch:\n\n| Commit | Witnessed turn | Verification |\n| --- | --- | --- |\n| `a1b2c3d` | yes | verified |\n\nVerified: 1 · accepted by a human: 0 · unverified: 0 · contradicted: 0 · not witnessed: 0\n",
+    commits: 1,
+  },
+  pr_redact: (args: Record<string, unknown>) => ({
+    title: args.title,
+    body: args.body,
+    changed: false,
+  }),
+  pr_create: "https://github.com/demo/demo-playground/pull/43",
   pr_merge: "✓ Pull request #41 will be automatically merged when all requirements are met",
   trust_status: {
     state: "trusted",

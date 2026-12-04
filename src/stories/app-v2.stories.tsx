@@ -16,6 +16,7 @@ import {
   NOW,
   sessions,
   proofEvents,
+  prOverview,
 } from "../dev/fixtures/defaults";
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
@@ -296,6 +297,18 @@ export const SessionsNoTurns = scenario({
   fixtures: { testigo_list: [] },
 });
 export const SessionsChanges = scenario({ destination: "sessions", centerTab: "changes" });
+/// U6a: a pushed branch with no pull request yet — it can be created here.
+export const SessionsChangesNoPr = scenario({
+  destination: "sessions",
+  centerTab: "changes",
+  fixtures: { pr_status: { ...prOverview("pending", []), pr: undefined, gh: "no_pr" } },
+});
+/// U6a: the checked-out branch is the one that already has a pull request.
+export const SessionsChangesWithPr = scenario({
+  destination: "sessions",
+  centerTab: "changes",
+  fixtures: { pr_status: { ...prOverview("pending", []), branch: gitStatus.branch } },
+});
 /// U5b: the ledger holds both snapshots of each finished turn, so the diff
 /// can be scoped to the last one.
 export const SessionsChangesLastTurn = scenario({

@@ -3,7 +3,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::git::{current_repo, ledger_root};
 use crate::error::{AppError, AppResult};
-use crate::services::pr_service::{self, PrOverview};
+use crate::services::pr_service::{self, PrDraft, PrOverview, PrText};
 use crate::state::AppState;
 
 fn now_ms() -> i64 {
@@ -158,4 +158,84 @@ pub fn pr_merge(
         &json!({ "project": root, "number": number, "merged": green }),
     );
     Ok(out)
+}
+
+/// U6a: the pull request the console would propose for the checked-out
+/// branch — title, description with the ledger's evidence, base. Read-only:
+/// nothing is created until the human sends it with `pr_create`.
+#[tauri::command(async)]
+pub fn pr_draft(state: State<'_, AppState>) -> AppResult<PrDraft> {
+    let repo = current_repo(&state)?;
+    let root = ledger_root(&state)?;
+    let events = state.testigo.list(&root, None, None)?;
+    Ok(pr_service::draft(&pr_service::overview(&repo, &events)?))
+}
+
+/// U6a: the title and description as they may leave the machine, masked.
+/// Asked before anything is pushed: when `changed`, the dialog shows the
+/// masked text for the human to read and send.
+#[tauri::command(async)]
+pub fn pr_redact(title: String, body: String) -> PrText {
+    pr_service::redact_pr_text(&title, &body)
+}
+
+/// U6a: create the pull request, with the title and description the human
+/// approved, through their own `gh`. The human's act is witnessed
+/// (`pr_created`) after gh confirms it: a refusal by gh leaves no line
+/// saying a PR exists. The branch must already be pushed.
+#[tauri::command(async)]
+pub fn pr_create(
+    title: String,
+    body: String,
+    base: String,
+    draft: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<String> {
+    let repo = current_repo(&state)?;
+    let root = ledger_root(&state)?;
+    let events = state.testigo.list(&root, None, None)?;
+    let ov = pr_service::overview(&repo, &events)?;
+    if let Some(pr) = &ov.pr {
+        return Err(AppError::InvalidArgument(format!(
+            "this branch already has pull request #{}",
+            pr.number
+        )));
+    }
+    if ov.branch == base {
+        return Err(AppError::InvalidArgument(format!(
+            "the branch is the base ({base}): there is nothing to open a pull request from"
+        )));
+    }
+    let url = pr_service::create(&repo, &title, &body, &base, draft)?;
+    let case = head_case(&state, &root, &ov);
+    let head = crate::services::git_service::head_sha(&repo).unwrap_or_default();
+    // Best-effort, like every decision line written after the fact: the
+    // pull request exists whether or not the ledger could be written.
+    let _ = state.testigo.on_pr(
+        &root,
+        now_ms(),
+        &case,
+        "pr_created",
+        "human",
+        json!({
+            "number": pr_service::number_of(&url),
+            "url": url,
+            "headRef": ov.branch,
+            "baseRef": base,
+            "headSha": head,
+            "draft": draft,
+            "title": crate::services::redact::redact_secrets(&pr_service::clean_title(&title)?),
+            "evidence": {
+                "commits": ov.evidence.commits.len(),
+                "verified": ov.evidence.verified,
+                "accepted": ov.evidence.accepted,
+                "unverified": ov.evidence.unverified,
+                "contradicted": ov.evidence.contradicted,
+                "unbound": ov.evidence.unbound,
+            },
+        }),
+    );
+    let _ = app.emit("console://pr", &json!({ "project": root, "created": url }));
+    Ok(url)
 }
