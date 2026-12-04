@@ -204,6 +204,29 @@ describe("sessionPr (U6b)", () => {
   ];
   const inWt = (id: string, path: string) => ({ id, worktree: { path } });
 
+  it("a worktree whose pull request was merged says so, unless another is open", () => {
+    const merged = {
+      number: 60,
+      url: "https://h/pull/60",
+      title: "t",
+      mergedAt: "2026-12-04T00:00:00Z",
+      headSha: "b".repeat(40),
+    };
+    const list = [
+      { path: "/p", branch: "main" },
+      { path: "/wt/done", branch: "feat/done", merged },
+      { path: "/wt/again", branch: "feat/again", pr: pr(61, "pending"), merged },
+    ];
+    expect(sessionPr(inWt("s1", "/wt/done"), "/p", null, list)).toEqual({
+      number: 60,
+      ci: "merged",
+    });
+    expect(sessionPr(inWt("s2", "/wt/again"), "/p", null, list)).toEqual({
+      number: 61,
+      ci: "pending",
+    });
+  });
+
   it("two sessions in two worktrees show each its own pull request", () => {
     expect(sessionPr(inWt("s1", "/wt/a"), "/p", null, checkouts)).toEqual({
       number: 52,

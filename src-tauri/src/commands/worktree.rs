@@ -146,6 +146,27 @@ pub fn worktree_discard(
     worktree_service::discard(&repo, &PathBuf::from(path), &branch, delete_branch)
 }
 
+/// U6b: remove the worktree and branch of a merged pull request. The
+/// backend checks again that the worktree is on the merged commit and that
+/// no file is lost that the human was not told about.
+#[tauri::command(async)]
+pub fn worktree_discard_merged(
+    path: String,
+    branch: String,
+    expected_head: String,
+    accept_dirty: bool,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let repo = repo(&state)?;
+    worktree_service::discard_merged(
+        &repo,
+        &PathBuf::from(path),
+        &branch,
+        &expected_head,
+        accept_dirty,
+    )
+}
+
 #[tauri::command(async)]
 pub fn worktree_list(state: State<'_, AppState>) -> AppResult<Vec<WorktreeEntry>> {
     let repo = repo(&state)?;

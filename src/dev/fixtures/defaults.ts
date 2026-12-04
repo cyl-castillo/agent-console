@@ -1336,6 +1336,7 @@ export const defaultFixtures: FixtureMap = {
   },
   worktree_merge: { merged: true, mergeCommit: "9f3c2ab", conflictFiles: [], detail: "" },
   worktree_discard: undefined,
+  worktree_discard_merged: undefined,
   // sessions & terminal
   sessions_list: sessions,
   sessions_save: undefined,

@@ -1081,3 +1081,43 @@ test("U6b: two sessions with two pull requests show each its own", async ({ page
   await expect(retry).toHaveText("#52 · CI green");
   await expect(auth).toHaveText("#41 · CI running");
 });
+
+test("U6b: a merged pull request offers to archive the session and clean up, and does it only when confirmed", async ({
+  page,
+}) => {
+  await open(page, "app-v2--sessions-pr-merged");
+  const row = page.getByTestId("session-sess-retry");
+  await expect(row.getByTestId("session-pr")).toHaveText("#52 · merged", { timeout: 5000 });
+  await expect(page.getByTestId("worktree-merged")).toHaveText("PR #52 merged");
+  const discards = () =>
+    page.evaluate(() =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog
+        .filter((e) => e.cmd === "worktree_discard_merged" || e.cmd === "worktree_discard")
+        .map((e) => e.args),
+    );
+  // Offered: nothing has been removed by the merge itself.
+  expect(await discards()).toEqual([]);
+  await page.getByRole("button", { name: "Archive and clean up…" }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("moves to History");
+  // Cancel leaves everything as it was.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(await discards()).toEqual([]);
+  await expect(row).toBeVisible();
+
+  await page.getByRole("button", { name: "Archive and clean up…" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Archive and clean up" }).click();
+  await expect(row).toHaveCount(0);
+  // The backend is given the merged commit to check the worktree against,
+  // and is not told to lose files the dialog did not name.
+  expect(await discards()).toMatchObject([
+    { branch: "ac/retry-path", expectedHead: "5e1f9d2c".repeat(5), acceptDirty: false },
+  ]);
+  // The session is in History, not gone.
+  await page.getByRole("button", { name: /History/ }).click();
+  await expect(page.getByTestId("session-sess-retry")).toBeVisible();
+});

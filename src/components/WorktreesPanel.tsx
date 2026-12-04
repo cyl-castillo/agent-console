@@ -97,7 +97,9 @@ export function WorktreesPanel() {
       <ul className="m-0 flex list-none flex-col gap-1.5 p-3" aria-label="Worktrees">
         {rows.map((row) => {
           const own = sessionsOf(row);
-          const pr = checkouts.find((c) => samePath(c.path, row.path))?.pr;
+          const checkout = checkouts.find((c) => samePath(c.path, row.path));
+          const pr = checkout?.pr;
+          const merged = pr ? undefined : checkout?.merged;
           return (
             <li
               key={row.path}
@@ -127,6 +129,11 @@ export function WorktreesPanel() {
                 {pr && (
                   <Chip tone={ciTone(pr.ci)} data-testid="worktree-pr">
                     #{pr.number} · {ciLabel(pr.ci)}
+                  </Chip>
+                )}
+                {merged && (
+                  <Chip tone="purple" data-testid="worktree-pr">
+                    #{merged.number} · merged
                   </Chip>
                 )}
               </div>
