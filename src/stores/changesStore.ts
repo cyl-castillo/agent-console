@@ -23,7 +23,8 @@ interface ChangesState {
   stageMany: (files: string[]) => Promise<void>;
   unstageMany: (files: string[]) => Promise<void>;
   revert: (file: string) => Promise<void>;
-  revertAll: () => Promise<void>;
+  /// Discard exactly these paths: the set the human was shown and confirmed.
+  revertAll: (paths: string[]) => Promise<void>;
   commit: (opts?: { amend?: boolean }) => Promise<string | null>;
   /// Push the current branch (sets the upstream on first push) and remember
   /// the PR link it came back with. Null on failure (error toast shown).
@@ -213,17 +214,27 @@ export const useChangesStore = create<ChangesState>((set, get) => ({
     }
   },
 
-  revertAll: async () => {
-    const status = get().status;
-    if (!status) return;
-    for (const change of status.changes) {
+  revertAll: async (paths) => {
+    if (paths.length === 0) return;
+    // Only what was confirmed. The status can be refreshed by the git watcher
+    // while the dialog is open (an agent is still writing), and reading it
+    // again here would discard files nobody was asked about.
+    const failed: string[] = [];
+    for (const path of paths) {
       try {
-        await ipc.gitRevertFile(change.path);
+        await ipc.gitRevertFile(path);
       } catch {
-        /* keep going */
+        // Keep going: one locked file must not strand the rest.
+        failed.push(path);
       }
     }
     await get().refresh();
+    if (failed.length > 0) {
+      const names = failed.slice(0, 3).join(", ") + (failed.length > 3 ? ", …" : "");
+      useToastStore
+        .getState()
+        .show(`${failed.length} of ${paths.length} could not be discarded: ${names}`, "error");
+    }
   },
 
   commit: async (opts) => {

@@ -273,6 +273,9 @@ pub fn scan(root: &Path) -> ProjectSurface {
         push("hooks", p);
     }
     push("setup", root.join(".claude").join("worktree-setup.json"));
+    // The project vault seeds the environment of every terminal the console
+    // opens here, so a change to it is a change to what was trusted.
+    push("setup", root.join(".claude").join("vault.json"));
     push("mcp", root.join(".mcp.json"));
     for p in files_under(&root.join(".claude").join("skills"), 1) {
         if p.file_name().is_some_and(|n| n == "SKILL.md") {
@@ -525,6 +528,13 @@ mod tests {
         )
         .unwrap();
         let s = scan(&root);
+        // The project vault seeds every terminal's environment: it is part
+        // of what was trusted, and a change to it is a change.
+        fs::write(root.join(".claude/vault.json"), r#"{"entries":[]}"#).unwrap();
+        let with_vault = scan(&root);
+        assert_eq!(with_vault.counts.setup, 1);
+        assert_ne!(with_vault.digest, s.digest);
+        fs::remove_file(root.join(".claude/vault.json")).unwrap();
         // Hooks, a worktree setup, an MCP file, a Codex rule and an OpenCode plugin.
         fs::write(
             root.join(".claude/settings.json"),

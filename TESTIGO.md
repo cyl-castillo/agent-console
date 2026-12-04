@@ -152,7 +152,10 @@ ProofEvent {
   génesis `lifecycle/session_start`, cierre `lifecycle/session_end` con `session_hash`,
   `sequence_number` sin huecos, `trust_level` L1 (identificado y registrado de forma
   independiente, no atestado criptográficamente). `action_detail` conserva `testigo_seq`,
-  `testigo_hash` y el payload: las dos cadenas se referencian. Se escribe junto a un
+  `testigo_hash` y el payload: las dos cadenas se referencian. El payload sale redactado
+  (secretos con forma de token en cualquier texto, y el nombre de cuenta en rutas de home);
+  el registro donde pasó lleva `redacted: true` y su `testigo_hash` sigue nombrando la línea
+  original, que queda en la máquina. Se escribe junto a un
   `aat-verify.mjs` sin dependencias (`node aat-verify.mjs *.jsonl`) y un README con la tabla
   de mapeo; cualquier verificador del borrador (p. ej. `last-record`) también sirve. Código:
   `src-tauri/src/services/aat_export.rs`; entrada en Proof → "audit trail".

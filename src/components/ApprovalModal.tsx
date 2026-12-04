@@ -1,6 +1,7 @@
 import { isPlanRequest } from "../lib/planDecision";
 import { PlanDecision } from "../app/v2/PlanDecision";
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ApprovalDecision } from "../app/v2/ApprovalDecision";
 
 import { useApprovalStore } from "../stores/approvalStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
@@ -20,6 +21,7 @@ import { describe, editPreview, type DiffLine } from "../lib/approvalPreview";
 import { commitAlways } from "../lib/approvalActions";
 import { useDecisionStatsStore } from "../stores/decisionStatsStore";
 import { tierFor } from "../lib/decisions";
+import { approvalKeyAction } from "../lib/approvalKeys";
 
 function DiffPreview({ lines }: { lines: DiffLine[] }) {
   const LIMIT = 50;
@@ -107,6 +109,42 @@ export function ApprovalModal() {
   const [showAlways, setShowAlways] = useState(false);
   const [scope, setScope] = useState<Scope>("project");
   const [busy, setBusy] = useState(false);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const cameFrom = useRef<HTMLElement | null>(null);
+
+  // The tier decides how much the human has to do: a high-tier request gets
+  // the same card as the Inbox (typed word, no approve shortcut).
+  const tier = useMemo(
+    () =>
+      req && !isPlanRequest(req)
+        ? tierFor(req, { allowedHosts: sessions.find((s) => s.id === req.termId)?.allowedHosts })
+            .tier
+        : null,
+    [req, sessions],
+  );
+
+  // A decision is taken where the focus is. The modal takes it when a request
+  // shows up, and its keys only count while it has it: a Ctrl+Enter typed in a
+  // composer underneath (where it queues a prompt) must not also approve
+  // another session's tool call.
+  useEffect(() => {
+    if (!req?.id) return;
+    const modal = modalRef.current;
+    if (!modal || modal.contains(document.activeElement)) return;
+    if (!cameFrom.current && document.activeElement instanceof HTMLElement) {
+      cameFrom.current = document.activeElement;
+    }
+    modal.focus();
+  }, [req?.id]);
+  const waiting = req !== null;
+  useEffect(() => {
+    if (!waiting) return;
+    return () => {
+      const back = cameFrom.current;
+      cameFrom.current = null;
+      if (back && back.isConnected) back.focus();
+    };
+  }, [waiting]);
 
   // Hoisted before the early-return guard so the keyboard handler can reference it.
   const cmdAssessment = useMemo(() => {
@@ -148,41 +186,42 @@ export function ApprovalModal() {
     if (!req) return;
     const onKey = (e: KeyboardEvent) => {
       if (busy) return;
-      // U4a: a plan has its own answers (the card below); the only key is
-      // Esc, which leaves it to the agent's own dialog. Never approve/deny.
-      if (isPlanRequest(req)) {
-        if (e.key === "Escape") {
-          setBusy(true);
-          void useApprovalStore
-            .getState()
-            .decidePlan(req.id, "terminal")
-            .then((ok) => {
-              if (!ok) setBusy(false);
-            });
-        }
+      const action = approvalKeyAction({
+        key: e.key,
+        mod: e.ctrlKey || e.metaKey,
+        inModal: e.target instanceof Node && !!modalRef.current?.contains(e.target),
+        isPlan: isPlanRequest(req),
+        tier,
+        dangerous: cmdAssessment?.level === "dangerous",
+        rulePanelOpen: showAlways,
+      });
+      if (!action) return;
+      if (action === "plan-to-terminal") {
+        // U4a: a plan has its own answers (the card below); Esc leaves it to
+        // the agent's own dialog. Never approve/deny.
+        setBusy(true);
+        void useApprovalStore
+          .getState()
+          .decidePlan(req.id, "terminal")
+          .then((ok) => {
+            if (!ok) setBusy(false);
+          });
         return;
       }
-      if (e.key === "Escape") {
+      if (action === "dismiss") {
         decideAndRefocus(req.id, "ask", "user dismissed");
-      } else if ((e.key === "d" || e.key === "D") && (e.ctrlKey || e.metaKey) && !showAlways) {
-        // Denying is always safe — no danger-gate needed on this shortcut.
-        e.preventDefault();
-        setBusy(true);
-        decideAndRefocus(req.id, "deny", "user denied");
-      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !showAlways) {
-        // Block the fast-approval shortcut when the command is dangerous — a
-        // deliberate click is required so muscle memory can't bypass the badge.
-        if (cmdAssessment?.level === "dangerous") return;
-        e.preventDefault();
-        setBusy(true);
-        decideAndRefocus(req.id, "allow", "approved once");
+        return;
       }
+      e.preventDefault();
+      setBusy(true);
+      if (action === "deny") decideAndRefocus(req.id, "deny", "user denied");
+      else decideAndRefocus(req.id, "allow", "approved once");
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
     // decideAndRefocus is stable enough per render; queue.length feeds wasLast.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [req, busy, showAlways, decide, cmdAssessment, queue.length]);
+  }, [req, busy, showAlways, decide, cmdAssessment, tier, queue.length]);
 
   const suggestions: RuleSuggestion[] = useMemo(
     () => (req ? suggestRules(req, scope) : []),
@@ -190,12 +229,21 @@ export function ApprovalModal() {
   );
 
   if (!req) return null;
+  const dialog = {
+    ref: modalRef,
+    role: "dialog",
+    "aria-modal": true,
+    tabIndex: -1,
+    style: { outline: "none" },
+  } as const;
   // U4a: a plan is never shown with the tool-call buttons (approve once,
   // always…): the same plan card as the thread and the Inbox, in the modal.
   if (isPlanRequest(req)) {
     return (
       <div className="modal-backdrop">
         <div
+          {...dialog}
+          aria-label="The agent presented a plan"
           className="modal approval-modal"
           onClick={(e) => e.stopPropagation()}
           data-testid="plan-modal"
@@ -205,12 +253,35 @@ export function ApprovalModal() {
       </div>
     );
   }
+  // High tier: the Inbox card, which keeps Approve disabled until the word
+  // is typed. One click or one shortcut is not enough here either.
+  if (tier === "high") {
+    return (
+      <div className="modal-backdrop">
+        <div
+          {...dialog}
+          aria-label={`High-risk approval: ${req.tool}`}
+          className="modal approval-modal"
+          onClick={(e) => e.stopPropagation()}
+          data-testid="high-tier-modal"
+        >
+          {/* Keyed: the typed word and the busy state belong to one request. */}
+          <ApprovalDecision key={req.id} req={req} index={0} total={queue.length} />
+        </div>
+      </div>
+    );
+  }
   const { primary, secondary } = describe(req);
   const diffLines = editPreview(req);
 
   return (
     <div className="modal-backdrop">
-      <div className="modal approval-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        {...dialog}
+        aria-label={`Approval: ${req.tool}`}
+        className="modal approval-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="approval-head">
           <span className={`approval-tool tool-${req.tool.toLowerCase()}`}>{req.tool}</span>
           {engine === "codex" && (

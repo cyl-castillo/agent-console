@@ -63,6 +63,44 @@ pub fn redact_secrets(text: &str) -> String {
     out
 }
 
+/// The account name is the whole path component: `Jane Smith`, `élise` and
+/// `张伟` are account names too. In running prose that can take a few words
+/// after a bare `/home/ana`; too much masked is the side to err on.
+static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(/home/|/Users/|[A-Z]:[\\/]+Users[\\/]+)[^/\\\n\r"'<>|:*?]+"#)
+        .expect("static regex")
+});
+
+/// Replace the account name in home-directory paths (`/home/ana/proj` →
+/// `/home/[redacted]/proj`): a record that leaves the machine should not
+/// name the operator's account. The rest of the path stays readable.
+pub fn redact_home_paths(text: &str) -> String {
+    HOME_PATH.replace_all(text, "${1}[redacted]").into_owned()
+}
+
+/// Everything an export applies to free text before it leaves the machine:
+/// secrets, then home-directory account names.
+pub fn redact_for_export(text: &str) -> String {
+    redact_home_paths(&redact_secrets(text))
+}
+
+/// [`redact_for_export`] over every string inside a JSON value. Keys and
+/// non-string values are kept as they are, so counters such as
+/// `inputTokens` survive (unlike [`redact_value`], which hides the whole
+/// value under a secret-shaped key and is meant for tool inputs).
+pub fn redact_strings_for_export(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_for_export(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_strings_for_export).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_strings_for_export(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Redact every string inside a JSON value, recursively.
 pub fn redact_value(v: Value) -> Value {
     match v {
@@ -97,6 +135,37 @@ static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_export_masks_secrets_and_account_names_and_keeps_counters() {
+        let v = json!({
+            "prompt": "deploy with ghp_abcdefghijklmnopqrstuvwxyz0123456789 please",
+            "cwd": "/home/ana/work/proj",
+            "mac": "/Users/Ana.Perez/proj",
+            "win": "C:\\Users\\ana\\proj",
+            "inputTokens": 1200,
+            "nested": [{ "reason": "Authorization: Bearer abc.def-123456" }],
+        });
+        let out = redact_strings_for_export(&v);
+        let text = out.to_string();
+        assert!(!text.contains("ghp_abc"), "{text}");
+        assert!(!text.contains("ana"), "{text}");
+        assert!(!text.contains("Ana.Perez"), "{text}");
+        assert!(!text.contains("abc.def-123456"), "{text}");
+        assert_eq!(out["cwd"], "/home/[redacted]/work/proj");
+        assert_eq!(out["inputTokens"], 1200);
+        for (path, masked) in [
+            ("C:\\Users\\Jane Smith\\proj", "C:\\Users\\[redacted]\\proj"),
+            ("/Users/élise/proj", "/Users/[redacted]/proj"),
+            ("/home/张伟/proj", "/home/[redacted]/proj"),
+            ("/home/张伟", "/home/[redacted]"),
+        ] {
+            assert_eq!(redact_home_paths(path), masked);
+        }
+        // Clean text is returned as it was.
+        let clean = json!({ "tool": "Bash", "exitCode": 0, "path": "src/main.rs" });
+        assert_eq!(redact_strings_for_export(&clean), clean);
+    }
 
     #[test]
     fn the_usual_leaks_are_masked_and_the_shape_survives() {
