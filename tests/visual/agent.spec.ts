@@ -1023,3 +1023,18 @@ test("outside the Inbox a plan still gets the plan card: the modal offers no app
   expect(log.filter((l) => l.cmd === "approval_respond")).toHaveLength(0);
   expect(log.filter((l) => /permission/.test(l.cmd) && /add|save|set/.test(l.cmd))).toHaveLength(0);
 });
+
+test("U6b: two sessions with two pull requests show each its own", async ({ page }) => {
+  await open(page, "app-v2--sessions-two-prs");
+  // The session in the project's checkout: the PR its commits are on.
+  const auth = page.getByTestId("session-sess-auth").getByTestId("session-pr");
+  await expect(auth).toHaveText("#41 · CI running", { timeout: 5000 });
+  // The session in its own worktree: its branch's PR, with its own CI —
+  // although it is not the session on stage.
+  const retry = page.getByTestId("session-sess-retry").getByTestId("session-pr");
+  await expect(retry).toHaveText("#52 · CI green");
+  // Putting the other session on stage changes neither row's pull request.
+  await page.getByTestId("session-sess-retry").click();
+  await expect(retry).toHaveText("#52 · CI green");
+  await expect(auth).toHaveText("#41 · CI running");
+});

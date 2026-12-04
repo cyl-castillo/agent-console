@@ -592,6 +592,33 @@ export interface PrDraft {
   commits: number;
 }
 
+/// U6b: an open pull request, as listed for the branch it was opened from.
+export interface BranchPr {
+  number: number;
+  url: string;
+  title: string;
+  isDraft: boolean;
+  headSha: string;
+  /// green · red · pending · none
+  ci: string;
+}
+
+/// U6b: one checkout of the project (its root or a worktree), the branch it
+/// is on and that branch's open pull request (`pr_checkouts`).
+export interface CheckoutPr {
+  path: string;
+  /// Empty on a detached HEAD.
+  branch: string;
+  pr?: BranchPr;
+}
+
+export interface CheckoutPrs {
+  /// ok · missing (gh not installed) · error
+  gh: string;
+  error?: string;
+  checkouts: CheckoutPr[];
+}
+
 /// U6a: a pull request's text with credentials masked (`pr_redact`).
 export interface PrText {
   title: string;

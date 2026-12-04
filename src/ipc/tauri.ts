@@ -105,6 +105,7 @@ import type {
   LabConfig,
   LabSummary,
   TrustStatus,
+  CheckoutPrs,
   PrDraft,
   PrText,
   PrOverview,
@@ -459,6 +460,8 @@ export const ipc = {
     invoke<TrustStatus>("trust_decide", { projectRoot, decision }),
   /// F7: the checked-out branch's PR, its CI and the evidence behind it.
   prStatus: () => invoke<PrOverview>("pr_status"),
+  /// U6b: every checkout of the project with its branch's open pull request.
+  prCheckouts: () => invoke<CheckoutPrs>("pr_checkouts"),
   /// U6a: the proposed pull request for the checked-out branch (read-only).
   prDraft: () => invoke<PrDraft>("pr_draft"),
   /// U6a: the text as it may leave the machine, with credentials masked.
