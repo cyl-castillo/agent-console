@@ -305,7 +305,9 @@ export function SessionsList() {
   // F7 + U6b: each row carries its own pull request — a worktree session
   // its branch's, a session in the project's checkout the one its commits
   // are on.
-  const prChip = (session: TerminalSession) => sessionPr(session, prOverview, prCheckouts);
+  const prEvidence = usePrStore((s) => s.evidenceTerms);
+  const prChip = (session: TerminalSession) =>
+    sessionPr(session, project?.root ?? null, prOverview, prCheckouts, prEvidence);
   const sessions = useTerminalsStore((s) => s.sessions);
   const setActive = useTerminalsStore((s) => s.setActive);
   const archive = useTerminalsStore((s) => s.archive);

@@ -1033,8 +1033,50 @@ test("U6b: two sessions with two pull requests show each its own", async ({ page
   // although it is not the session on stage.
   const retry = page.getByTestId("session-sess-retry").getByTestId("session-pr");
   await expect(retry).toHaveText("#52 · CI green");
-  // Putting the other session on stage changes neither row's pull request.
+  // Putting the other session on stage changes neither row's pull request —
+  // although the stage's overview is now the worktree's PR, on which the
+  // first session has no commit.
+  await page.evaluate(() => {
+    const fx = (
+      window as unknown as {
+        __fixtures: {
+          getFixture: (c: string) => Record<string, unknown>;
+          setFixture: (c: string, v: unknown) => void;
+        };
+      }
+    ).__fixtures;
+    const root = fx.getFixture("pr_status") as {
+      pr: Record<string, unknown>;
+      evidence: Record<string, unknown>;
+    };
+    fx.setFixture("pr_status", {
+      ...root,
+      branch: "ac/retry-path",
+      pr: { ...root.pr, number: 52, url: "https://github.com/demo/demo-playground/pull/52" },
+      evidence: { ...root.evidence, commits: [] },
+    });
+    // #41 is still open, on the project's own checkout.
+    const list = fx.getFixture("pr_checkouts") as {
+      checkouts: { path: string; branch: string; pr?: unknown }[];
+    };
+    fx.setFixture("pr_checkouts", {
+      ...list,
+      checkouts: list.checkouts.map((c, i) =>
+        i === 0 ? { ...c, pr: { ...(root.pr as object), number: 41, ci: "pending" } } : c,
+      ),
+    });
+  });
   await page.getByTestId("session-sess-retry").click();
+  await expect
+    .poll(async () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+          ).__fixtures.invokeLog.filter((l) => l.cmd === "pr_status").length,
+      ),
+    )
+    .toBeGreaterThan(1);
   await expect(retry).toHaveText("#52 · CI green");
   await expect(auth).toHaveText("#41 · CI running");
 });

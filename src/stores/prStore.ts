@@ -1,3 +1,4 @@
+import { prTermIds } from "../lib/prInbox";
 import { create } from "zustand";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ipc } from "../ipc/tauri";
@@ -14,6 +15,11 @@ interface PrState {
   /// U6b: every checkout of the project (root and worktrees) with the open
   /// pull request of its branch — what lets each session show its own.
   checkouts: CheckoutPr[];
+  /// PR number → the sessions whose commits the ledger found on it, kept
+  /// from every overview read. The overview is about the checkout on stage
+  /// and is replaced when another session goes there; this is what lets a
+  /// session in the project's own checkout keep its pull request then.
+  evidenceTerms: Record<number, string[]>;
   loading: boolean;
   error: string | null;
   loadedAt: number | null;
@@ -36,6 +42,7 @@ export const usePrStore = create<PrState>((set, get) => ({
   projectRoot: null,
   overview: null,
   checkouts: [],
+  evidenceTerms: {},
   loading: false,
   error: null,
   loadedAt: null,
@@ -49,27 +56,30 @@ export const usePrStore = create<PrState>((set, get) => ({
       return;
     }
     // Another project: its checkouts are not this one's.
-    if (get().projectRoot !== projectRoot) set({ checkouts: [], overview: null });
-    set({ projectRoot, loading: true, error: null });
-    try {
-      // Both at once; the per-checkout list is an extra, and its failure
-      // (an old gh, no network) keeps the last known list rather than
-      // blanking every session's chip.
-      const [overview, perCheckout] = await Promise.all([
-        ipc.prStatus(),
-        ipc.prCheckouts().catch(() => null),
-      ]);
-      if (get().projectRoot !== projectRoot) return;
-      set({
-        overview,
-        checkouts: perCheckout?.gh === "ok" ? perCheckout.checkouts : get().checkouts,
-        loading: false,
-        loadedAt: Date.now(),
-      });
-    } catch (e) {
-      if (get().projectRoot !== projectRoot) return;
-      set({ loading: false, error: String(e), loadedAt: Date.now() });
+    if (get().projectRoot !== projectRoot) {
+      set({ checkouts: [], overview: null, evidenceTerms: {} });
     }
+    set({ projectRoot, loading: true, error: null });
+    // Two independent readings. The overview is about the checkout on
+    // stage and can be unavailable there (a linked folder that is not a
+    // repo, a detached HEAD); the per-checkout list is about the project.
+    // Neither one failing keeps the other from landing.
+    const [stage, list] = await Promise.allSettled([ipc.prStatus(), ipc.prCheckouts()]);
+    if (get().projectRoot !== projectRoot) return;
+    const overview = stage.status === "fulfilled" ? stage.value : null;
+    const perCheckout = list.status === "fulfilled" && list.value.gh === "ok" ? list.value : null;
+    set((s) => ({
+      overview,
+      // gh missing or failing keeps the last known list rather than
+      // blanking every session's chip.
+      checkouts: perCheckout ? perCheckout.checkouts : s.checkouts,
+      evidenceTerms: overview?.pr
+        ? { ...s.evidenceTerms, [overview.pr.number]: [...prTermIds(overview)] }
+        : s.evidenceTerms,
+      loading: false,
+      error: stage.status === "rejected" ? String(stage.reason) : null,
+      loadedAt: Date.now(),
+    }));
     if (again !== null) {
       const next = again;
       again = null;
@@ -92,7 +102,8 @@ export async function attachPrListeners(): Promise<UnlistenFn> {
   const unsubProject = useSessionStore.subscribe((s, prev) => {
     const root = s.project?.root ?? null;
     if (root && root !== (prev.project?.root ?? null)) void usePrStore.getState().load(root);
-    if (!root) usePrStore.setState({ projectRoot: null, overview: null, checkouts: [] });
+    if (!root)
+      usePrStore.setState({ projectRoot: null, overview: null, checkouts: [], evidenceTerms: {} });
   });
   const root = useSessionStore.getState().project?.root;
   if (root) void usePrStore.getState().load(root);
