@@ -334,6 +334,16 @@ test("v2 sessions list: grouped by attention, WIP visible, files under Preview",
   const list = page.getByTestId("sessions-list");
   await expect(list).toContainText("Stopped");
   await expect(page.getByTestId("session-sess-retry")).toContainText("ac/retry-path");
+  // Each row names its engine and branch, and says what the session is at:
+  // the count of tool calls and the last one — never a command line.
+  const auth = page.getByTestId("session-sess-auth");
+  await expect(auth.getByTestId("session-where")).toHaveText("Claude");
+  await expect(auth.getByTestId("session-line")).toHaveText("2 tool calls · last Edit");
+  await expect(page.getByTestId("session-sess-retry").getByTestId("session-where")).toHaveText(
+    "Codex · ac/retry-path",
+  );
+  // A stopped session has nothing to report on a third line.
+  await expect(page.getByTestId("session-sess-retry").getByTestId("session-line")).toHaveCount(0);
   // F6: the project files moved out of the list, under Preview.
   await expect(list).not.toContainText("package.json");
   await page.getByRole("tab", { name: "Preview" }).click();
@@ -721,9 +731,15 @@ test("F3: an approval of this session sits inline in its conversation and the tu
   await expect(card).toBeVisible();
   await expect(page.getByTestId("live-status")).toContainText("Waiting for your approval");
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  // The session's row says why it needs you: the tool, not its command line.
+  const row = page.getByTestId("session-sess-auth");
+  await expect(row).toHaveAttribute("data-state", "needs-you");
+  await expect(row.getByTestId("session-line")).toHaveText("Approve · Bash");
+  await expect(row).not.toContainText("npm test");
   await card.getByRole("button", { name: "Approve once" }).click();
   await expect(card).toHaveCount(0);
   await expect(page.getByTestId("live-status")).toContainText("Working…");
+  await expect(row.getByTestId("session-line")).toHaveText("2 tool calls · last Edit");
   const decided = await page.evaluate(() => {
     const log = (
       window as unknown as {
@@ -768,25 +784,34 @@ test("F3: while the CLI boots, the thread says so and the composer queues instea
     .toEqual(["Start by running the tests", "\r"]);
 });
 
-test("F4: coming back — the last session is selected, a click resumes it with its history", async ({
+test("F4: coming back — a click opens a stopped session to be read, Resume starts it", async ({
   page,
 }) => {
   await openV2(page, "app-v2--sessions-all-stopped");
   // Every session stopped; nothing remembered yet → nothing selected.
   await expect(page.getByTestId("resume-banner")).toHaveCount(0);
+  const spawns = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
+    );
+  // Nothing is live: the Stopped group is open without being asked.
+  await expect(page.getByTestId("sessions-stopped-toggle")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
   const stopped = page.getByTestId("sessions-list").getByText("fix auth test");
   await stopped.click();
-  // Resume: the PTY spawns and the history is there without any prompt.
-  await expect
-    .poll(() =>
-      page.evaluate(
-        () =>
-          (
-            window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
-          ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
-      ),
-    )
-    .toBeGreaterThan(0);
+  // Selected, not started: its history is there and no process was launched.
+  await expect(page.getByTestId("turn")).toHaveCount(3);
+  await expect(page.getByTestId("resume-banner")).toBeVisible();
+  await expect(page.getByTestId("session-sess-auth")).toHaveAttribute("data-state", "stopped");
+  expect(await spawns()).toBe(0);
+  // Resume is the one gesture that spawns the PTY.
+  await page.getByRole("button", { name: "Resume session" }).click();
+  await expect.poll(spawns).toBeGreaterThan(0);
   await expect(page.getByTestId("turn")).toHaveCount(3);
   await expect(page.getByTestId("resume-banner")).toHaveCount(0);
   // The choice is remembered for the next launch.
@@ -808,17 +833,9 @@ test("F4: the composer on a stopped session resumes it and the prompt goes out w
       w.__termInputs.push((e as CustomEvent<{ data: string }>).detail),
     );
   });
-  // Select without resuming: the Inbox's "Open session" of a stopped one resumes,
-  // so pick it through the bridge state instead — the row click would resume.
+  // A row click selects without resuming: the "stopped, selected" state the
+  // user comes back to.
   await page.getByTestId("sessions-list").getByText("retry path regression").click();
-  await expect(page.getByTestId("resume-banner")).toHaveCount(0);
-  await page.evaluate(() => {
-    // Stop it again to stand in the "stopped, selected" state the user comes back to.
-    const w = window as unknown as {
-      __fixtures: { emit: (n: string, p: unknown) => Promise<void> };
-    };
-    return w.__fixtures.emit("term://exit", { id: "term-sess-retry", code: 0 });
-  });
   await expect(page.getByTestId("resume-banner")).toBeVisible();
   // One Resume on screen: the drawer keeps its own only while the
   // conversation is hidden (chat collapsed, focus mode).
@@ -1069,7 +1086,26 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
   await openV2(page, "app-v2--sessions-many");
   const list = page.getByTestId("sessions-list");
   const names = list.getByTestId("session-name");
+  // 22 stopped with 8 live: the group folds on its own, so what runs is not
+  // pushed off screen. The header still counts them and says how recent.
+  const fold = page.getByTestId("sessions-stopped-toggle");
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(fold).toContainText("Stopped22");
+  await expect(fold).toContainText("last ");
+  await expect(names).toHaveCount(8);
+  await fold.click();
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
   await expect(names).toHaveCount(30);
+  // The choice is the human's from here on, and it is remembered.
+  expect(
+    await page.evaluate(
+      () => JSON.parse(localStorage.getItem("agent-console:shell-v2") ?? "{}").stoppedOpen,
+    ),
+  ).toBe(true);
+  // One action per row, in its own slot beside the name.
+  await expect(
+    page.getByTestId("session-sess-m09").getByTestId("session-actions").getByRole("button"),
+  ).toHaveCount(1);
   for (const box of await names.evaluateAll((els) =>
     els.map((el) => el.getBoundingClientRect().width),
   )) {
@@ -1079,7 +1115,8 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
   await expect(row).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(row).toHaveCSS("border-top-width", "0px");
 
-  // Groups: 1–3 working (open turn), 4–8 idle, the rest stopped — and each
+  // Groups: 1–3 working (open turn), 4–8 ready (their turn closed), the rest
+  // stopped; nothing is idle (every live one has a turn) — and each
   // group newest first, by (k · 7) mod 30 slots ago.
   const ids = (state: string) =>
     page
@@ -1092,8 +1129,13 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
   expect(await ids("working")).toEqual(order([1, 2, 3]));
   expect(await ids("stopped")).toEqual(order(Array.from({ length: 22 }, (_, i) => i + 9)));
   await expect(
-    page.locator("[data-testid='sessions-idle'] [data-testid^='session-sess-']"),
+    page.locator("[data-testid='sessions-done'] [data-testid^='session-sess-']"),
   ).toHaveCount(5);
+  await expect(page.getByTestId("sessions-idle")).toHaveCount(0);
+  // A ready row says what its turn left.
+  await expect(page.getByTestId("session-sess-m04").getByTestId("session-line")).toContainText(
+    "Done with",
+  );
 
   // The rail counts "needs you", not "live": eight live sessions, no badge.
   await expect(page.getByTestId("rail-sessions")).toHaveAttribute("aria-label", "Sessions");
@@ -1118,7 +1160,135 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
     "true",
   );
   await expect(page.getByTestId("session-sess-m05")).toHaveAttribute("data-state", "working");
-  await expect(page.getByTestId("session-sess-m06")).toHaveAttribute("data-state", "idle");
+  await expect(page.getByTestId("session-sess-m06")).toHaveAttribute("data-state", "done");
+});
+
+test("sidebar filter: name, branch or engine; / goes to it, folds give way, Enter opens without starting", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date(1792245600000));
+  await openV2(page, "app-v2--sessions-many");
+  const list = page.getByTestId("sessions-list");
+  const filter = page.getByTestId("sessions-filter");
+  const names = list.getByTestId("session-name");
+  // Folded: the eight live ones.
+  await expect(names).toHaveCount(8);
+  await expect(page.getByTestId("sessions-keys")).toContainText("/ filter");
+  // "/" from a row goes to the filter.
+  await list.locator("[data-session-row][tabindex='0']").focus();
+  await page.keyboard.press("/");
+  await expect(filter).toBeFocused();
+  await expect(filter).toHaveValue("");
+  // By engine: the seven Codex sessions, the five stopped ones included —
+  // while filtering the fold does not hide a match.
+  await page.keyboard.type("codex");
+  await expect(names).toHaveCount(7);
+  await expect(page.getByTestId("sessions-stopped-toggle")).toHaveCount(0);
+  await expect(list.getByTestId("session-where").first()).toContainText("Codex");
+  // Every word must match: one Codex session is about the auth test.
+  await page.keyboard.type(" AUTH");
+  await expect(names).toHaveText(["fix auth test (16)"]);
+  // Enter opens the first match: selected, and no process is started (the
+  // eight live sessions spawned theirs when the story opened).
+  const spawns = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
+    );
+  const before = await spawns();
+  await page.keyboard.press("Enter");
+  const row = page.getByTestId("session-sess-m16");
+  await expect(row.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(row).toHaveAttribute("data-state", "stopped");
+  expect(await spawns()).toBe(before);
+  // By branch.
+  await filter.fill("number-27");
+  await expect(names).toHaveCount(1);
+  await expect(page.getByTestId("session-sess-m27")).toBeVisible();
+  // Nothing matches: it says so and offers the way out.
+  await filter.fill("zzz");
+  await expect(names).toHaveCount(0);
+  await expect(page.getByTestId("sessions-no-match")).toContainText("No session matches “zzz”");
+  await page.getByRole("button", { name: "Clear filter" }).click();
+  await expect(filter).toHaveValue("");
+  await expect(filter).toBeFocused();
+  // Back to the folded list — plus the stopped session that is now open.
+  await expect(names).toHaveCount(9);
+  // Escape: first empties the field, then goes back to the list.
+  await page.keyboard.type("shell");
+  await page.keyboard.press("Escape");
+  await expect(filter).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(row.locator("[data-session-row]")).toBeFocused();
+});
+
+test("History: a session comes back to the list stopped — by a click or by the filter's Enter — and nothing starts", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  const list = page.getByTestId("sessions-list");
+  const filter = page.getByTestId("sessions-filter");
+  const retry = page.getByTestId("session-sess-retry");
+  const spawns = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
+    );
+  const archiveRetry = async () => {
+    await retry.hover();
+    await retry.getByTestId("session-menu").click();
+    await page.getByRole("menuitem", { name: "Archive" }).click();
+    await expect(page.getByTestId("sessions-stopped")).toHaveCount(0);
+    await expect(page.getByTestId("sessions-history-toggle")).toContainText("History1");
+  };
+  const before = await spawns();
+
+  // A click on the row in History.
+  await archiveRetry();
+  await page.getByTestId("sessions-history-toggle").click();
+  await retry.locator("[data-session-row]").click();
+  await expect(
+    page.getByTestId("sessions-stopped").getByTestId("session-sess-retry"),
+  ).toBeVisible();
+  await expect(retry.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(retry).toHaveAttribute("data-state", "stopped");
+  await expect(page.getByTestId("resume-banner")).toBeVisible();
+  await expect(page.getByTestId("sessions-history-toggle")).toHaveCount(0);
+
+  // The filter's Enter, when the only match is in History.
+  await page.getByTestId("session-sess-auth").locator("[data-session-row]").click();
+  await archiveRetry();
+  await filter.fill("retry");
+  await expect(list.getByTestId("session-name")).toHaveText(["retry path regression"]);
+  await filter.press("Enter");
+  await filter.fill("");
+  await expect(
+    page.getByTestId("sessions-stopped").getByTestId("session-sess-retry"),
+  ).toBeVisible();
+  await expect(retry.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(retry).toHaveAttribute("data-state", "stopped");
+  expect(await spawns()).toBe(before);
+});
+
+test("session.filter: the action brings Sessions up with the cursor in the filter", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--inbox");
+  const shell = page.getByTestId("shell-v2");
+  await expect(shell).toHaveAttribute("data-destination", "inbox");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("session.filter"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByTestId("sessions-filter")).toBeFocused();
+  // From a narrow window, where the list pane is hidden by default.
+  await page.setViewportSize({ width: 820, height: 800 });
+  await page.getByTestId("rail-inbox").click();
+  await expect(page.getByTestId("sessions-list")).toBeHidden();
+  expect(await page.evaluate(() => window.__agentConsole.invoke("session.filter"))).toBe(true);
+  await expect(page.getByTestId("sessions-filter")).toBeFocused();
 });
 
 // ---- CHAT-2026-10 F2: the chat follows and answers -------------------------
@@ -1532,8 +1702,12 @@ test("U3c: mode, model and effort in the composer — each engine its own modes;
   await page.keyboard.press("Enter");
   await expect(page.getByRole("menu")).toBeVisible();
   await page.keyboard.press("Escape");
-  // Codex: its permission profiles; effort is its "model" selector.
+  // Codex: its permission profiles; effort is its "model" selector. The
+  // session is stopped: a click only selects it, so it is resumed first —
+  // a mode is typed live only into a running agent.
   await page.getByTestId("session-sess-retry").click();
+  await page.getByRole("button", { name: "Resume session" }).click();
+  await expect(page.getByTestId("resume-banner")).toHaveCount(0);
   await page.getByTestId("composer-mode").click();
   await expect(page.getByRole("menuitem")).toHaveText([
     /Default mode/,

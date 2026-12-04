@@ -42,6 +42,7 @@ export const ACTION_IDS = [
   // Sessions and prompts
   "session.new",
   "session.close",
+  "session.filter",
   "prompt.rerun_last",
   "prompt.composer",
   "snapshot.restore_latest",

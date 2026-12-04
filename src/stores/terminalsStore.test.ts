@@ -355,6 +355,31 @@ describe("archive / history", () => {
     expect(s.status).toBe("live");
   });
 
+  it("restore brings an archived session back stopped and selected; nothing is started", async () => {
+    const DAY = 86_400_000;
+    // Archived for its age: restoring must also restart the 7-day clock.
+    world.listResult = [persisted("a", { lastActiveMs: Date.now() - 30 * DAY })];
+    await useTerminalsStore.getState().hydrate("/repo");
+    expect(useTerminalsStore.getState().sessions[0].archived).toBe(true);
+    world.saved = [];
+
+    useTerminalsStore.getState().restore("a");
+    const s = useTerminalsStore.getState().sessions[0];
+    expect(s.archived).toBe(false);
+    expect(s.status).toBe("stopped");
+    expect(useTerminalsStore.getState().activeId).toBe("a");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(world.saved.length).toBe(1);
+    expect(world.saved[0].payload[0].archived).toBeUndefined();
+    expect(Date.now() - (world.saved[0].payload[0].lastActiveMs ?? 0)).toBeLessThan(DAY);
+
+    // A session that is not archived is left alone.
+    world.saved = [];
+    useTerminalsStore.getState().restore("a");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(world.saved.length).toBe(0);
+  });
+
   it("live sessions cannot be archived (close them first)", () => {
     const id = useTerminalsStore.getState().add("/repo");
     useTerminalsStore.getState().archive(id);

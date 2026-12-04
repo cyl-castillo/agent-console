@@ -89,7 +89,7 @@ test("F6: rename in place (double-click, F2), a menu per session, Remove with Un
   page,
 }) => {
   await openV2(page, "app-v2--sessions");
-  // Rename the live, active session (a click on a stopped one resumes it).
+  // Rename the live, active session.
   const row = page.getByTestId("session-sess-auth");
   await row.getByTestId("session-name").dblclick();
   const input = row.getByTestId("session-rename");

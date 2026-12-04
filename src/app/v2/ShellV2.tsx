@@ -95,6 +95,12 @@ export function ShellV2({
   // pane shows, whatever the narrow window or an earlier toggle left it at.
   // Derived, not synced: no order of clicks can leave it open off screen.
   const chooserOpen = useShellStore((s) => s.chooserOpen);
+  // The same holds for the filter when it is asked for on a narrow window:
+  // the pane opens so there is a field to focus.
+  const filterAsked = useShellStore((s) => s.sessionFilterAsked);
+  useEffect(() => {
+    if (filterAsked && narrow) setNarrowListOpen(true);
+  }, [filterAsked, narrow]);
   // The inbox counts jobs that need a human; fetch the board once per project.
   useEffect(() => {
     void initJobListeners();

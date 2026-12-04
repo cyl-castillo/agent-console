@@ -37,6 +37,18 @@ describe("sessionAttention", () => {
     expect(sessionAttention(base({ openTurn: true }))).toBe("working");
     expect(sessionAttention(base({ openTurn: true, approvalTermIds: ["a"] }))).toBe("needs-you");
   });
+  it("a closed turn is done; with nothing in the ledger it stays idle", () => {
+    expect(sessionAttention(base({ finishedTurn: true }))).toBe("done");
+    expect(sessionAttention(base({ finishedTurn: false }))).toBe("idle");
+    // Anything live outranks it.
+    expect(sessionAttention(base({ finishedTurn: true, approvalTermIds: ["a"] }))).toBe(
+      "needs-you",
+    );
+    expect(sessionAttention(base({ finishedTurn: true, workingUntil: 5000 }))).toBe("working");
+    expect(
+      sessionAttention(base({ session: { id: "a", status: "stopped" }, finishedTurn: true })),
+    ).toBe("stopped");
+  });
   it("an expired working window is idle", () => {
     expect(sessionAttention(base({ workingUntil: 500 }))).toBe("idle");
   });

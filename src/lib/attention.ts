@@ -19,11 +19,15 @@ export interface AttentionInputs {
   /// turn_end, with recent events) — the agent is working whatever the
   /// status hooks say.
   openTurn?: boolean;
+  /// The session's latest turn in the ledger has closed: it finished (or was
+  /// cut) and waits for the next prompt — "done", not "idle". Callers that
+  /// do not read the ledger leave it out and get "idle" as before.
+  finishedTurn?: boolean;
 }
 
 /// The attention state of one session, in priority order: it needs you
-/// (approval or the agent's own prompt) → it is working → it stopped → idle
-/// (nothing is happening and nothing is asked).
+/// (approval or the agent's own prompt) → it is working → it stopped → done
+/// (its last turn closed) → idle (nothing happened yet and nothing is asked).
 export function sessionAttention(i: AttentionInputs): AgentState {
   const { session } = i;
   if (session.status === "stopped") return "stopped";
@@ -34,7 +38,7 @@ export function sessionAttention(i: AttentionInputs): AgentState {
   if (working && (i.workingTermId ? i.workingTermId === session.id : i.activeId === session.id)) {
     return "working";
   }
-  return "idle";
+  return i.finishedTurn ? "done" : "idle";
 }
 
 export const ATTENTION_ORDER: AgentState[] = [
