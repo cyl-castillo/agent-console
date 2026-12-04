@@ -566,6 +566,164 @@ pub fn merge(repo: &Path, number: u64, ci_green: bool) -> AppResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// U6b: an open pull request, by the branch it was opened from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub is_draft: bool,
+    pub head_sha: String,
+    /// green · red · pending · none
+    pub ci: String,
+}
+
+/// U6b: one checkout of the project — its root or one of its worktrees —
+/// the branch it has checked out and that branch's open pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPr {
+    pub path: String,
+    /// Empty when the checkout is on a detached HEAD.
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<BranchPr>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrs {
+    /// ok · missing (gh not installed) · error
+    pub gh: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub checkouts: Vec<CheckoutPr>,
+}
+
+/// How many open pull requests one listing asks for. A repository with
+/// more shows the most recently created; a session's own PR is recent.
+pub const PR_LIST_LIMIT: usize = 100;
+
+/// `gh pr list --json …` → the open pull requests of THIS repository by
+/// head branch. A pull request from a fork is skipped: its branch name
+/// belongs to another repository and may coincide with a local one.
+pub fn parse_pr_list(v: &Value) -> Vec<(String, BranchPr)> {
+    v.as_array()
+        .map(|prs| {
+            prs.iter()
+                .filter(|p| p.get("isCrossRepository").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| {
+                    let branch = s(p, "headRefName");
+                    let number = p.get("number").and_then(Value::as_u64)?;
+                    if branch.is_empty() {
+                        return None;
+                    }
+                    let checks: Vec<PrCheck> = p
+                        .get("statusCheckRollup")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().map(parse_check).collect())
+                        .unwrap_or_default();
+                    Some((
+                        branch,
+                        BranchPr {
+                            number,
+                            url: s(p, "url"),
+                            title: s(p, "title"),
+                            is_draft: p.get("isDraft").and_then(Value::as_bool) == Some(true),
+                            head_sha: s(p, "headRefOid"),
+                            ci: ci_of(&checks).into(),
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn gh_pr_list(repo: &Path) -> AppResult<Value> {
+    let limit = PR_LIST_LIMIT.to_string();
+    let out = proc::command("gh")
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            &limit,
+            "--json",
+            "number,url,title,isDraft,headRefName,headRefOid,isCrossRepository,statusCheckRollup",
+        ])
+        .current_dir(repo)
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .map_err(|e| {
+            AppError::Other(format!(
+                "gh CLI not available ({e}). Install: https://cli.github.com/"
+            ))
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AppError::Other(format!("gh pr list failed: {stderr}")));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| AppError::Other(format!("gh pr list: unreadable JSON ({e})")))
+}
+
+/// Pair each checkout with the open pull request of its branch. Pure.
+pub fn match_checkouts(
+    checkouts: Vec<(String, String)>,
+    prs: &[(String, BranchPr)],
+) -> Vec<CheckoutPr> {
+    checkouts
+        .into_iter()
+        .map(|(path, branch)| {
+            let pr = (!branch.is_empty())
+                .then(|| {
+                    prs.iter()
+                        .find(|(b, _)| *b == branch)
+                        .map(|(_, pr)| pr.clone())
+                })
+                .flatten();
+            CheckoutPr { path, branch, pr }
+        })
+        .collect()
+}
+
+/// U6b: the project's checkouts — its root and its registered worktrees —
+/// each with the open pull request of the branch it is on. One `gh` call
+/// for all of them, in the project root. gh missing or failing is reported
+/// in `gh`/`error`, and the checkouts still come back with their branches.
+pub fn checkout_prs(root: &Path) -> AppResult<CheckoutPrs> {
+    let mut checkouts = vec![(
+        root.to_string_lossy().to_string(),
+        git_service::current_branch_name(root).unwrap_or_default(),
+    )];
+    checkouts.extend(
+        crate::services::worktree_service::list(root)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.path, e.branch)),
+    );
+    let (prs, gh, error) = match gh_pr_list(root) {
+        Ok(v) => (parse_pr_list(&v), "ok".to_string(), None),
+        Err(e) => {
+            let msg = e.to_string();
+            let gh = if msg.contains("not available") {
+                "missing"
+            } else {
+                "error"
+            };
+            (Vec::new(), gh.to_string(), Some(msg))
+        }
+    };
+    Ok(CheckoutPrs {
+        gh,
+        error,
+        checkouts: match_checkouts(checkouts, &prs),
+    })
+}
+
 /// U6a: a pull request proposed for the checked-out branch — what the human
 /// edits before it is created. Built from the branch's commits and the
 /// ledger's evidence for them; no model writes it.
@@ -924,6 +1082,63 @@ mod tests {
     /// The gate in one table: a verified turn passes, a human-accepted
     /// verdict passes, an unverified turn and a commit the ledger never
     /// saw both hold the automatic merge.
+    /// U6b, real `gh pr list` output (gh 2.46): every open pull request by
+    /// its head branch, with its CI in one word; then each checkout gets the
+    /// pull request of the branch it is on, and only that one.
+    #[test]
+    fn each_checkout_gets_the_pull_request_of_its_own_branch() {
+        let prs = parse_pr_list(&fixture("gh-2.46-pr-list.json"));
+        assert_eq!(prs.len(), 3);
+        let by = |b: &str| {
+            prs.iter()
+                .find(|(branch, _)| branch == b)
+                .map(|(_, p)| p.clone())
+        };
+        let side = by("feat/sessions-sidebar-attention").expect("listed by head branch");
+        assert_eq!(side.number, 386);
+        assert!(side.url.ends_with("/pull/386"));
+        assert!(!side.is_draft);
+        assert_eq!(side.head_sha.len(), 40);
+        assert!(
+            ["green", "red", "pending"].contains(&side.ci.as_str()),
+            "{}",
+            side.ci
+        );
+        assert!(by("feat/firewall-ledger-codex").unwrap().is_draft);
+
+        let out = match_checkouts(
+            vec![
+                ("/p".into(), "main".into()),
+                ("/p-wt/a".into(), "feat/sessions-sidebar-attention".into()),
+                ("/p-wt/b".into(), "fix/visual-port-per-checkout".into()),
+                ("/p-wt/c".into(), String::new()),
+            ],
+            &prs,
+        );
+        let numbers: Vec<Option<u64>> = out
+            .iter()
+            .map(|c| c.pr.as_ref().map(|p| p.number))
+            .collect();
+        assert_eq!(numbers, [None, Some(386), Some(387), None]);
+        assert_eq!(out[1].path, "/p-wt/a");
+
+        // A pull request from a fork is not this repository's branch, even
+        // when the name coincides; an entry with no branch or number is dropped.
+        let forked = json!([
+            { "number": 9, "headRefName": "main", "isCrossRepository": true, "url": "u" },
+            { "number": 10, "headRefName": "", "url": "u" },
+            { "headRefName": "x", "url": "u" },
+            { "number": 11, "headRefName": "x", "url": "https://h/pull/11", "statusCheckRollup": [] },
+        ]);
+        let kept = parse_pr_list(&forked);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].0.as_str(), kept[0].1.number, kept[0].1.ci.as_str()),
+            ("x", 11, "none")
+        );
+        assert!(parse_pr_list(&json!({ "not": "a list" })).is_empty());
+    }
+
     fn commit(sha: &str, subject: &str, turn: Option<&str>, verification: &str) -> CommitEvidence {
         CommitEvidence {
             sha: sha.into(),

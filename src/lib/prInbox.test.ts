@@ -7,6 +7,7 @@ import {
   mergeGate,
   prNeedsYou,
   prTermIds,
+  sessionPr,
   AUTOFIX_BODY_CAP,
 } from "./prInbox";
 import type { PrOverview, ProofEvent } from "../types/domain";
@@ -183,5 +184,73 @@ describe("labels", () => {
     expect(evidenceLabel(ov())).toBe("verified 1/2");
     expect([...prTermIds(ov())]).toEqual(["sess-auth"]);
     expect(autofixedAt([autofixLine(41, "abc123")], 41, "abc123")).toBe(true);
+  });
+});
+
+describe("sessionPr (U6b)", () => {
+  const pr = (number: number, ci: string) => ({
+    number,
+    ci,
+    url: `https://h/pull/${number}`,
+    title: "t",
+    isDraft: false,
+    headSha: "a".repeat(40),
+  });
+  const checkouts = [
+    { path: "/p", branch: "main", pr: pr(41, "pending") },
+    { path: "/wt/a", branch: "feat/a", pr: pr(52, "green") },
+    { path: "/wt/b/", branch: "feat/b", pr: pr(53, "red") },
+    { path: "/wt/c", branch: "feat/c" },
+  ];
+  const inWt = (id: string, path: string) => ({ id, worktree: { path } });
+
+  it("two sessions in two worktrees show each its own pull request", () => {
+    expect(sessionPr(inWt("s1", "/wt/a"), "/p", null, checkouts)).toEqual({
+      number: 52,
+      ci: "green",
+    });
+    expect(sessionPr(inWt("s2", "/wt/b"), "/p", null, checkouts)).toEqual({
+      number: 53,
+      ci: "red",
+    });
+  });
+
+  it("whichever session is on stage: the overview is not what a worktree session reads", () => {
+    // The overview is about the checkout on stage (here: another branch's PR).
+    expect(sessionPr(inWt("s1", "/wt/a"), "/p", ov(), checkouts)).toEqual({
+      number: 52,
+      ci: "green",
+    });
+  });
+
+  it("a worktree whose branch has no pull request shows none, not someone else's", () => {
+    expect(sessionPr(inWt("s3", "/wt/c"), "/p", ov(), checkouts)).toBeUndefined();
+    expect(sessionPr(inWt("s4", "/wt/unknown"), "/p", ov(), checkouts)).toBeUndefined();
+  });
+
+  it("a session in the project's own checkout shows the PR only when its commits are on it", () => {
+    // ov(): the PR's evidence names sess-auth.
+    expect(sessionPr({ id: "sess-auth" }, "/p", ov(), checkouts)).toMatchObject({ number: 41 });
+    expect(sessionPr({ id: "other" }, "/p", ov(), checkouts)).toBeUndefined();
+    expect(sessionPr({ id: "sess-auth" }, "/p", null, checkouts)).toBeUndefined();
+  });
+
+  it("it keeps that PR when a worktree session goes on stage and the overview becomes another PR's", () => {
+    // The stage now holds #52 (a worktree's); #41 is still the project
+    // checkout's open PR, and the evidence for it was read earlier.
+    const stage = ov({ number: 52, ci: "green" }, { commits: [] });
+    const remembered = { 41: ["sess-auth"] };
+    expect(sessionPr({ id: "sess-auth" }, "/p", stage, checkouts, remembered)).toEqual({
+      number: 41,
+      ci: "pending",
+    });
+    // Remembered evidence is about one pull request, not about any.
+    expect(
+      sessionPr({ id: "sess-auth" }, "/p", stage, checkouts, { 99: ["sess-auth"] }),
+    ).toBeUndefined();
+    // And a pull request that is no longer open anywhere is not shown.
+    expect(
+      sessionPr({ id: "sess-auth" }, "/p", stage, [{ path: "/p", branch: "main" }], remembered),
+    ).toBeUndefined();
   });
 });

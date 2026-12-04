@@ -3,7 +3,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::git::{current_repo, ledger_root};
 use crate::error::{AppError, AppResult};
-use crate::services::pr_service::{self, PrDraft, PrOverview, PrText};
+use crate::services::pr_service::{self, CheckoutPrs, PrDraft, PrOverview, PrText};
 use crate::state::AppState;
 
 fn now_ms() -> i64 {
@@ -238,4 +238,19 @@ pub fn pr_create(
     );
     let _ = app.emit("console://pr", &json!({ "project": root, "created": url }));
     Ok(url)
+}
+
+/// U6b: the open pull request of every checkout of the project — its root
+/// and each of its worktrees — so each session shows its own. Read-only;
+/// one `gh` call. The checkouts come from git, never from the webview.
+#[tauri::command(async)]
+pub fn pr_checkouts(state: State<'_, AppState>) -> AppResult<CheckoutPrs> {
+    let root = state
+        .inner
+        .lock()
+        .project
+        .as_ref()
+        .map(|p| p.root.clone())
+        .ok_or_else(|| AppError::InvalidArgument("no project open".into()))?;
+    pr_service::checkout_prs(&root)
 }

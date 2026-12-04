@@ -1,4 +1,4 @@
-import type { PrComment, PrOverview, ProofEvent } from "../types/domain";
+import type { CheckoutPr, PrComment, PrOverview, ProofEvent } from "../types/domain";
 
 /// F7: what the PR card says and when it is a decision at all. Pure, so the
 /// vectors are tests; the card and the session row read the same words.
@@ -123,3 +123,38 @@ export function prTermIds(ov: PrOverview | null): Set<string> {
   for (const c of ov?.evidence.commits ?? []) if (c.termId) out.add(c.termId);
   return out;
 }
+
+/// U6b: the pull request a session's row shows — its own.
+///
+/// A session in a worktree has a branch of its own: its pull request is the
+/// open one of that branch, whichever session is on stage.
+///
+/// A session in the project's own checkout shares its branch with the
+/// others there, so it shows a pull request only when the ledger ties one
+/// of its turns to a commit on it (the rule there has always been). That
+/// evidence comes with the overview of the checkout on stage, which is
+/// replaced when another session goes there — so it is remembered per pull
+/// request (`evidence`), and the pull request is still looked up among the
+/// ones known to be open: the project checkout's first, then the stage's.
+export function sessionPr(
+  session: { id: string; worktree?: { path: string } },
+  projectRoot: string | null,
+  overview: PrOverview | null,
+  checkouts: readonly CheckoutPr[],
+  evidence: Readonly<Record<number, readonly string[]>> = {},
+): { number: number; ci: string } | undefined {
+  if (session.worktree?.path) {
+    const own = checkouts.find((c) => samePath(c.path, session.worktree!.path))?.pr;
+    return own ? { number: own.number, ci: own.ci } : undefined;
+  }
+  const mine = (number: number) =>
+    (evidence[number] ?? []).includes(session.id) ||
+    (overview?.pr?.number === number && prTermIds(overview).has(session.id));
+  const root = projectRoot ? checkouts.find((c) => samePath(c.path, projectRoot))?.pr : undefined;
+  if (root && mine(root.number)) return { number: root.number, ci: root.ci };
+  return overview?.pr && mine(overview.pr.number)
+    ? { number: overview.pr.number, ci: overview.pr.ci }
+    : undefined;
+}
+
+const samePath = (a: string, b: string) => a.replace(/[\\/]+$/, "") === b.replace(/[\\/]+$/, "");

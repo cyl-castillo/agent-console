@@ -1805,6 +1805,15 @@ export const defaultFixtures: FixtureMap = {
   remote_set_scope: undefined,
   remote_pending: [],
   remote_devices: [],
+  // U6b: no worktree has a pull request by default (the demo's one PR
+  // reaches its session through the evidence of `pr_status`).
+  pr_checkouts: {
+    gh: "ok",
+    checkouts: [
+      { path: ROOT, branch: "main" },
+      { path: sessions[1].worktree?.path ?? "", branch: "ac/retry-path" },
+    ],
+  },
   pr_draft: {
     branch: "ac/fix-auth-test",
     base: "main",

@@ -1,3 +1,4 @@
+import { usePrStore } from "../stores/prStore";
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ipc } from "../ipc/tauri";
@@ -76,6 +77,9 @@ export function useProjectBootstrap(project: Project | null): ProjectBootstrap {
         refreshChanges();
         void setTreeRoot(activeCheckout);
         void followProof(activeCheckout ?? project.root);
+        // U6b: the pull request shown in Changes and the Inbox is the one of
+        // the checkout now on stage, not of the session left behind.
+        void usePrStore.getState().refresh();
       })
       .catch(() => {
         // Stale session: its worktree was removed or its folder is no longer

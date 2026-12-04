@@ -30,7 +30,7 @@ import { useSessionStore } from "../../stores/sessionStore";
 import { useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
 import { Badge, Chip } from "../../ui/Chip";
-import { ciLabel, ciTone, prTermIds } from "../../lib/prInbox";
+import { ciLabel, ciTone, sessionPr } from "../../lib/prInbox";
 import { usePrStore } from "../../stores/prStore";
 import { IconButton } from "../../ui/IconButton";
 import { SectionHeader } from "../../ui/SectionHeader";
@@ -301,12 +301,13 @@ export function SessionsList() {
   const summaries = useSummaries();
   const byTerm = useLiveStatusStore((s) => s.byTerm);
   const prOverview = usePrStore((s) => s.overview);
-  // F7: the sessions whose commits are on the branch's PR carry its CI.
-  const prTerms = useMemo(() => prTermIds(prOverview), [prOverview]);
-  const prChip = (id: string) =>
-    prOverview?.pr && prTerms.has(id)
-      ? { number: prOverview.pr.number, ci: prOverview.pr.ci }
-      : undefined;
+  const prCheckouts = usePrStore((s) => s.checkouts);
+  // F7 + U6b: each row carries its own pull request — a worktree session
+  // its branch's, a session in the project's checkout the one its commits
+  // are on.
+  const prEvidence = usePrStore((s) => s.evidenceTerms);
+  const prChip = (session: TerminalSession) =>
+    sessionPr(session, project?.root ?? null, prOverview, prCheckouts, prEvidence);
   const sessions = useTerminalsStore((s) => s.sessions);
   const setActive = useTerminalsStore((s) => s.setActive);
   const archive = useTerminalsStore((s) => s.archive);
@@ -547,7 +548,7 @@ export function SessionsList() {
                   state={state}
                   summary={summaries.get(s.id)}
                   cost={byTerm[s.id]?.costUsd}
-                  pr={prChip(s.id)}
+                  pr={prChip(s)}
                   lastActive={lastActive.get(s.id) ?? s.createdAtMs}
                   now={now}
                   active={s.id === activeId}

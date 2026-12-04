@@ -297,6 +297,30 @@ export const SessionsNoTurns = scenario({
   fixtures: { testigo_list: [] },
 });
 export const SessionsChanges = scenario({ destination: "sessions", centerTab: "changes" });
+/// U6b: two sessions, two branches, two pull requests — each row its own.
+export const SessionsTwoPrs = scenario({
+  destination: "sessions",
+  fixtures: {
+    pr_checkouts: {
+      gh: "ok",
+      checkouts: [
+        { path: ROOT, branch: "main" },
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          pr: {
+            number: 52,
+            url: "https://github.com/demo/demo-playground/pull/52",
+            title: "Retry path regression",
+            isDraft: false,
+            headSha: "c".repeat(40),
+            ci: "green",
+          },
+        },
+      ],
+    },
+  },
+});
 /// U6a: a pushed branch with no pull request yet — it can be created here.
 export const SessionsChangesNoPr = scenario({
   destination: "sessions",
