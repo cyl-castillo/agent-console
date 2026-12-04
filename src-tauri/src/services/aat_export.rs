@@ -436,10 +436,14 @@ fn build_session(term: &str, events: &[&ProofEvent], app_version: &str) -> AppRe
             }
             genesis_detail["testigo_seq"] = json!(e.seq);
             genesis_detail["testigo_hash"] = json!(e.hash);
-            if let Some(obj) = e.payload.as_object() {
+            let (payload, redacted) = payload_for_export(&e.payload);
+            if let Some(obj) = payload.as_object() {
                 for (k, v) in obj {
                     genesis_detail[k] = v.clone();
                 }
+            }
+            if redacted {
+                genesis_detail["redacted"] = json!(true);
             }
         }
     }
@@ -481,12 +485,16 @@ fn build_session(term: &str, events: &[&ProofEvent], app_version: &str) -> AppRe
         if let Some(t) = &e.turn_id {
             detail.insert("turn_id".into(), json!(t));
         }
-        if let Some(obj) = e.payload.as_object() {
+        let (payload, redacted) = payload_for_export(&e.payload);
+        if let Some(obj) = payload.as_object() {
             for (k, v) in obj {
                 detail.insert(k.clone(), v.clone());
             }
-        } else if !e.payload.is_null() {
-            detail.insert("payload".into(), e.payload.clone());
+        } else if !payload.is_null() {
+            detail.insert("payload".into(), payload);
+        }
+        if redacted {
+            detail.insert("redacted".into(), json!(true));
         }
         if clamped {
             detail.insert("timestamp_clamped".into(), json!(true));
@@ -554,6 +562,18 @@ pub(crate) fn safe_stem(s: &str) -> String {
     }
 }
 
+/// A ledger payload as it may leave the machine. The ledger keeps prompts,
+/// decline reasons and action summaries as they were written; an export an
+/// auditor takes away must not carry a token someone pasted into a prompt,
+/// nor the operator's account name in every `cwd`. The export's own hash
+/// chain is computed over the records built here, so redacting changes
+/// nothing about how it verifies. `true` when something was replaced.
+fn payload_for_export(payload: &Value) -> (Value, bool) {
+    let out = crate::services::redact::redact_strings_for_export(payload);
+    let changed = out != *payload;
+    (out, changed)
+}
+
 /// Export a case (or the full ledger) as one JSONL per session under
 /// `<dest_dir>/aat/<case or ledger>/`, with an index and a README that
 /// states the mapping and how to verify.
@@ -615,7 +635,7 @@ pub fn export(
             "format": "IETF Agent Audit Trail (JSONL)",
             "draft": AAT_DRAFT,
             "exported_by": format!("agent-console {app_version}"),
-            "project": project_root,
+            "project": crate::services::redact::redact_home_paths(project_root),
             "case_id": case_id,
             "trust_level": TRUST_LEVEL,
             "sessions": index,
@@ -814,7 +834,12 @@ week and a manifest with every file's SHA-256, in one reproducible zip
 (Proof → compliance pack). See `README.md` at the root of that archive.
 
 `action_detail` keeps the Testigo `event`, `testigo_seq`, `testigo_hash`,
-`testigo_case_id` and the original payload, so both chains cross-reference.
+`testigo_case_id` and the payload, so both chains cross-reference. The
+payload is redacted on the way out: secret-shaped values in any text (a
+token pasted into a prompt, a bearer header in a reason) are replaced, and
+home-directory paths lose the account name. A record where that happened
+carries `"redacted": true`; its `testigo_hash` still names the original
+ledger line, which stays on the machine that wrote it.
 `principal` is the human the agent acts for, or `agent:<name>` for calls the
 agent made through the console's MCP server. Trust level is L1 everywhere:
 identified, independently recorded, not cryptographically attested.
@@ -983,6 +1008,77 @@ mod tests {
                 record_hash(&records[i - 1]).unwrap()
             );
         }
+    }
+
+    /// What an auditor takes away carries no secret someone typed into a
+    /// prompt and no account name, and still verifies.
+    #[test]
+    fn an_exported_payload_is_redacted_and_the_chain_still_verifies() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let events = vec![
+            ev(
+                1,
+                1_000,
+                "session_start",
+                "s1",
+                "agent",
+                json!({ "model": "m", "cwd": "/home/ana/proj" }),
+            ),
+            ev(
+                2,
+                2_000,
+                "prompt",
+                "s1",
+                "human",
+                json!({ "prompt": format!("push with {token}"), "cwd": "/Users/ana/proj" }),
+            ),
+            ev(
+                3,
+                3_000,
+                "agent_declined",
+                "s1",
+                "agent:x",
+                json!({ "reason": "needs Authorization: Bearer abc.def-123456" }),
+            ),
+            ev(
+                4,
+                4_000,
+                "tool_result",
+                "s1",
+                "agent",
+                json!({ "tool": "Bash", "exitCode": 0, "inputTokens": 7 }),
+            ),
+        ];
+        let refs: Vec<&ProofEvent> = events.iter().collect();
+        let records = build_session("s1", &refs, "0.99.3").unwrap();
+        let mut body = String::new();
+        for r in &records {
+            body.push_str(&serde_json::to_string(r).unwrap());
+            body.push('\n');
+        }
+        assert!(!body.contains(token), "the token left the machine");
+        assert!(!body.contains("abc.def-123456"));
+        assert!(!body.contains("ana"), "the account name left the machine");
+        assert_eq!(records[0]["action_detail"]["redacted"], true);
+        assert_eq!(records[1]["action_detail"]["redacted"], true);
+        assert_eq!(records[2]["action_detail"]["redacted"], true);
+        // A clean record is copied as it was and says nothing.
+        assert!(records[3]["action_detail"].get("redacted").is_none());
+        assert_eq!(records[3]["action_detail"]["inputTokens"], 7);
+        // The ledger line it came from is still named.
+        assert_eq!(records[1]["action_detail"]["testigo_hash"], events[1].hash);
+
+        let dir = std::env::temp_dir().join(format!(
+            "ac-aat-redact-{}-{}",
+            std::process::id(),
+            records[0]["record_id"].as_str().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.jsonl");
+        fs::write(&path, &body).unwrap();
+        let report = verify_file(&path).unwrap();
+        assert!(report.ok, "{:?}", report.problems);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
