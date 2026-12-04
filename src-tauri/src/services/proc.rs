@@ -73,9 +73,18 @@ pub fn descends_from(pid: u32, ancestor: u32, parent_of: &dyn Fn(u32) -> Option<
 }
 
 /// `Command::new(program)` that never flashes a console window on Windows.
+///
+/// For `git` it also turns `core.fsmonitor` off for the call. That key is
+/// read from the repository's own `.git/config` and names a program git runs
+/// whenever it refreshes the index, which `git status` does the moment a
+/// project opens, before anyone was asked to trust the folder. It is a
+/// speed-up only, so every git call the console makes goes without it.
 pub fn command<S: AsRef<OsStr>>(program: S) -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
+    let is_git = program.as_ref() == OsStr::new("git");
     let mut cmd = Command::new(program);
+    if is_git {
+        cmd.args(["-c", "core.fsmonitor=false"]);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
