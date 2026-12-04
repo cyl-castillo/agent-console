@@ -45,8 +45,16 @@ pub fn term_spawn(
     }
     // Inject Vault entries (project overrides global) so the agent can use
     // `$KEY` in shell commands without ever seeing the value in its context.
+    // The project's own entries only once the folder is trusted as it is
+    // now: the file ships with the repository and this shell starts before
+    // the trust question is answered.
     let project_root = state.inner.lock().project.as_ref().map(|p| p.root.clone());
-    if let Ok(vault_env) = crate::services::vault_service::env_for_spawn(project_root.as_deref()) {
+    let project_trusted = project_root
+        .as_deref()
+        .is_some_and(|root| crate::services::trust_service::launch_permit(root).is_ok());
+    if let Ok(vault_env) =
+        crate::services::vault_service::env_for_spawn(project_root.as_deref(), project_trusted)
+    {
         for (k, v) in vault_env {
             extra.push((k, v));
         }
