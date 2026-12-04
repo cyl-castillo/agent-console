@@ -3716,15 +3716,50 @@ fn reattach_room_worktree_at(
         .current_dir(repo)
         .output();
     if wt.exists() {
-        let _ = proc::command("git")
-            .args(["worktree", "remove", "--force", &wt.to_string_lossy()])
-            .current_dir(repo)
-            .output();
-        let _ = fs::remove_dir_all(wt);
+        // A checkout that left the room branch (an agent switched branch or
+        // detached HEAD) can hold what no commit on `room/<id>` has: edits of
+        // a turn cut short, or commits only its HEAD reaches. Those are not
+        // repeatable, so the folder stays and the room reopens read-only.
+        if wt.join(".git").exists() {
+            if strayed_checkout_holds_work(wt) {
+                return readonly;
+            }
+            // Clean and nothing only it reaches: git removes it (no
+            // `--force`; if git still refuses, the folder is kept).
+            let removed = proc::command("git")
+                .args(["worktree", "remove", &wt.to_string_lossy()])
+                .current_dir(repo)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !removed && wt.exists() {
+                return readonly;
+            }
+        } else {
+            // Not a checkout at all: a leftover in our own namespace.
+            let _ = fs::remove_dir_all(wt);
+        }
     }
     match add_existing_worktree(repo, wt, &branch) {
         Ok(()) => live(wt),
         Err(_) => readonly,
+    }
+}
+
+/// Would removing this checkout, which is not on its room branch, lose
+/// anything? Yes when it has uncommitted work (an unreadable status counts),
+/// or when HEAD is detached on a commit no branch holds.
+fn strayed_checkout_holds_work(wt: &Path) -> bool {
+    if crate::services::worktree_service::has_uncommitted_work(wt) {
+        return true;
+    }
+    // On a branch: the branch keeps its commits when the checkout goes.
+    if git_ok(wt, &["symbolic-ref", "--quiet", "HEAD"]) {
+        return false;
+    }
+    match git_line(wt, &["branch", "--contains", "HEAD", "--format=%(refname)"]) {
+        // The detached HEAD lists itself, not as a ref.
+        Some(holders) => !holders.lines().any(|l| l.trim().starts_with("refs/")),
+        None => true,
     }
 }
 
@@ -5091,6 +5126,27 @@ mod tests {
             "a turn cut short",
             "an uncommitted edit survives a reopen"
         );
+
+        // An agent left the room branch (a new branch, then a detached
+        // HEAD) with work no commit on `room/<id>` holds. Reopening must not
+        // clear the folder to mount a fresh checkout: it stays, read-only.
+        git(&["checkout", "-q", "-b", &format!("strayed-{nanos}")], &wt);
+        let (_, strayed, _, strayed_tools) = reattach(&id, true, &wt);
+        assert!(strayed.is_none(), "off its branch: not remounted");
+        assert!(matches!(strayed_tools, ToolPolicy::ReadOnly));
+        assert_eq!(
+            fs::read_to_string(wt.join("half.txt")).unwrap(),
+            "a turn cut short",
+            "the uncommitted edit of a strayed checkout survives a reopen"
+        );
+        git(&["checkout", "-q", "--detach"], &wt);
+        let (_, detached, _, _) = reattach(&id, true, &wt);
+        assert!(detached.is_none());
+        assert!(wt.join("half.txt").exists(), "detached and dirty: kept");
+        // Back on the room branch it is a live checkout again.
+        git(&["checkout", "-q", &branch], &wt);
+        let (_, back, _, _) = reattach(&id, true, &wt);
+        assert_eq!(back.as_deref(), Some(wt.as_path()));
 
         // Deleting the room does not take that edit with it either: the
         // checkout is only removed once it is clean.
