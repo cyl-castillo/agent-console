@@ -321,6 +321,33 @@ export const SessionsTwoPrs = scenario({
     },
   },
 });
+/// U6b: the worktree session's pull request was merged — putting it away
+/// is offered on its bar.
+export const SessionsPrMerged = scenario({
+  destination: "sessions",
+  fixtures: {
+    pr_checkouts: {
+      gh: "ok",
+      checkouts: [
+        { path: ROOT, branch: "main" },
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          merged: {
+            number: 52,
+            url: "https://github.com/demo/demo-playground/pull/52",
+            title: "Retry path regression",
+            mergedAt: "2026-12-04T02:24:10Z",
+          },
+        },
+      ],
+    },
+  },
+  after: async () => {
+    useTerminalsStore.getState().setActive("sess-retry");
+    await sleep(200);
+  },
+});
 /// U6a: a pushed branch with no pull request yet — it can be created here.
 export const SessionsChangesNoPr = scenario({
   destination: "sessions",

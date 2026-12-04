@@ -17,6 +17,8 @@ export function ciLabel(ci: string): string {
       return "CI red";
     case "pending":
       return "CI running";
+    case "merged":
+      return "merged";
     default:
       return "no CI";
   }
@@ -127,7 +129,8 @@ export function prTermIds(ov: PrOverview | null): Set<string> {
 /// U6b: the pull request a session's row shows — its own.
 ///
 /// A session in a worktree has a branch of its own: its pull request is the
-/// open one of that branch, whichever session is on stage.
+/// open one of that branch, whichever session is on stage — or, with none
+/// open, the merged one its work went in with (`ci: "merged"`).
 ///
 /// A session in the project's own checkout shares its branch with the
 /// others there, so it shows a pull request only when the ledger ties one
@@ -144,8 +147,11 @@ export function sessionPr(
   evidence: Readonly<Record<number, readonly string[]>> = {},
 ): { number: number; ci: string } | undefined {
   if (session.worktree?.path) {
-    const own = checkouts.find((c) => samePath(c.path, session.worktree!.path))?.pr;
-    return own ? { number: own.number, ci: own.ci } : undefined;
+    const own = checkouts.find((c) => samePath(c.path, session.worktree!.path));
+    if (own?.pr) return { number: own.pr.number, ci: own.pr.ci };
+    // No open one: the one its work went in with, if the worktree still
+    // stands on the merged commit.
+    return own?.merged ? { number: own.merged.number, ci: "merged" } : undefined;
   }
   const mine = (number: number) =>
     (evidence[number] ?? []).includes(session.id) ||

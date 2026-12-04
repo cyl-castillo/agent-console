@@ -626,6 +626,16 @@ export interface CheckoutPr {
   /// Empty on a detached HEAD.
   branch: string;
   pr?: BranchPr;
+  /// The branch's pull request was merged and the checkout still stands on
+  /// the merged commit (worktrees only, and only with no open pull request).
+  merged?: MergedPr;
+}
+
+export interface MergedPr {
+  number: number;
+  url: string;
+  title: string;
+  mergedAt: string;
 }
 
 export interface CheckoutPrs {
