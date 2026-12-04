@@ -25,6 +25,7 @@ export const WORKBENCH_TABS = [
   "proof",
   "watch",
   "assistant",
+  "worktrees",
 ] as const;
 
 export type WorkbenchTab = (typeof WORKBENCH_TABS)[number];
@@ -50,6 +51,8 @@ export const WORKBENCH_GROUPS = [
   { key: "coach", tabs: ["skills", "advisor", "learning"] },
   { key: "room", tabs: ["roundtable", "jobs"] },
   { key: "schedule", tabs: ["schedule"] },
+  // U6b: every worktree of the project, with its two exits.
+  { key: "worktrees", tabs: ["worktrees"] },
   // Experimental and off until the user switches it on (see modules.ts).
   { key: "watch", tabs: ["watch"] },
   { key: "assistant", tabs: ["assistant"] },

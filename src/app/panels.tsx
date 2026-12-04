@@ -19,6 +19,7 @@ import { TeamsPanel } from "../components/TeamsPanel";
 import { TurnsPanel } from "../components/TurnsPanel";
 import { VaultPanel } from "../components/VaultPanel";
 import { WatchPanel } from "../components/WatchPanel";
+import { WorktreesPanel } from "../components/WorktreesPanel";
 import type { WorkbenchTab } from "../lib/workbenchTabs";
 
 /// The one place that maps a workbench tab id to its panel component; both
@@ -65,6 +66,8 @@ export function WorkbenchPanel({ tab }: { tab: WorkbenchTab }) {
       return <FeedbackPanel />;
     case "watch":
       return <WatchPanel />;
+    case "worktrees":
+      return <WorktreesPanel />;
     case "assistant":
       return <AssistantPanel />;
   }

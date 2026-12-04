@@ -50,6 +50,11 @@ const META: Record<
     tier: "standard",
     description: "Agent jobs on a clock (suggest-only)",
   },
+  worktrees: {
+    label: "Worktrees",
+    tier: "standard",
+    description: "Every worktree of the project: whose it is, its pull request, merge or discard",
+  },
   watch: {
     label: "Watch",
     tier: "labs",

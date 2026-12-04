@@ -1950,3 +1950,45 @@ test("U6a: Create PR is offered or not for the branch on stage, not for the one 
   await openV2(page, "app-v2--sessions-changes-with-pr");
   await expect(page.getByTestId("create-pr-open")).toBeDisabled();
 });
+
+test("U6b: the worktrees view lists every worktree and removes one only after its own confirmation", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--panel-worktrees");
+  const panel = page.getByTestId("worktrees-panel");
+  await expect(panel.getByRole("listitem")).toHaveCount(3);
+  // The session's worktree: its session and its branch's pull request.
+  const retry = page.getByTestId("worktree-ac/retry-path");
+  await expect(retry.getByTestId("worktree-pr")).toHaveText("#52 · CI green");
+  await expect(retry.getByRole("button", { name: "Open session" })).toBeVisible();
+  // One the console did not make: listed, with no exit offered.
+  const foreign = page.getByTestId("worktree-fanout/fo-demo-1/p1");
+  await expect(foreign.getByRole("button")).toHaveCount(0);
+  // One left with no session: discarding it says what would be lost, and
+  // nothing is removed until the button in the dialog is pressed.
+  const orphan = page.getByTestId("worktree-agent/flaky-login");
+  await expect(orphan.getByText("no session")).toBeVisible();
+  await orphan.getByRole("button", { name: "Discard…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Discard session worktree" });
+  await expect(dialog.getByText("3 uncommitted files will be lost")).toBeVisible();
+  const discards = () =>
+    page.evaluate(() =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog
+        .filter((e) => e.cmd === "worktree_discard")
+        .map((e) => e.args),
+    );
+  expect(await discards()).toEqual([]);
+  await dialog.getByRole("button", { name: "Discard worktree + branch" }).click();
+  await expect(dialog).toBeHidden();
+  expect(await discards()).toEqual([
+    {
+      path: "/home/demo/.cache/agent-console/worktrees/demo-playground-1a2b3c4d/flaky-login",
+      branch: "agent/flaky-login",
+      deleteBranch: true,
+    },
+  ]);
+});

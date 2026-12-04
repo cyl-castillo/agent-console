@@ -148,6 +148,22 @@ export interface WorktreeStatusInfo {
   behind: number;
 }
 
+/// U6b: one linked worktree in the worktrees view (`worktree_overview`).
+export interface WorktreeRow extends WorktreeStatusInfo {
+  path: string;
+  branch: string;
+  /// Made by a session of this console; only these can be merged or removed.
+  managed: boolean;
+  /// Why its numbers could not be read (they are zero then).
+  error?: string;
+}
+
+export interface WorktreeOverview {
+  /// The branch the project's checkout is on; empty on a detached HEAD.
+  baseBranch: string;
+  worktrees: WorktreeRow[];
+}
+
 export interface MergeOutcome {
   merged: boolean;
   mergeCommit: string | null;

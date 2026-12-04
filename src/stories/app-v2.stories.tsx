@@ -449,6 +449,64 @@ export const PanelWatch = scenario({
     await useWatchStore.getState().openAlert("goal-1", "alert-1");
   },
 });
+/// U6b: every worktree of the project — a session's own with its pull
+/// request, one left with no session, and one the console did not make.
+export const PanelWorktrees = scenario({
+  destination: "work",
+  fixtures: {
+    worktree_overview: {
+      baseBranch: "main",
+      worktrees: [
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          managed: true,
+          dirtyFiles: 0,
+          ahead: 2,
+          behind: 0,
+        },
+        {
+          path: "/home/demo/.cache/agent-console/worktrees/demo-playground-1a2b3c4d/flaky-login",
+          branch: "agent/flaky-login",
+          managed: true,
+          dirtyFiles: 3,
+          ahead: 1,
+          behind: 4,
+        },
+        {
+          path: "/tmp/agent-console-fanouts/fo-demo-1/p1",
+          branch: "fanout/fo-demo-1/p1",
+          managed: false,
+          dirtyFiles: 0,
+          ahead: 0,
+          behind: 0,
+        },
+      ],
+    },
+    pr_checkouts: {
+      gh: "ok",
+      checkouts: [
+        { path: ROOT, branch: "main" },
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          pr: {
+            number: 52,
+            url: "https://github.com/demo/demo-playground/pull/52",
+            title: "Retry path regression",
+            isDraft: false,
+            headSha: "5e1f9d2c",
+            ci: "green",
+          },
+        },
+      ],
+    },
+  },
+  after: async () => {
+    useWorkbenchStore.getState().setTab("worktrees");
+    await sleep(200);
+  },
+});
 /// The assistant is an experimental module (born off): the story switches it
 /// on and asks once, so a real exchange is on the visual and a11y contract.
 export const PanelAssistant = scenario({

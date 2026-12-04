@@ -367,6 +367,75 @@ pub fn list(repo: &Path) -> AppResult<Vec<WorktreeEntry>> {
     Ok(entries)
 }
 
+/// One linked worktree as the worktrees view shows it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRow {
+    pub path: String,
+    pub branch: String,
+    /// Created by a session of this console (it lives under the console's
+    /// own worktree folder). Anything else — a room, a fan-out, one made by
+    /// hand — is listed and never offered for merge or removal here.
+    pub managed: bool,
+    pub dirty_files: usize,
+    pub ahead: usize,
+    pub behind: usize,
+    /// Why the numbers above could not be read (a checkout whose folder is
+    /// gone, for one). They are zero then, and the view says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeOverview {
+    /// The branch the main checkout is on: what ahead/behind is counted
+    /// against. Empty on a detached HEAD (nothing is counted then).
+    pub base_branch: String,
+    pub worktrees: Vec<WorktreeRow>,
+}
+
+/// Every linked worktree of the repo with where it stands. Read-only.
+/// `managed_root` is the folder the console creates session worktrees in.
+pub fn overview(repo: &Path, managed_root: &Path) -> AppResult<WorktreeOverview> {
+    let base_branch = current_branch(repo).unwrap_or_default();
+    let managed_root = managed_root
+        .canonicalize()
+        .unwrap_or_else(|_| managed_root.to_path_buf());
+    let worktrees = list(repo)?
+        .into_iter()
+        .map(|e| {
+            let path = PathBuf::from(&e.path);
+            let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let managed = canon.starts_with(&managed_root);
+            let read = if base_branch.is_empty() {
+                Err(AppError::InvalidArgument(
+                    "the main checkout is on a detached HEAD".into(),
+                ))
+            } else {
+                status(repo, &path, &e.branch, &base_branch)
+            };
+            let (st, error) = match read {
+                Ok(st) => (Some(st), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
+            WorktreeRow {
+                path: e.path,
+                branch: e.branch,
+                managed,
+                dirty_files: st.as_ref().map_or(0, |s| s.dirty_files),
+                ahead: st.as_ref().map_or(0, |s| s.ahead),
+                behind: st.as_ref().map_or(0, |s| s.behind),
+                error,
+            }
+        })
+        .collect();
+    Ok(WorktreeOverview {
+        base_branch,
+        worktrees,
+    })
+}
+
 fn assert_registered(repo: &Path, worktree: &Path) -> AppResult<()> {
     let wt = worktree
         .canonicalize()
@@ -636,6 +705,45 @@ mod tests {
         assert_eq!(entries[0].branch, "agent/s1");
 
         cleanup(&[&dest, &repo]);
+    }
+
+    #[test]
+    fn the_overview_lists_every_worktree_and_marks_the_ones_a_session_made() {
+        let repo = init_repo("overview");
+        let managed_root = repo.parent().unwrap().join(format!(
+            "{}-managed",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(&managed_root).unwrap();
+        let mine = managed_root.join("s1");
+        let other = wt_dest(&repo, "byhand");
+        let gone = wt_dest(&repo, "gone");
+        create(&repo, &mine, "agent/s1", None).unwrap();
+        create(&repo, &other, "byhand", None).unwrap();
+        create(&repo, &gone, "gone", None).unwrap();
+
+        fs::write(mine.join("a.txt"), "edited").unwrap();
+        assert!(commit_all(&mine, "work").unwrap());
+        fs::write(mine.join("new.txt"), "x").unwrap();
+        // Its folder disappears behind git's back: still registered.
+        fs::remove_dir_all(&gone).unwrap();
+
+        let ov = overview(&repo, &managed_root).unwrap();
+        assert_eq!(ov.base_branch, "main");
+        assert_eq!(ov.worktrees.len(), 3);
+        let row = |b: &str| ov.worktrees.iter().find(|w| w.branch == b).unwrap();
+        let s1 = row("agent/s1");
+        assert!(s1.managed);
+        assert_eq!((s1.dirty_files, s1.ahead, s1.behind), (1, 1, 0));
+        assert!(s1.error.is_none());
+        assert!(!row("byhand").managed, "outside the console's folder");
+        assert!(
+            row("gone").error.is_some(),
+            "an unreadable checkout says so"
+        );
+        assert_eq!(row("gone").dirty_files, 0);
+
+        cleanup(&[&managed_root, &other, &repo]);
     }
 
     #[test]

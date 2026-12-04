@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AgentKind } from "../agents/profiles";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
+  WorktreeOverview,
   AssistantLogSummary,
   AssistantProposalSet,
   AssistantReply,
@@ -285,6 +286,7 @@ export const ipc = {
       branch: wt.branch,
       deleteBranch,
     }),
+  worktreeOverview: () => invoke<WorktreeOverview>("worktree_overview"),
   worktreeSetupGet: () => invoke<WorktreeSetupConfig>("worktree_setup_get"),
   worktreeSetupSet: (config: WorktreeSetupConfig) => invoke<void>("worktree_setup_set", { config }),
   // Aim git/snapshot commands + the change watcher at the active session's
