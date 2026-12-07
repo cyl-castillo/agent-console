@@ -711,6 +711,7 @@ mod tests {
             job: None,
             origin_room_id: None,
             base_branch: None,
+            max_agents: 0,
         };
         let r = scrub_room(room);
         assert!(r.resume.is_empty(), "engine resume refs must not travel");
@@ -943,6 +944,7 @@ mod tests {
             job: None,
             origin_room_id: None,
             base_branch: None,
+            max_agents: 0,
         };
         state.roundtable.rooms().save_room(&room, &src).unwrap();
 

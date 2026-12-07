@@ -163,6 +163,11 @@ pub struct RoundtableConfig {
     /// and reviews, then waits for the human to land; `Auto` lands by itself.
     #[serde(default)]
     pub closure: Closure,
+    /// Job mode: how many participants the room may hold once the organizer
+    /// adds agents with `spawn_agent`. The human sets it; 0 (the default)
+    /// keeps the team exactly as configured.
+    #[serde(default)]
+    pub max_agents: u32,
 }
 
 fn default_max_corrections() -> u32 {
@@ -241,6 +246,7 @@ pub fn started_payload(room_id: &str, config: &RoundtableConfig) -> serde_json::
         "closure": config.closure,
         "maxTurns": config.max_turns,
         "tokenBudget": config.token_budget,
+        "maxAgents": config.max_agents,
         "originRoomId": config.origin_room_id,
         "participants": config.participants.iter().map(|p| serde_json::json!({
             "id": p.id, "name": p.name, "engine": p.engine,
@@ -481,7 +487,10 @@ struct RunControl {
     resume: Mutex<HashMap<String, String>>,
     /// Per-participant transcript index already folded into its prompt.
     last_seen: Mutex<HashMap<String, usize>>,
-    participants: Vec<Participant>,
+    /// The team. Grows only through `spawn_agent`, never past `max_agents`.
+    participants: Mutex<Vec<Participant>>,
+    /// The human's ceiling on the team's size; 0 = the team is fixed.
+    max_agents: u32,
     problem: String,
     /// The open project root. Agents read it (conversation rooms) and it's the
     /// base a working room's worktree branches off.
@@ -529,6 +538,11 @@ impl RunControl {
     /// Snapshot the live room into its on-disk form. Each inner `Mutex` is held
     /// only long enough to clone, so the caller can write to disk without holding
     /// any of this room's locks (and never serializes while a turn is mutating).
+    /// The team as it stands now.
+    fn roster(&self) -> Vec<Participant> {
+        self.participants.lock().clone()
+    }
+
     fn snapshot(&self, id: &str) -> PersistedRoom {
         let transcript = self.transcript.lock().clone();
         let resume = self.resume.lock().clone();
@@ -537,7 +551,8 @@ impl RunControl {
             version: ROOM_SCHEMA_VERSION,
             id: id.to_string(),
             problem: self.problem.clone(),
-            participants: self.participants.clone(),
+            participants: self.participants.lock().clone(),
+            max_agents: self.max_agents,
             transcript,
             resume,
             last_seen,
@@ -621,6 +636,9 @@ pub struct PersistedRoom {
     /// Working room: the base branch its worktree branched off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+    /// The human's ceiling on the team's size (`spawn_agent`); 0 = fixed team.
+    #[serde(default)]
+    pub max_agents: u32,
 }
 
 /// Lightweight sidebar entry — everything the room list shows without paying to
@@ -1003,6 +1021,11 @@ impl RoundtableService {
             config.job_mode,
             config.review_required,
         )?;
+        if config.max_agents > MAX_ROOM_AGENTS {
+            return Err(AppError::InvalidArgument(format!(
+                "a room holds at most {MAX_ROOM_AGENTS} agents"
+            )));
+        }
 
         // Stable room id: a millis timestamp (survives restarts and sorts the
         // sidebar chronologically) plus a uuid suffix for collision-freedom. The
@@ -1085,7 +1108,8 @@ impl RoundtableService {
             transcript: Mutex::new(Vec::new()),
             resume: Mutex::new(HashMap::new()),
             last_seen: Mutex::new(HashMap::new()),
-            participants: config.participants,
+            max_agents: config.max_agents,
+            participants: Mutex::new(config.participants),
             problem: config.problem,
             repo,
             workspace,
@@ -1235,7 +1259,8 @@ impl RoundtableService {
             transcript: Mutex::new(room.transcript),
             resume: Mutex::new(room.resume),
             last_seen: Mutex::new(room.last_seen),
-            participants: room.participants,
+            max_agents: room.max_agents,
+            participants: Mutex::new(room.participants),
             problem: room.problem,
             // Working room reattached above (or degraded to read-only): a reopened
             // room can now Sync + edit again when its branch remounts; Share works
@@ -1567,7 +1592,6 @@ enum DriveEnd {
 /// a token budget, or a stop. All state lives in `control`, so the loop can exit
 /// at the target and a later `continue_run` resumes exactly where it left off.
 async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
-    let n = control.participants.len();
     let mut total_tokens = control.total_tokens.load(Ordering::SeqCst);
     // The connector: the room's team is (re)registered on every driver start —
     // start, restore and continue all come through here — so the MCP server
@@ -1577,7 +1601,7 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
         let state = app.state::<AppState>();
         if let Err(e) = state
             .connector
-            .register_team(&project, team_for(&id, &control.participants))
+            .register_team(&project, team_for(&id, &control.roster()))
         {
             tracing::warn!("roundtable: connector team for {id} not registered: {e}");
         }
@@ -1607,6 +1631,9 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
     );
 
     let end = loop {
+        // Read each round: the organizer may have added an agent meanwhile.
+        let roster = control.roster();
+        let n = roster.len();
         let turn = control.turn_no.load(Ordering::SeqCst) + 1;
         if turn > control.target_turns.load(Ordering::SeqCst) {
             break DriveEnd::Awaiting;
@@ -1712,9 +1739,9 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
                                             "delegated" | "kickoff" | "correction" | "conflicts"
                                         )
                                     })
-                                    .filter_map(|m| by_id(&control.participants, &m.author_id))
+                                    .filter_map(|m| by_id(&roster, &m.author_id))
                                     .find(can_implement)
-                                    .or_else(|| organizer_of(&control.participants))
+                                    .or_else(|| organizer_of(&roster))
                                     .map(|p| p.id);
                                 let Some(implementer) = implementer else {
                                     *job.landing.lock() = Some(state.clone());
@@ -1755,14 +1782,7 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
                     }
                 }
                 if !matches!(plan, TurnPlan::ResolveConflicts { .. }) {
-                    match settle_job(
-                        job,
-                        &revision,
-                        &control.participants,
-                        &reviews,
-                        &tasks,
-                        &transcript,
-                    ) {
+                    match settle_job(job, &revision, &roster, &reviews, &tasks, &transcript) {
                         Settle::Done if lands => {
                             // Finalize: land now (auto / confirmed) or wait for the human.
                             let project_lock = landing::lock(&project);
@@ -1897,16 +1917,14 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
             *job.phase.lock() = phase.to_string();
         }
 
-        let round_robin = control.participants[((turn - 1) as usize) % n].clone();
+        let round_robin = roster[((turn - 1) as usize) % n].clone();
         let participant = match &plan {
-            TurnPlan::Answer(q) => by_id(&control.participants, &q.sender),
-            TurnPlan::Return(t) => by_id(&control.participants, &t.sender),
-            TurnPlan::Delegated(t) => by_id(&control.participants, &t.recipient),
-            TurnPlan::Kickoff => organizer_of(&control.participants),
-            TurnPlan::Review { reviewer, .. } => by_id(&control.participants, reviewer),
-            TurnPlan::ResolveConflicts { implementer, .. } => {
-                by_id(&control.participants, implementer)
-            }
+            TurnPlan::Answer(q) => by_id(&roster, &q.sender),
+            TurnPlan::Return(t) => by_id(&roster, &t.sender),
+            TurnPlan::Delegated(t) => by_id(&roster, &t.recipient),
+            TurnPlan::Kickoff => organizer_of(&roster),
+            TurnPlan::Review { reviewer, .. } => by_id(&roster, reviewer),
+            TurnPlan::ResolveConflicts { implementer, .. } => by_id(&roster, implementer),
             TurnPlan::RoundRobin => None,
         }
         .unwrap_or(round_robin);
@@ -1927,13 +1945,14 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
         let target = control.target_turns.load(Ordering::SeqCst);
         let brief = bridge.as_ref().map(|_| ConnectorBrief {
             me: &participant,
-            team: &control.participants,
+            team: &roster,
+            max_agents: control.max_agents,
         });
-        let mandate = plan.mandate(&control.participants);
+        let mandate = plan.mandate(&roster);
         let prompt = build_room_prompt(
             &control.problem,
             &participant,
-            &control.participants,
+            &roster,
             &delta,
             turn,
             target,
@@ -2326,7 +2345,7 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
         }
         DriveEnd::WaitingUser(q) => {
             if !control.driving.load(Ordering::SeqCst) {
-                let asker = by_id(&control.participants, &q.sender)
+                let asker = by_id(&control.roster(), &q.sender)
                     .map(|p| p.name)
                     .unwrap_or_else(|| q.sender.clone());
                 emit_status(
@@ -2463,6 +2482,173 @@ fn validate_job_config(
         }
     }
     Ok(())
+}
+
+/// The most participants a room may ever hold, whatever ceiling is asked for.
+pub const MAX_ROOM_AGENTS: u32 = 8;
+/// Roles the organizer may give an agent it adds. Never a second organizer.
+const SPAWN_ROLES: &[&str] = &["implementer", "reviewer", "planner", "consultant"];
+/// Longest display name of an agent the organizer names.
+const SPAWN_NAME_MAX: usize = 24;
+
+/// A display name from a model's words: letters, digits, space, `-` and `_`
+/// only, cut short. It is shown and stored, never run.
+fn spawn_name(raw: &str) -> String {
+    let kept: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .collect();
+    kept.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(SPAWN_NAME_MAX)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The participant `spawn_agent` would add, or why it may not. Pure: the
+/// rules live here so they are tested without a live room.
+///
+/// - only in a job, only the organizer, only up to the human's `max_agents`;
+/// - the role comes from a closed list;
+/// - engine and model are copied from a participant the human configured
+///   (`like`, default the organizer): a model never names a model or a binary;
+/// - the team must still pass `validate_job_config` (a reviewer is never the
+///   same identity as a producer).
+fn plan_spawn(
+    roster: &[Participant],
+    max_agents: u32,
+    job: Option<bool>,
+    caller: &str,
+    args: &serde_json::Value,
+) -> Result<Participant, String> {
+    let Some(review_required) = job else {
+        return Err("spawn_agent is only available in a job".into());
+    };
+    let Some(me) = roster.iter().find(|p| p.id == caller) else {
+        return Err("The AI does not participate in this job".into());
+    };
+    if !connector_roles(me).iter().any(|r| r == "organizer") {
+        return Err("Only the organizer may add an agent".into());
+    }
+    if max_agents == 0 {
+        return Err("This job has a fixed team: the user did not allow new agents. Delegate to an existing participant, or use ask_user if the work needs one more.".into());
+    }
+    if roster.len() >= max_agents as usize {
+        return Err(format!(
+            "Agent limit reached ({} of {max_agents}). Delegate to an existing participant, or use ask_user to tell the user why one more is needed.",
+            roster.len()
+        ));
+    }
+    if !args.is_object() {
+        return Err("Invalid arguments".into());
+    }
+    let text = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
+    let role = text("role").unwrap_or("");
+    if !SPAWN_ROLES.contains(&role) {
+        return Err(format!(
+            "Invalid role: use one of {}",
+            SPAWN_ROLES.join(", ")
+        ));
+    }
+    let model_of = match text("like") {
+        None | Some("") => me,
+        Some(id) => roster.iter().find(|p| p.id == id).ok_or_else(|| {
+            "Unknown participant in `like`: use an ID returned by list_participants".to_string()
+        })?,
+    };
+    let next = roster
+        .iter()
+        .filter_map(|p| p.id.strip_prefix('p')?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let wanted = spawn_name(text("name").unwrap_or(""));
+    let base = if wanted.is_empty() {
+        let mut c = role.chars();
+        c.next()
+            .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+            .unwrap_or_default()
+    } else {
+        wanted
+    };
+    let name = if roster.iter().any(|p| p.name.eq_ignore_ascii_case(&base)) {
+        format!("{base} {next}")
+    } else {
+        base
+    };
+    let agent = Participant {
+        id: format!("p{next}"),
+        name,
+        engine: model_of.engine,
+        model: model_of.model.clone(),
+        role: String::new(),
+        roles: vec![role.to_string()],
+    };
+    let mut grown = roster.to_vec();
+    grown.push(agent.clone());
+    validate_job_config(&grown, true, review_required).map_err(|e| e.to_string())?;
+    Ok(agent)
+}
+
+/// Emitted over `roundtable://roster` when the organizer adds an agent.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RosterChanged {
+    id: String,
+    participants: Vec<Participant>,
+}
+
+impl RoundtableService {
+    /// `spawn_agent`: the organizer of a live job adds one agent to its team,
+    /// inside the ceiling the human set when opening the room. Returns the
+    /// new participant and the team's size; the caller witnesses it.
+    pub fn spawn_agent(
+        &self,
+        app: &AppHandle,
+        project: &str,
+        id: &str,
+        caller: &str,
+        args: &serde_json::Value,
+    ) -> Result<(Participant, usize, u32), String> {
+        let control = self
+            .runs
+            .lock()
+            .get(id)
+            .cloned()
+            .filter(|c| c.repo.display().to_string() == project)
+            .ok_or_else(|| "Unknown job".to_string())?;
+        let job = control.job.as_ref().map(|j| j.review_required);
+        // One lock for check and insert: two calls cannot both take the last seat.
+        let (agent, size, roster) = {
+            let mut team = control.participants.lock();
+            let agent = plan_spawn(&team, control.max_agents, job, caller, args)?;
+            team.push(agent.clone());
+            (agent, team.len(), team.clone())
+        };
+        let state = app.state::<AppState>();
+        if let Err(e) = state
+            .connector
+            .register_team(project, team_for(id, &roster))
+        {
+            // The connector would refuse a delegation to an id it does not
+            // know: take the agent back rather than leave it half-added.
+            control.participants.lock().retain(|p| p.id != agent.id);
+            return Err(format!("Connector unavailable: {e}"));
+        }
+        autosave(&control, id);
+        let _ = app.emit(
+            "roundtable://roster",
+            RosterChanged {
+                id: id.to_string(),
+                participants: roster,
+            },
+        );
+        emit_jobs_changed(app, project);
+        Ok((agent, size, control.max_agents))
+    }
 }
 
 /// Permissions for one turn (port of the `readonly` rule): a working room's
@@ -2722,6 +2908,8 @@ impl TurnPlan {
 struct ConnectorBrief<'a> {
     me: &'a Participant,
     team: &'a [Participant],
+    /// The human's ceiling on the team's size; 0 = the team is fixed.
+    max_agents: u32,
 }
 
 impl ConnectorBrief<'_> {
@@ -2742,12 +2930,23 @@ impl ConnectorBrief<'_> {
         } else {
             ""
         };
+        let spawn = if self.max_agents as usize > self.team.len()
+            && connector_roles(self.me).iter().any(|r| r == "organizer")
+        {
+            format!(
+                "\n- The user lets this job grow to {max} participants (now {now}). When the work needs a role nobody holds, or a second pair of hands, call `spawn_agent` (role = implementer | reviewer | planner | consultant, optional name, optional `like` = the id of a participant whose engine and model to copy), then delegate to the id it returns. Add only what the work needs.",
+                max = self.max_agents,
+                now = self.team.len(),
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"
 Connector (MCP server `agent_console`, tools `list_participants`, `delegate_task`, `task_status`, `ask_user`, `submit_review`):
 - Your participant id is `{me}`; your roles: {my_roles}. Team: {team}.
 - Work in a role you do not hold goes to a member who holds it: call `delegate_task` (recipient = that id, instructions, a stable request_key) and END your turn — the result comes back to you in a later turn. Reuse a request_key only to repeat an identical request.
-- When you need the human to decide, call `ask_user` (question, optional `options` list) and end the turn; the room waits for their answer.{reviewer}
+- When you need the human to decide, call `ask_user` (question, optional `options` list) and end the turn; the room waits for their answer.{reviewer}{spawn}
 "#,
             me = self.me.id,
         )
@@ -2814,7 +3013,7 @@ impl RoundtableService {
         let (repo, participants, allow_edits, job, max_turns, token_budget) = match live {
             Some(c) => (
                 c.repo.clone(),
-                c.participants.clone(),
+                c.roster(),
                 c.allow_edits,
                 c.job
                     .as_ref()
@@ -2881,6 +3080,9 @@ impl RoundtableService {
             max_corrections,
             origin_room_id: Some(source_id.to_string()),
             closure,
+            // A follow-up keeps the team its parent ended with and may not
+            // grow it: the ceiling was the human's word for that room only.
+            max_agents: 0,
         };
         let new_id = self.start(app.clone(), repo, config)?;
         app.state::<AppState>()
@@ -4558,9 +4760,127 @@ mod tests {
         assert_eq!(p["jobMode"], true);
         assert_eq!(p["maxTurns"], 12);
         assert_eq!(p["tokenBudget"], 500000);
+        assert_eq!(p["maxAgents"], 0);
         assert_eq!(p["participants"][1]["engine"], "codex");
         assert_eq!(p["participants"][0]["roles"][0], "organizer");
         assert!(!p["problem"].as_str().unwrap().contains("ghp_0123456789"));
+    }
+
+    #[test]
+    fn spawn_is_the_organizers_inside_the_humans_ceiling() {
+        let org = with_roles("p1", &["organizer"]);
+        let mut imp = with_roles("p2", &["implementer"]);
+        imp.engine = Engine::Codex;
+        imp.model = "medium".into();
+        let team = vec![org, imp];
+        let ask = |role: &str| serde_json::json!({ "role": role });
+
+        // Not a job, a fixed team, a full team: refused, each with its reason.
+        assert!(plan_spawn(&team, 4, None, "p1", &ask("planner"))
+            .unwrap_err()
+            .contains("only available in a job"));
+        assert!(plan_spawn(&team, 0, Some(false), "p1", &ask("planner"))
+            .unwrap_err()
+            .contains("fixed team"));
+        assert!(plan_spawn(&team, 2, Some(false), "p1", &ask("planner"))
+            .unwrap_err()
+            .contains("Agent limit reached (2 of 2)"));
+        // Only the organizer, and only a member.
+        assert!(plan_spawn(&team, 4, Some(false), "p2", &ask("planner"))
+            .unwrap_err()
+            .contains("Only the organizer"));
+        assert!(plan_spawn(&team, 4, Some(false), "p9", &ask("planner")).is_err());
+        // The role is from the closed list: never a second organizer.
+        assert!(plan_spawn(&team, 4, Some(false), "p1", &ask("organizer"))
+            .unwrap_err()
+            .contains("Invalid role"));
+        assert!(plan_spawn(&team, 4, Some(false), "p1", &serde_json::json!({})).is_err());
+
+        // Default: the organizer's own engine and model, the next id, a name
+        // from the role.
+        let a = plan_spawn(&team, 4, Some(false), "p1", &ask("planner")).unwrap();
+        assert_eq!((a.id.as_str(), a.name.as_str()), ("p3", "Planner"));
+        assert_eq!((a.engine, a.model.as_str()), (Engine::Claude, "opus"));
+        assert_eq!(a.roles, vec!["planner".to_string()]);
+
+        // `like` copies another participant's engine and model; an unknown
+        // id is refused. A model string in the arguments is never read.
+        let b = plan_spawn(
+            &team,
+            4,
+            Some(false),
+            "p1",
+            &serde_json::json!({ "role": "implementer", "like": "p2", "model": "x; rm -rf /" }),
+        )
+        .unwrap();
+        assert_eq!((b.engine, b.model.as_str()), (Engine::Codex, "medium"));
+        assert!(plan_spawn(
+            &team,
+            4,
+            Some(false),
+            "p1",
+            &serde_json::json!({ "role": "planner", "like": "p7" })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_spawned_reviewer_is_never_the_producers_identity() {
+        let org = with_roles("p1", &["organizer"]);
+        let mut imp = with_roles("p2", &["implementer"]);
+        imp.engine = Engine::Codex;
+        imp.model = "medium".into();
+        let team = vec![org, imp];
+        // Reviewed job: a reviewer like the implementer would review its own
+        // work; one like the organizer (another engine) may.
+        let same = serde_json::json!({ "role": "reviewer", "like": "p2" });
+        assert!(plan_spawn(&team, 4, Some(true), "p1", &same)
+            .unwrap_err()
+            .contains("would review its own work"));
+        let other = serde_json::json!({ "role": "reviewer", "like": "p1" });
+        assert!(plan_spawn(&team, 4, Some(true), "p1", &other).is_ok());
+    }
+
+    #[test]
+    fn a_spawned_name_is_plain_short_and_unique() {
+        assert_eq!(spawn_name("  Test  writer "), "Test writer");
+        assert_eq!(spawn_name("<img src=x>`rm`"), "img srcxrm");
+        assert_eq!(spawn_name(&"a".repeat(80)).chars().count(), SPAWN_NAME_MAX);
+        let mut org = with_roles("p1", &["organizer"]);
+        org.name = "Planner".into();
+        let team = vec![org, with_roles("p2", &["implementer"])];
+        let a = plan_spawn(
+            &team,
+            4,
+            Some(false),
+            "p1",
+            &serde_json::json!({ "role": "planner", "name": "planner" }),
+        )
+        .unwrap();
+        assert_eq!(a.name, "planner 3");
+    }
+
+    #[test]
+    fn only_an_organizer_with_room_left_is_told_about_spawn_agent() {
+        let org = with_roles("p1", &["organizer"]);
+        let imp = with_roles("p2", &["implementer"]);
+        let all = vec![org.clone(), imp.clone()];
+        let line = |me: &Participant, max_agents: u32| {
+            ConnectorBrief {
+                me,
+                team: &all,
+                max_agents,
+            }
+            .render()
+            .contains("`spawn_agent`")
+        };
+        assert!(line(&org, 4));
+        assert!(
+            !line(&org, 2),
+            "a full team is not offered a tool it cannot use"
+        );
+        assert!(!line(&org, 0));
+        assert!(!line(&imp, 4));
     }
 
     #[test]
@@ -4770,6 +5090,7 @@ mod tests {
         let brief = ConnectorBrief {
             me: &me,
             team: &all,
+            max_agents: 0,
         };
         let plan = TurnPlan::Delegated(task("t1", "p2", "p1", TaskStage::Executing));
         let prompt = build_room_prompt(
@@ -4845,6 +5166,7 @@ mod tests {
             job: None,
             origin_room_id: None,
             base_branch: None,
+            max_agents: 0,
         }
     }
 

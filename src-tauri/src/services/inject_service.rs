@@ -587,10 +587,53 @@ fn serve_mcp(stream: &mut TcpStream, app: &tauri::AppHandle, body: &str) {
                     }
                 }
             }
-            let outcome = app.state::<AppState>().connector.call(&req);
+            let outcome = if req.name == "spawn_agent" {
+                // The organizer grows its team inside the human's ceiling.
+                // The console creates the agent under that policy, so the
+                // line is the console's, and names the policy and who asked.
+                let state = app.state::<AppState>();
+                match state.roundtable.spawn_agent(
+                    app,
+                    &req.project,
+                    &req.job,
+                    &req.caller,
+                    &req.arguments,
+                ) {
+                    Ok((agent, size, max_agents)) => {
+                        let _ = state.testigo.on_room(
+                            &req.project,
+                            now_ms() as i64,
+                            &req.job,
+                            "agent_spawned",
+                            "console",
+                            serde_json::json!({
+                                "roomId": req.job, "requestedBy": req.caller,
+                                "participant": {
+                                    "id": agent.id, "name": agent.name,
+                                    "engine": agent.engine, "model": agent.model,
+                                    "roles": agent.roles,
+                                },
+                                "agents": size,
+                                "policy": { "maxAgents": max_agents, "setBy": "human" },
+                            }),
+                        );
+                        Ok(serde_json::json!({
+                            "id": agent.id, "name": agent.name, "role": agent.roles.first(),
+                            "engine": agent.engine, "model": agent.model,
+                            "agents": size, "max_agents": max_agents,
+                        }))
+                    }
+                    Err(m) => Err(CallError::Tool(m)),
+                }
+            } else {
+                app.state::<AppState>().connector.call(&req)
+            };
             // An agent acting on a room is evidence, refused or not: who,
             // which tool, a short cut of its words. Reads leave no line.
-            if let Some(summary) = crate::services::connector_service::witness_summary(&req) {
+            let refused_or_other = req.name != "spawn_agent" || outcome.is_err();
+            if let Some(summary) = crate::services::connector_service::witness_summary(&req)
+                .filter(|_| refused_or_other)
+            {
                 let mut payload = serde_json::json!({
                     "roomId": req.job, "tool": req.name, "summary": summary,
                     "ok": outcome.is_ok(),

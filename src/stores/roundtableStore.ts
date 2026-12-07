@@ -60,6 +60,9 @@ export interface RtDraft {
   reviewRequired: boolean;
   /// Job mode: "changes" verdicts absorbed before the job stops for you.
   maxCorrections: number;
+  /// Job mode: the most participants the room may hold when the organizer
+  /// adds agents by itself. 0 = the team stays as configured.
+  maxAgents: number;
   /// Working-room jobs: wait for your confirmation before landing (default).
   confirmLanding: boolean;
   /// F9: fan-out — each participant alone on the same prompt in its own
@@ -84,6 +87,7 @@ const DEFAULT_DRAFT: RtDraft = {
   jobMode: false,
   reviewRequired: false,
   maxCorrections: 2,
+  maxAgents: 0,
   confirmLanding: true,
   fanOut: false,
 };
@@ -189,6 +193,17 @@ interface RoundtableState {
   attachRoom: (id: string, status: string) => Promise<void>;
 }
 
+/// The most participants a job may ever hold: the backend's own bound.
+export const MAX_ROOM_AGENTS = 8;
+
+/// The ceiling sent with a job: 0 when the human left the team fixed (or
+/// set a ceiling the team already fills), else the number, bounded.
+export function agentCeiling(wanted: number, teamSize: number): number {
+  if (!Number.isFinite(wanted)) return 0;
+  const n = Math.min(MAX_ROOM_AGENTS, Math.floor(wanted));
+  return n > teamSize ? n : 0;
+}
+
 // Promise-singleton so concurrent initListeners() calls (panel mount + start)
 // share one bind, and teardown can await an in-flight bind before unlistening.
 let bindPromise: Promise<void> | null = null;
@@ -197,6 +212,7 @@ let unlistenStatus: UnlistenFn | null = null;
 let unlistenActivity: UnlistenFn | null = null;
 let unlistenConnector: UnlistenFn | null = null;
 let unlistenJob: UnlistenFn | null = null;
+let unlistenRoster: UnlistenFn | null = null;
 let pidCounter = 2;
 
 export const useRoundtableStore = create<RoundtableState>((set, get) => ({
@@ -320,6 +336,7 @@ export const useRoundtableStore = create<RoundtableState>((set, get) => ({
       reviewRequired: d.jobMode && d.reviewRequired,
       maxCorrections: Math.max(0, Math.min(10, d.maxCorrections)),
       closure: d.confirmLanding ? "confirm" : "auto",
+      maxAgents: d.jobMode ? agentCeiling(d.maxAgents, participants.length) : 0,
     };
     set({
       turns: [],
@@ -754,6 +771,14 @@ async function bindListeners(
     if (e.payload.id !== get().runId) return;
     set({ jobPhase: e.payload });
   });
+  // The organizer added an agent (`spawn_agent`): the team on screen grows.
+  unlistenRoster = await listen<{ id: string; participants: RoundtableParticipant[] }>(
+    "roundtable://roster",
+    (e) => {
+      if (e.payload.id !== get().runId) return;
+      set({ roster: e.payload.participants });
+    },
+  );
   unlistenStatus = await listen<RoundtableStatus>("roundtable://status", (e) => {
     const st = e.payload;
     if (st.id !== get().runId) return;
@@ -779,9 +804,11 @@ export async function teardownRoundtableListeners() {
   unlistenActivity?.();
   unlistenConnector?.();
   unlistenJob?.();
+  unlistenRoster?.();
   unlistenTurn = null;
   unlistenStatus = null;
   unlistenActivity = null;
   unlistenConnector = null;
   unlistenJob = null;
+  unlistenRoster = null;
 }

@@ -279,6 +279,13 @@ fn map_kind(e: &ProofEvent) -> Mapped {
             outcome: "success",
             phase: "pre_execution",
         },
+        // The console added an agent the organizer asked for, under the
+        // ceiling the human set: a decision taken on the human's policy.
+        "agent_spawned" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "pre_execution",
+        },
         "room_answer" => Mapped {
             action_type: "decision",
             outcome: "success",
@@ -835,6 +842,7 @@ Mapping from the Testigo ledger (the console's native chain):
 | fanout_result | lifecycle | post_execution | success (N agents on the same prompt in twin worktrees: each one's diff, checks and verdict) |
 | fanout_decision | decision | post_execution | success (the human applied one candidate, or discarded all) |
 | room_started | decision | pre_execution | success (the human opened a room: its team, mode and limits) |
+| agent_spawned | decision | pre_execution | success (the console added an agent the organizer asked for, inside the human's `maxAgents`; a refusal is an `agent_action` with `ok: false`) |
 | room_answer | decision | post_execution | success (the human answered an agent's question) |
 | room_closed | decision (the human stopped, closed, discarded or landed it) / lifecycle (the job reached its end) | post_execution | success |
 | remote_device | decision | pre_execution | success (a device paired, re-scoped or revoked by the human) |
@@ -918,6 +926,11 @@ mod tests {
             ("decision", "pre_execution")
         );
         assert_eq!(m("room_answer", "human").action_type, "decision");
+        let spawned = m("agent_spawned", "console");
+        assert_eq!(
+            (spawned.action_type, spawned.phase),
+            ("decision", "pre_execution")
+        );
         assert_eq!(m("room_closed", "human").action_type, "decision");
         assert_eq!(m("room_closed", "console").action_type, "lifecycle");
         // A connector call the room refused is a denied tool call.

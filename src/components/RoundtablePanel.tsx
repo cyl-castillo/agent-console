@@ -5,6 +5,8 @@ import {
   useRoundtableStore,
   modelsFor,
   CONNECTOR_ROLES,
+  MAX_ROOM_AGENTS,
+  agentCeiling,
   type RtParticipantDraft,
 } from "../stores/roundtableStore";
 import { engineGlyph, type AgentKind } from "../agents/profiles";
@@ -324,6 +326,22 @@ function ConfigForm() {
               onChange={(e) => setDraft({ maxCorrections: Number(e.target.value) })}
             />
           </label>
+          <label className="rt-field rt-field-sm">
+            <span>max agents</span>
+            <input
+              type="number"
+              min={0}
+              max={MAX_ROOM_AGENTS}
+              value={draft.maxAgents}
+              aria-describedby="rt-max-agents-hint"
+              onChange={(e) => setDraft({ maxAgents: Number(e.target.value) })}
+            />
+          </label>
+          <span id="rt-max-agents-hint" className="rt-toggle-hint">
+            {agentCeiling(draft.maxAgents, draft.participants.length) > 0
+              ? `The organizer may add agents by itself until the team has ${agentCeiling(draft.maxAgents, draft.participants.length)}. Each one copies the engine and model of a participant above, and is recorded in the ledger.`
+              : `0, or no more than the ${draft.participants.length} above — the team stays exactly as you set it. Raise it (up to ${MAX_ROOM_AGENTS}) to let the organizer add agents by itself.`}
+          </span>
           {draft.allowEdits && (
             <label className="rt-toggle rt-toggle-inline">
               <input

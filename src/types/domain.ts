@@ -1349,6 +1349,9 @@ export interface RoundtableConfig {
   /// Working-room jobs: "confirm" (default) waits for you to land the merged,
   /// reviewed branch; "auto" lands by itself.
   closure?: "confirm" | "auto";
+  /// Job mode: how many participants the room may hold once the organizer
+  /// adds agents by itself (`spawn_agent`). 0 or omitted = the team is fixed.
+  maxAgents?: number;
 }
 
 export type RoomMode = "converse" | "act" | "branch";

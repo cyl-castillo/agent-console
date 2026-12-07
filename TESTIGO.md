@@ -340,6 +340,18 @@ ProofEvent {
   lifecycle si terminó solo; agent_action como siempre (tool_call, denied si `ok: false`). Sin cambio
   de esquema: son kinds nuevos sobre la misma línea. `roundtable_stop` deja de ser un comando
   síncrono (ahora escribe en disco). Tests: payload de apertura, resumen del conector, mapeo.
+- **El organizador crea agentes (ORQUESTADOR paso 3, 2026-12-07)**: `RoundtableConfig.max_agents`
+  (0 = equipo fijo, tope duro 8) es la política que fija el humano al abrir un job y viaja en
+  `room_started` (`maxAgents`). El organizador llama `spawn_agent(role, name?, like?)` por el conector;
+  `roundtable_service::plan_spawn` decide: sólo en job, sólo el organizador, sólo hasta el tope, rol de
+  lista cerrada (nunca otro organizer), engine y modelo copiados de un participante que configuró el
+  humano (`like`, por defecto el organizador — ningún string de modelo que venga del agente llega a
+  un argv), nombre saneado y recortado, y el equipo resultante vuelve a pasar `validate_job_config`
+  (el reviewer nunca es la identidad del productor). Aceptado → `agent_spawned` (actor `console`: la
+  consola lo creó en nombre del humano) con `requestedBy`, el participante, `agents` y
+  `policy: { maxAgents, setBy: "human" }`. Rechazado → `agent_action` con `ok: false` y el motivo;
+  nada se reintenta: el mensaje le dice al agente que delegue o use `ask_user`. Un follow-up hereda el
+  equipo pero no el tope. Export IETF: agent_spawned → decision / pre_execution.
 - **Fallback por presupuesto o cuota a OpenCode (COMPETENCIA-2026-10 F10, 2026-10-25)**: la tarjeta de
   presupuesto (`budget_reached`) y una tarjeta nueva de cuota (último turno cerrado por StopFailure
   `rate_limit`, sin handoff posterior) ofrecen "Continue in OpenCode": el catálogo vivo de OpenCode
