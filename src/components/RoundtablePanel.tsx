@@ -13,6 +13,8 @@ import { useChangesStore } from "../stores/changesStore";
 import { ipc } from "../ipc/tauri";
 import { AGENT_PROFILES } from "../agents/profiles";
 import { MarkdownText } from "./MarkdownText";
+import { TeamView } from "../app/v2/TeamView";
+import { Button } from "../ui/Button";
 import type {
   ConnectorPendingJob,
   ConnectorQuestion,
@@ -453,6 +455,8 @@ function RoomView() {
   const roster = useRoundtableStore((s) => s.roster);
   const jobMode = useRoundtableStore((s) => s.jobMode);
   const originRoomId = useRoundtableStore((s) => s.originRoomId);
+  const view = useRoundtableStore((s) => s.view);
+  const setView = useRoundtableStore((s) => s.setView);
   // Streamed text is coalesced into the SAME activity object, so activities.length
   // doesn't change mid-message — lastActivityAt does (every chunk), so it's the
   // signal that keeps the feed pinned to the bottom while an answer streams in.
@@ -541,54 +545,83 @@ function RoomView() {
             </span>
           </>
         )}
+        <span className="spacer" />
+        <span role="group" aria-label="Room view" className="inline-flex gap-1">
+          <Button
+            size="sm"
+            variant={view === "feed" ? "secondary" : "ghost"}
+            aria-pressed={view === "feed"}
+            onClick={() => setView("feed")}
+          >
+            Feed
+          </Button>
+          <Button
+            size="sm"
+            variant={view === "team" ? "secondary" : "ghost"}
+            aria-pressed={view === "team"}
+            onClick={() => setView("team")}
+            data-testid="room-view-team"
+          >
+            Team
+          </Button>
+        </span>
       </div>
 
       <div className="rt-topic-banner" title={problem}>
         {problem}
       </div>
 
-      <div className="rt-roster">
-        {roster.map((p) => (
-          <RosterChip
-            key={p.id}
-            id={p.id}
-            name={p.name}
-            model={p.model}
-            engine={p.engine}
-            active={phase === "running" && liveAuthorId === p.id}
-          />
-        ))}
-      </div>
+      {view === "team" ? (
+        <TeamView />
+      ) : (
+        <>
+          <div className="rt-roster">
+            {roster.map((p) => (
+              <RosterChip
+                key={p.id}
+                id={p.id}
+                name={p.name}
+                model={p.model}
+                engine={p.engine}
+                active={phase === "running" && liveAuthorId === p.id}
+              />
+            ))}
+          </div>
 
-      <div className="rt-transcript" ref={scrollRef} onScroll={onScroll}>
-        {turns.map((t, i) => (
-          <MessageBubble
-            key={i}
-            turn={t}
-            activities={
-              t.isHuman
-                ? []
-                : activities.filter((a) => a.authorId === t.authorId && a.turn === t.turn)
-            }
-          />
-        ))}
+          <div className="rt-transcript" ref={scrollRef} onScroll={onScroll}>
+            {turns.map((t, i) => (
+              <MessageBubble
+                key={i}
+                turn={t}
+                activities={
+                  t.isHuman
+                    ? []
+                    : activities.filter((a) => a.authorId === t.authorId && a.turn === t.turn)
+                }
+              />
+            ))}
 
-        {phase === "running" && (
-          <div className="rt-turn rt-live" style={{ borderLeftColor: authorColor(liveAuthorId) }}>
-            <div className="rt-turn-head">
-              <span className="rt-dot" style={{ background: authorColor(liveAuthorId) }} />
-              <span className="rt-turn-name">{liveParticipant?.name ?? liveAuthorId}</span>
-              <span className="spacer" />
-              <LiveStatus live={live} />
-            </div>
-            {live.length > 0 ? (
-              <ActivityFeed items={live} showText />
-            ) : (
-              <div className="rt-activity-empty">starting turn…</div>
+            {phase === "running" && (
+              <div
+                className="rt-turn rt-live"
+                style={{ borderLeftColor: authorColor(liveAuthorId) }}
+              >
+                <div className="rt-turn-head">
+                  <span className="rt-dot" style={{ background: authorColor(liveAuthorId) }} />
+                  <span className="rt-turn-name">{liveParticipant?.name ?? liveAuthorId}</span>
+                  <span className="spacer" />
+                  <LiveStatus live={live} />
+                </div>
+                {live.length > 0 ? (
+                  <ActivityFeed items={live} showText />
+                ) : (
+                  <div className="rt-activity-empty">starting turn…</div>
+                )}
+              </div>
             )}
           </div>
-        )}
-      </div>
+        </>
+      )}
 
       <ConnectorBlock />
 

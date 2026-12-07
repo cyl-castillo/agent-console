@@ -17,6 +17,7 @@ import {
   sessions,
   proofEvents,
   prOverview,
+  teamDemo,
 } from "../dev/fixtures/defaults";
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
@@ -37,6 +38,7 @@ import { useWorkbenchStore } from "../stores/workbenchStore";
 import { defaultDisabled, useModulesStore } from "../stores/modulesStore";
 import { useWatchStore } from "../stores/watchStore";
 import { useAssistantStore } from "../stores/assistantStore";
+import { useRoundtableStore } from "../stores/roundtableStore";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../lib/workbenchTabs";
 import { destinationForTab } from "../app/v2/destinations";
 import type { Destination } from "../app/v2/destinations";
@@ -399,6 +401,30 @@ export const SessionsMany = scenario({
 });
 export const WorkJobs = scenario({ destination: "work", tab: "jobs" });
 export const WorkRoom = scenario({ destination: "work", tab: "roundtable" });
+/// A running job shown as a team: one card per agent with its state — who
+/// is working, who waits in the queue and who is waiting for the human.
+export const WorkRoomTeam = scenario({
+  destination: "work",
+  tab: "roundtable",
+  fixtures: { roundtable_connector_state: teamDemo.connector },
+  after: () =>
+    useRoundtableStore.setState({
+      runId: "room-job-429",
+      phase: "running",
+      readOnly: false,
+      problem: "Honour Retry-After on 429 responses",
+      jobMode: true,
+      turn: 2,
+      targetTurns: 12,
+      totalTokens: 27_900,
+      approxCostUsd: 0.25,
+      roster: teamDemo.roster,
+      connector: teamDemo.connector,
+      activities: teamDemo.activities,
+      turns: teamDemo.turns,
+      view: "team",
+    }),
+});
 /// SALAS-2026-11: the open folder is a workspace of repos, not a repo —
 /// "Act in the folder" works as is; "Edit code on a branch" asks which repo.
 export const WorkRoomWorkspace = scenario({

@@ -144,6 +144,9 @@ interface RoundtableState {
   jobPhase: RoundtableJobEvent | null;
   /// Follow-up job: the room this one was approved from.
   originRoomId: string | null;
+  /// How the displayed room is shown: the conversation feed or its agents
+  /// as a team. A view choice only; never persisted.
+  view: "feed" | "team";
 
   draft: RtDraft;
   /// The participants actually launched (ids reindexed p1..pN). Display uses
@@ -152,6 +155,7 @@ interface RoundtableState {
   roster: RoundtableParticipant[];
 
   initListeners: () => Promise<void>;
+  setView: (view: "feed" | "team") => void;
   setDraft: (patch: Partial<RtDraft>) => void;
   addParticipant: () => void;
   removeParticipant: (id: string) => void;
@@ -221,6 +225,7 @@ export const useRoundtableStore = create<RoundtableState>((set, get) => ({
   jobMode: false,
   jobPhase: null,
   originRoomId: null,
+  view: "feed",
 
   draft: {
     ...DEFAULT_DRAFT,
@@ -232,6 +237,8 @@ export const useRoundtableStore = create<RoundtableState>((set, get) => ({
     bindPromise ??= bindListeners(set, get);
     return bindPromise;
   },
+
+  setView: (view) => set({ view }),
 
   setDraft: (patch) => set((s) => ({ draft: { ...s.draft, ...patch } })),
 
