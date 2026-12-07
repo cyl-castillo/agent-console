@@ -8,7 +8,7 @@ import {
   pendingSettings,
   pickMode,
   relaunchBlocked,
-} from "./composerSettings";
+} from "./composerSettingsRules";
 
 const claude = profileFor("claude");
 const codex = profileFor("codex");
