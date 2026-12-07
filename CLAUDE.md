@@ -19,6 +19,7 @@ first failing line rather than a summary:
 | CSS or tokens | `npm run lint:css && npm run tokens && npm run check:contrast` |
 | anything in `src-tauri/` | `cd src-tauri && cargo fmt --check && cargo clippy --workspace --lib --bins -- -D warnings && cargo test --workspace` |
 | a `#[tauri::command]` | `scripts/check-ipc-sync.sh` |
+| a file added or renamed | `scripts/check-case-collisions.sh` |
 | a panel, story or shell layout | `npm run build-storybook && npm run test:visual` |
 
 Do not pipe a gate through `grep`/`tail` and chain with `&&`: the exit code

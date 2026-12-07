@@ -15,6 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # macOS and Windows fold case; this job runs on Linux and would not see
+      # two files that are one there. Before anything is installed: it only
+      # reads the index.
+      - name: No paths that differ only in case
+        run: scripts/check-case-collisions.sh --self-test && scripts/check-case-collisions.sh
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
