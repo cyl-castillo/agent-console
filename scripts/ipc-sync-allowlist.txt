@@ -14,7 +14,6 @@ roundtable_continue
 roundtable_inject
 roundtable_pause
 roundtable_resume
-roundtable_stop
 scheduler_fire_event
 scheduler_is_paused
 teams_cancel_login

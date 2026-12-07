@@ -326,6 +326,20 @@ ProofEvent {
   out" en Room (sólo con edición), tabla de comparación con apply/discard. Tests: tabla de identidades,
   config de job, facts por engine, fan-out real sobre un repo git temporal con runner scripted (dos
   gemelos → verified vs claim_contradicted → apply mergea y limpia), spec Playwright de la tabla.
+- **Salas en el ledger (ORQUESTADOR paso 2, 2026-12-07)**: una sala no dejaba línea propia; ahora es
+  un caso (`case_id = room:<id>`, sin turno ni terminal) escrito por `TestigoService::on_room`.
+  `room_started` (human): el humano abrió la sala — equipo (id, nombre, engine, modelo, roles), modo,
+  job mode, revisión, límites de turnos y tokens; el problema va recortado a 200 caracteres y pasa
+  por `redact_secrets`. Un follow-up aprobado (`create_task`) deja su `room_started` con
+  `originRoomId`. `agent_action` (actor `agent:<participante>`): cada llamada del conector que actúa
+  (`delegate_task`, `send_message`, `create_task`, `ask_user`, `submit_review`), aceptada o rechazada
+  (`ok`, `error`), con un resumen recortado y redactado; las de sólo lectura (`list_participants`,
+  `task_status`) no dejan línea. `room_answer` (human): la respuesta a un `ask_user`. `room_closed`:
+  `how` = stopped | discarded | closed | landed (human) o completed (console, cuando el job llega solo
+  a su fin). Export IETF: started/answer → decision; closed → decision si lo cerró el humano,
+  lifecycle si terminó solo; agent_action como siempre (tool_call, denied si `ok: false`). Sin cambio
+  de esquema: son kinds nuevos sobre la misma línea. `roundtable_stop` deja de ser un comando
+  síncrono (ahora escribe en disco). Tests: payload de apertura, resumen del conector, mapeo.
 - **Fallback por presupuesto o cuota a OpenCode (COMPETENCIA-2026-10 F10, 2026-10-25)**: la tarjeta de
   presupuesto (`budget_reached`) y una tarjeta nueva de cuota (último turno cerrado por StopFailure
   `rate_limit`, sin handoff posterior) ofrecen "Continue in OpenCode": el catálogo vivo de OpenCode

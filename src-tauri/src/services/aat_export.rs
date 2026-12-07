@@ -271,6 +271,27 @@ fn map_kind(e: &ProofEvent) -> Mapped {
             outcome: "success",
             phase: "post_execution",
         },
+        // Rooms: opening one with its team and limits is the human's act
+        // before any agent runs; so is answering an agent's question. The
+        // end is an observation unless the human ended it.
+        "room_started" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "pre_execution",
+        },
+        "room_answer" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "post_execution",
+        },
+        "room_closed" => {
+            let by_human = e.actor == "human";
+            Mapped {
+                action_type: if by_human { "decision" } else { "lifecycle" },
+                outcome: "success",
+                phase: "post_execution",
+            }
+        }
         "remote_device" | "remote_listener" => Mapped {
             action_type: "decision",
             outcome: "success",
@@ -813,6 +834,9 @@ Mapping from the Testigo ledger (the console's native chain):
 | pr_link | lifecycle | post_execution | success (the PR bound to the branch's commits, turns and verdicts) |
 | fanout_result | lifecycle | post_execution | success (N agents on the same prompt in twin worktrees: each one's diff, checks and verdict) |
 | fanout_decision | decision | post_execution | success (the human applied one candidate, or discarded all) |
+| room_started | decision | pre_execution | success (the human opened a room: its team, mode and limits) |
+| room_answer | decision | post_execution | success (the human answered an agent's question) |
+| room_closed | decision (the human stopped, closed, discarded or landed it) / lifecycle (the job reached its end) | post_execution | success |
 | remote_device | decision | pre_execution | success (a device paired, re-scoped or revoked by the human) |
 | remote_listener | decision | pre_execution | success (the remote-decisions listener started or stopped, with its bind) |
 | pr_autofix | decision | post_execution | success (review comments handed to the agent as a prompt) |
@@ -883,6 +907,32 @@ mod tests {
             prev_hash: "0".repeat(64),
             hash: format!("{seq:064x}"),
         }
+    }
+
+    #[test]
+    fn a_room_is_a_human_decision_to_open_and_an_observation_when_it_ends_alone() {
+        let m = |kind: &str, actor: &str| map_kind(&ev(1, 1, kind, "t", actor, json!({})));
+        let started = m("room_started", "human");
+        assert_eq!(
+            (started.action_type, started.phase),
+            ("decision", "pre_execution")
+        );
+        assert_eq!(m("room_answer", "human").action_type, "decision");
+        assert_eq!(m("room_closed", "human").action_type, "decision");
+        assert_eq!(m("room_closed", "console").action_type, "lifecycle");
+        // A connector call the room refused is a denied tool call.
+        let refused = map_kind(&ev(
+            2,
+            1,
+            "agent_action",
+            "t",
+            "agent:p2",
+            json!({ "tool": "delegate_task", "ok": false }),
+        ));
+        assert_eq!(
+            (refused.action_type, refused.outcome),
+            ("tool_call", "denied")
+        );
     }
 
     #[test]

@@ -222,6 +222,33 @@ impl JobStatus {
     }
 }
 
+/// What the ledger says when the human opens a room: who is in it, what
+/// they may do and the limits it runs under. The problem is the human's own
+/// prompt, cut short and passed through `redact_secrets`.
+pub fn started_payload(room_id: &str, config: &RoundtableConfig) -> serde_json::Value {
+    let mode = match config.effective_mode() {
+        RoomMode::Converse => "converse",
+        RoomMode::Act => "act",
+        RoomMode::Branch => "branch",
+    };
+    serde_json::json!({
+        "roomId": room_id,
+        "problem": crate::services::connector_service::excerpt(&config.problem),
+        "mode": mode,
+        "jobMode": config.job_mode,
+        "reviewRequired": config.review_required,
+        "maxCorrections": config.max_corrections,
+        "closure": config.closure,
+        "maxTurns": config.max_turns,
+        "tokenBudget": config.token_budget,
+        "originRoomId": config.origin_room_id,
+        "participants": config.participants.iter().map(|p| serde_json::json!({
+            "id": p.id, "name": p.name, "engine": p.engine,
+            "model": p.model, "roles": p.roles,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// Live state of a room in job mode.
 struct JobControl {
     review_required: bool,
@@ -2893,7 +2920,20 @@ fn set_job_status(
         *current_reason = reason;
     }
     autosave(control, id);
-    emit_jobs_changed(app, &control.repo.display().to_string());
+    let project = control.repo.display().to_string();
+    // The job reached its approved end by itself: the console's own
+    // observation. An end the human chose is witnessed where they chose it.
+    if status == JobStatus::Completed {
+        let _ = app.state::<AppState>().testigo.on_room(
+            &project,
+            now_ms() as i64,
+            id,
+            "room_closed",
+            "console",
+            serde_json::json!({ "roomId": id, "how": "completed" }),
+        );
+    }
+    emit_jobs_changed(app, &project);
 }
 
 // ---------------------------------------------------------------------------
@@ -4496,6 +4536,31 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn started_payload_names_the_team_and_limits_and_hides_secrets() {
+        let config: RoundtableConfig = serde_json::from_value(serde_json::json!({
+            "problem": "ship it with ghp_0123456789abcdefghijklmnopqrstuvwxyz0123",
+            "participants": [
+                { "id": "p1", "name": "Opus", "engine": "claude", "model": "opus", "roles": ["organizer"] },
+                { "id": "p2", "name": "Codex", "engine": "codex", "model": "medium", "roles": ["implementer"] },
+            ],
+            "maxTurns": 12,
+            "tokenBudget": 500000,
+            "mode": "branch",
+            "jobMode": true,
+        }))
+        .unwrap();
+        let p = started_payload("room-1", &config);
+        assert_eq!(p["roomId"], "room-1");
+        assert_eq!(p["mode"], "branch");
+        assert_eq!(p["jobMode"], true);
+        assert_eq!(p["maxTurns"], 12);
+        assert_eq!(p["tokenBudget"], 500000);
+        assert_eq!(p["participants"][1]["engine"], "codex");
+        assert_eq!(p["participants"][0]["roles"][0], "organizer");
+        assert!(!p["problem"].as_str().unwrap().contains("ghp_0123456789"));
     }
 
     #[test]
