@@ -9,6 +9,31 @@ use crate::services::roundtable_service::{
 };
 use crate::state::AppState;
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Witness a human act on a room. Best-effort like every other ledger
+/// write from a command: a project with witnessing off records nothing.
+fn witness(
+    state: &State<'_, AppState>,
+    root: &str,
+    id: &str,
+    kind: &str,
+    payload: serde_json::Value,
+) {
+    let _ = state
+        .testigo
+        .on_room(root, now_ms(), id, kind, "human", payload);
+}
+
+fn closed(id: &str, how: &str) -> serde_json::Value {
+    serde_json::json!({ "roomId": id, "how": how })
+}
+
 /// The open project's root, or an error if none is open. Persisted rooms are
 /// keyed by it, exactly as `roundtable_start` keys the live run.
 fn project_root(state: &State<'_, AppState>) -> AppResult<String> {
@@ -34,7 +59,17 @@ pub fn roundtable_start(
         .as_ref()
         .map(|p| p.root.clone())
         .ok_or_else(|| AppError::Other("no project open".into()))?;
-    state.roundtable.start(app, repo, config)
+    let root = repo.display().to_string();
+    let witnessed = config.clone();
+    let id = state.roundtable.start(app, repo, config)?;
+    witness(
+        &state,
+        &root,
+        &id,
+        "room_started",
+        roundtable_service::started_payload(&id, &witnessed),
+    );
+    Ok(id)
 }
 
 #[tauri::command]
@@ -67,14 +102,22 @@ pub fn roundtable_continue(
     state.roundtable.continue_run(&app, &id, extra)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn roundtable_stop(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.roundtable.stop(&id)
+    state.roundtable.stop(&id)?;
+    if let Ok(root) = project_root(&state) {
+        witness(&state, &root, &id, "room_closed", closed(&id, "stopped"));
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
 pub fn roundtable_discard(state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.roundtable.discard(&id)
+    state.roundtable.discard(&id)?;
+    if let Ok(root) = project_root(&state) {
+        witness(&state, &root, &id, "room_closed", closed(&id, "discarded"));
+    }
+    Ok(())
 }
 
 /// Share a working room with collaborators: push its `room/<id>` branch to the
@@ -156,7 +199,20 @@ pub fn roundtable_answer_question(
 ) -> AppResult<()> {
     state
         .roundtable
-        .answer_question(&app, &id, &question_id, &body, choice_id.as_deref())
+        .answer_question(&app, &id, &question_id, &body, choice_id.as_deref())?;
+    if let Ok(root) = project_root(&state) {
+        witness(
+            &state,
+            &root,
+            &id,
+            "room_answer",
+            serde_json::json!({
+                "roomId": id, "questionId": question_id, "choiceId": choice_id,
+                "answer": crate::services::connector_service::excerpt(&body),
+            }),
+        );
+    }
+    Ok(())
 }
 
 /// Resolve a task an agent left waiting for approval (`create_task`).
@@ -181,7 +237,22 @@ pub fn roundtable_resolve_pending(
         return Err(AppError::NotFound(format!("pending task {pending_id}")));
     }
     if approve {
-        return state.roundtable.spawn_followup(&app, &id, &pending_id);
+        let job = state.roundtable.spawn_followup(&app, &id, &pending_id)?;
+        // The human's yes started a new room with the same team.
+        if let Some(new_id) = &job.approved_job_id {
+            witness(
+                &state,
+                &root,
+                new_id,
+                "room_started",
+                serde_json::json!({
+                    "roomId": new_id, "originRoomId": id, "pendingId": pending_id,
+                    "proposedBy": job.creator,
+                    "problem": crate::services::connector_service::excerpt(&job.instructions),
+                }),
+            );
+        }
+        return Ok(job);
     }
     state.connector.resolve_pending(&root, &pending_id, None)
 }
@@ -223,7 +294,9 @@ pub fn job_continue(app: AppHandle, state: State<'_, AppState>, id: String) -> A
 #[tauri::command(async)]
 pub fn job_close(app: AppHandle, state: State<'_, AppState>, id: String) -> AppResult<()> {
     let root = project_root(&state)?;
-    state.roundtable.close_job(&app, &root, &id)
+    state.roundtable.close_job(&app, &root, &id)?;
+    witness(&state, &root, &id, "room_closed", closed(&id, "closed"));
+    Ok(())
 }
 
 /// Reorder the queue: move a queued job one place up (earlier) or down.
@@ -255,5 +328,7 @@ pub fn job_confirm_landing(
     id: String,
 ) -> AppResult<()> {
     let root = project_root(&state)?;
-    state.roundtable.confirm_landing(&app, &root, &id)
+    state.roundtable.confirm_landing(&app, &root, &id)?;
+    witness(&state, &root, &id, "room_closed", closed(&id, "landed"));
+    Ok(())
 }

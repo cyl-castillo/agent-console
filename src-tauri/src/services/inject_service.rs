@@ -587,7 +587,27 @@ fn serve_mcp(stream: &mut TcpStream, app: &tauri::AppHandle, body: &str) {
                     }
                 }
             }
-            match app.state::<AppState>().connector.call(&req) {
+            let outcome = app.state::<AppState>().connector.call(&req);
+            // An agent acting on a room is evidence, refused or not: who,
+            // which tool, a short cut of its words. Reads leave no line.
+            if let Some(summary) = crate::services::connector_service::witness_summary(&req) {
+                let mut payload = serde_json::json!({
+                    "roomId": req.job, "tool": req.name, "summary": summary,
+                    "ok": outcome.is_ok(),
+                });
+                if let Err(CallError::Tool(m)) = &outcome {
+                    payload["error"] = serde_json::json!(m);
+                }
+                let _ = app.state::<AppState>().testigo.on_room(
+                    &req.project,
+                    now_ms() as i64,
+                    &req.job,
+                    "agent_action",
+                    &format!("agent:{}", req.caller),
+                    payload,
+                );
+            }
+            match outcome {
                 Ok(result) => {
                     let _ = app.emit(
                         "connector://call",

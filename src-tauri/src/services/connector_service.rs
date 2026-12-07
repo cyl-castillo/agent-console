@@ -1193,6 +1193,51 @@ impl ConnectorService {
     }
 }
 
+/// Longest excerpt of an agent's own words a ledger line carries.
+const WITNESS_EXCERPT: usize = 200;
+
+/// A short, secret-redacted cut of free text, for a ledger line.
+pub fn excerpt(text: &str) -> String {
+    let cut: String = text.trim().chars().take(WITNESS_EXCERPT).collect();
+    crate::services::redact::redact_secrets(&cut)
+}
+
+/// What the ledger says about one connector call: `None` for the tools that
+/// only read (`list_participants`, `task_status`), a one-line summary for
+/// the ones that act on a room. Free text is cut short and passes through
+/// `redact_secrets`: instructions are a model's words and may quote a file.
+pub fn witness_summary(req: &McpCall) -> Option<String> {
+    let arg = |key: &str| req.arguments.get(key).and_then(Value::as_str).unwrap_or("");
+    match req.name.as_str() {
+        "delegate_task" => Some(format!(
+            "task to {}: {}",
+            excerpt(arg("recipient")),
+            excerpt(arg("instructions"))
+        )),
+        "send_message" => Some(format!(
+            "{} to {}: {}",
+            if arg("kind") == "discussion" {
+                "discussion"
+            } else {
+                "consult"
+            },
+            excerpt(arg("recipient")),
+            excerpt(arg("body"))
+        )),
+        "create_task" => Some(format!(
+            "follow-up proposed: {}",
+            excerpt(arg("instructions"))
+        )),
+        "ask_user" => Some(format!("question: {}", excerpt(arg("question")))),
+        "submit_review" => Some(format!(
+            "review {}: {}",
+            excerpt(arg("verdict")),
+            excerpt(arg("body"))
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,5 +1794,55 @@ mod tests {
             p.tasks.iter().filter(|t| t.stage.is_pending()).count(),
             KEEP_TASKS - 5
         );
+    }
+
+    #[test]
+    fn witness_summary_covers_acts_only_and_redacts() {
+        let call = |name: &str, arguments: Value| McpCall {
+            project: "/p".into(),
+            job: "room-1".into(),
+            caller: "p1".into(),
+            name: name.into(),
+            arguments,
+            opencode_session: None,
+        };
+        assert_eq!(witness_summary(&call("list_participants", json!({}))), None);
+        assert_eq!(
+            witness_summary(&call("task_status", json!({ "task_id": "t" }))),
+            None
+        );
+        assert_eq!(
+            witness_summary(&call(
+                "delegate_task",
+                json!({ "recipient": "p2", "instructions": "  add the retry  ", "request_key": "k" })
+            ))
+            .as_deref(),
+            Some("task to p2: add the retry")
+        );
+        assert_eq!(
+            witness_summary(&call(
+                "send_message",
+                json!({ "recipient": "p3", "body": "is this safe?", "kind": "discussion" })
+            ))
+            .as_deref(),
+            Some("discussion to p3: is this safe?")
+        );
+        assert_eq!(
+            witness_summary(&call(
+                "submit_review",
+                json!({ "verdict": "changes", "body": "missing test" })
+            ))
+            .as_deref(),
+            Some("review changes: missing test")
+        );
+        let long = "x".repeat(500);
+        let s = witness_summary(&call("ask_user", json!({ "question": long }))).unwrap();
+        assert_eq!(s.chars().count(), "question: ".len() + WITNESS_EXCERPT);
+        let secret = witness_summary(&call(
+            "create_task",
+            json!({ "instructions": "use ghp_0123456789abcdefghijklmnopqrstuvwxyz0123 to push" }),
+        ))
+        .unwrap();
+        assert!(!secret.contains("ghp_0123456789"), "{secret}");
     }
 }

@@ -2090,6 +2090,37 @@ impl TestigoService {
         )
     }
 
+    /// A room's life, under one case per room (`room:<id>`): the human
+    /// opened it with this team and these limits (`room_started`), an agent
+    /// acted on it through the connector (`agent_action`, actor
+    /// `agent:<participant>`), the human answered an agent's question
+    /// (`room_answer`), and it ended (`room_closed`, with who ended it and
+    /// how). A room is not a session's turn, so no turn or terminal id.
+    pub fn on_room(
+        &self,
+        project_root: &str,
+        ts: i64,
+        room_id: &str,
+        kind: &str,
+        actor: &str,
+        payload: Value,
+    ) -> AppResult<ProofEvent> {
+        let mut inner = self.inner.lock();
+        Self::ensure_tail(&mut inner, project_root)?;
+        Self::record(
+            &mut inner,
+            project_root,
+            ts,
+            format!("room:{room_id}"),
+            None,
+            kind,
+            None,
+            None,
+            actor,
+            payload,
+        )
+    }
+
     /// F8: a remote device paired, re-scoped or revoked (`remote_device`) and
     /// the listener started or stopped with its bind (`remote_listener`) —
     /// the human's acts that decide who can answer from afar. `unbound`.
