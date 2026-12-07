@@ -1047,6 +1047,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "submit_review",
     "send_message",
     "create_task",
+    "spawn_agent",
 ];
 
 /// One relayed `tools/call`, as the bridge posts it to `/mcp`.
@@ -1188,6 +1189,11 @@ impl ConnectorService {
                 )?;
                 Ok(json!({ "verdict": review.verdict, "revision": review.revision }))
             }
+            // Growing a team needs the live room (engines, limits): the
+            // loopback route answers it before a call reaches this store.
+            "spawn_agent" => Err(CallError::Tool(
+                "Agents can only be added to a job that is running".into(),
+            )),
             _ => Err(CallError::Tool("Unknown tool".into())),
         }
     }
@@ -1229,6 +1235,11 @@ pub fn witness_summary(req: &McpCall) -> Option<String> {
             excerpt(arg("instructions"))
         )),
         "ask_user" => Some(format!("question: {}", excerpt(arg("question")))),
+        "spawn_agent" => Some(format!(
+            "add agent ({}): {}",
+            excerpt(arg("role")),
+            excerpt(arg("name"))
+        )),
         "submit_review" => Some(format!(
             "review {}: {}",
             excerpt(arg("verdict")),

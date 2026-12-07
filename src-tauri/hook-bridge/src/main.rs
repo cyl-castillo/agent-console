@@ -1704,6 +1704,18 @@ fn mcp_tools() -> Vec<Value> {
             }),
             &["instructions", "request_key"],
         ),
+        mcp_tool(
+            "spawn_agent",
+            "Organizer only, in a job whose user allowed it: add one assistant to the team when the work \
+             needs a role nobody holds or a second pair of hands. Returns its participant ID; delegate to it \
+             with delegate_task. Refused once the user's limit is reached.",
+            json!({
+                "role": { "type": "string", "enum": ["implementer", "reviewer", "planner", "consultant"] },
+                "name": { "type": "string", "description": "Short display name; optional" },
+                "like": { "type": "string", "description": "ID of a participant whose engine and model to copy; default: yours" },
+            }),
+            &["role"],
+        ),
     ]
 }
 
@@ -2846,7 +2858,8 @@ mod tests {
                 "ask_user",
                 "submit_review",
                 "send_message",
-                "create_task"
+                "create_task",
+                "spawn_agent"
             ]
         );
         let unknown = reply(
