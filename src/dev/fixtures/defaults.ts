@@ -42,6 +42,10 @@ import type {
   PrOverview,
   RemoteStatus,
   FanOut,
+  ConnectorView,
+  RoundtableActivity,
+  RoundtableParticipant,
+  RoundtableTurn,
 } from "../../types/domain";
 import { emit } from "../tauri-shim/event";
 import type { FixtureMap } from "./registry";
@@ -1115,6 +1119,118 @@ export const fanoutDemo: FanOut = {
       tokens: 9_900,
       costUsd: 0,
       durationMs: 220_000,
+    },
+  ],
+};
+
+/// A job-mode room mid-flight, for the team view: the organizer delegated,
+/// one agent is editing, one waits in the queue and one asked the human.
+export const teamDemo: {
+  roster: RoundtableParticipant[];
+  connector: ConnectorView;
+  activities: RoundtableActivity[];
+  turns: RoundtableTurn[];
+} = {
+  roster: [
+    { id: "p1", name: "Opus", engine: "claude", model: "opus", role: "", roles: ["organizer"] },
+    { id: "p2", name: "Codex", engine: "codex", model: "medium", role: "", roles: ["implementer"] },
+    { id: "p3", name: "Sonnet", engine: "claude", model: "sonnet", role: "", roles: ["reviewer"] },
+    {
+      id: "p4",
+      name: "OpenCode",
+      engine: "opencode",
+      model: "anthropic/claude-sonnet-4-5",
+      role: "",
+      roles: ["planner"],
+    },
+  ],
+  connector: {
+    team: {
+      jobId: "room-job-429",
+      members: [
+        { id: "p1", roles: ["organizer"] },
+        { id: "p2", roles: ["implementer"] },
+        { id: "p3", roles: ["reviewer"] },
+        { id: "p4", roles: ["planner"] },
+      ],
+      revision: "initial",
+    },
+    tasks: [
+      {
+        id: "task-1",
+        jobId: "room-job-429",
+        sender: "p1",
+        recipient: "p2",
+        requestKey: "retry-429",
+        instructions: "Honour Retry-After on 429 in src/retry.ts and cover it with a test.",
+        kind: "task",
+        stage: "executing",
+        createdMs: NOW - 4 * 60_000,
+        updatedMs: NOW - 3 * 60_000,
+      },
+      {
+        id: "task-2",
+        jobId: "room-job-429",
+        sender: "p1",
+        recipient: "p3",
+        requestKey: "review-429",
+        instructions: "Review the retry change once it lands.",
+        kind: "review",
+        stage: "queued",
+        createdMs: NOW - 4 * 60_000,
+        updatedMs: NOW - 4 * 60_000,
+      },
+    ],
+    questions: [
+      {
+        id: "question-1",
+        jobId: "room-job-429",
+        sender: "p4",
+        body: "Should the retry cap stay at 5 attempts or follow the server's header?",
+        options: [],
+        status: "waiting",
+        createdMs: NOW - 2 * 60_000,
+      },
+    ],
+    reviews: [],
+    pendingJobs: [],
+  },
+  activities: [
+    {
+      id: "room-job-429",
+      authorId: "p2",
+      turn: 3,
+      kind: "tool",
+      label: "Edit",
+      text: "src/retry.ts",
+    },
+  ],
+  turns: [
+    {
+      id: "room-job-429",
+      authorId: "p1",
+      authorName: "Opus",
+      engine: "claude",
+      model: "opus",
+      text: "Codex implements the retry; Sonnet reviews it afterwards.",
+      turn: 1,
+      isHuman: false,
+      totalTokens: 18_400,
+      costUsd: 0.21,
+      kind: "kickoff",
+    },
+    {
+      id: "room-job-429",
+      authorId: "p4",
+      authorName: "OpenCode",
+      engine: "opencode",
+      model: "anthropic/claude-sonnet-4-5",
+      text: "I need one decision before planning the rollout.",
+      turn: 2,
+      isHuman: false,
+      totalTokens: 27_900,
+      costUsd: 0.04,
+      kind: "question",
     },
   ],
 };
