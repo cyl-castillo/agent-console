@@ -15,7 +15,7 @@ import {
   pendingSettings,
   pickMode,
   relaunchBlocked,
-} from "./composerSettings";
+} from "./composerSettingsRules";
 
 const CHECK = <Check aria-hidden />;
 
