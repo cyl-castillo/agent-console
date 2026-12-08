@@ -301,65 +301,89 @@ function ConfigForm() {
       </label>
 
       {draft.jobMode && (
-        <div className="rt-knobs">
-          <label className="rt-toggle rt-toggle-inline">
-            <input
-              type="checkbox"
-              checked={draft.reviewRequired}
-              onChange={(e) => setDraft({ reviewRequired: e.target.checked })}
-            />
-            <span className="rt-toggle-text">
-              <span className="rt-toggle-title">Require a review</span>
-              <span className="rt-toggle-hint">
-                A participant with the reviewer role approves the result before the job closes;
-                "changes" sends a correction back.
-              </span>
-            </span>
-          </label>
-          <label className="rt-field rt-field-sm">
-            <span>max corrections</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              value={draft.maxCorrections}
-              onChange={(e) => setDraft({ maxCorrections: Number(e.target.value) })}
-            />
-          </label>
-          <label className="rt-field rt-field-sm">
-            <span>max agents</span>
-            <input
-              type="number"
-              min={0}
-              max={MAX_ROOM_AGENTS}
-              value={draft.maxAgents}
-              aria-describedby="rt-max-agents-hint"
-              onChange={(e) => setDraft({ maxAgents: Number(e.target.value) })}
-            />
-          </label>
-          <span id="rt-max-agents-hint" className="rt-toggle-hint">
-            {agentCeiling(draft.maxAgents, draft.participants.length) > 0
-              ? `The organizer may add agents by itself until the team has ${agentCeiling(draft.maxAgents, draft.participants.length)}. Each one copies the engine and model of a participant above, and is recorded in the ledger.`
-              : `0, or no more than the ${draft.participants.length} above — the team stays exactly as you set it. Raise it (up to ${MAX_ROOM_AGENTS}) to let the organizer add agents by itself.`}
-          </span>
-          {draft.allowEdits && (
+        <>
+          <div className="rt-knobs">
             <label className="rt-toggle rt-toggle-inline">
               <input
                 type="checkbox"
-                checked={draft.confirmLanding}
-                onChange={(e) => setDraft({ confirmLanding: e.target.checked })}
+                checked={draft.reviewRequired}
+                onChange={(e) => setDraft({ reviewRequired: e.target.checked })}
               />
               <span className="rt-toggle-text">
-                <span className="rt-toggle-title">Confirm before landing</span>
+                <span className="rt-toggle-title">Require a review</span>
                 <span className="rt-toggle-hint">
-                  {draft.confirmLanding
-                    ? "On — the job merges the base and gets reviewed, then waits for you to land it on the base branch."
-                    : "Off — the job lands on the base branch by itself once approved."}
+                  A participant with the reviewer role approves the result before the job closes;
+                  "changes" sends a correction back.
                 </span>
               </span>
             </label>
-          )}
-        </div>
+            <label className="rt-field rt-field-sm">
+              <span>max corrections</span>
+              <input
+                type="number"
+                min={0}
+                max={10}
+                value={draft.maxCorrections}
+                onChange={(e) => setDraft({ maxCorrections: Number(e.target.value) })}
+              />
+            </label>
+            {draft.allowEdits && (
+              <label className="rt-toggle rt-toggle-inline">
+                <input
+                  type="checkbox"
+                  checked={draft.confirmLanding}
+                  onChange={(e) => setDraft({ confirmLanding: e.target.checked })}
+                />
+                <span className="rt-toggle-text">
+                  <span className="rt-toggle-title">Confirm before landing</span>
+                  <span className="rt-toggle-hint">
+                    {draft.confirmLanding
+                      ? "On — the job merges the base and gets reviewed, then waits for you to land it on the base branch."
+                      : "Off — the job lands on the base branch by itself once approved."}
+                  </span>
+                </span>
+              </label>
+            )}
+          </div>
+          <div className="rt-knobs">
+            <label className="rt-toggle rt-toggle-inline" data-testid="rt-spawn-toggle">
+              <input
+                type="checkbox"
+                checked={draft.maxAgents > 0}
+                onChange={(e) =>
+                  setDraft({
+                    maxAgents: e.target.checked
+                      ? Math.min(MAX_ROOM_AGENTS, draft.participants.length + 2)
+                      : 0,
+                  })
+                }
+              />
+              <span className="rt-toggle-text">
+                <span className="rt-toggle-title">Let the organizer add agents by itself</span>
+                <span id="rt-max-agents-hint" className="rt-toggle-hint">
+                  {draft.maxAgents === 0
+                    ? "Off — the team stays exactly as you set it above."
+                    : agentCeiling(draft.maxAgents, draft.participants.length) > 0
+                      ? `On — the organizer may add agents until the team has ${agentCeiling(draft.maxAgents, draft.participants.length)}. Each one copies the engine and model of a participant above, and is recorded in the ledger.`
+                      : `On, but the limit is not above the ${draft.participants.length} you already have, so nobody can be added. Raise it (up to ${MAX_ROOM_AGENTS}).`}
+                </span>
+              </span>
+            </label>
+            {draft.maxAgents > 0 && (
+              <label className="rt-field rt-field-sm">
+                <span>team size limit</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={MAX_ROOM_AGENTS}
+                  value={draft.maxAgents}
+                  aria-describedby="rt-max-agents-hint"
+                  onChange={(e) => setDraft({ maxAgents: Number(e.target.value) })}
+                />
+              </label>
+            )}
+          </div>
+        </>
       )}
 
       {message && (
