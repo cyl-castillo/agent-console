@@ -18,6 +18,7 @@ import {
   proofEvents,
   prOverview,
   teamDemo,
+  teamClosedDemo,
 } from "../dev/fixtures/defaults";
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
@@ -422,6 +423,31 @@ export const WorkRoomTeam = scenario({
       connector: teamDemo.connector,
       activities: teamDemo.activities,
       turns: teamDemo.turns,
+      view: "team",
+    }),
+});
+/// A closed job where one delegation failed: the failed agent keeps its
+/// state and reason, the organizer's last word is the result, and the
+/// steps are listed in order.
+export const WorkRoomTeamClosed = scenario({
+  destination: "work",
+  tab: "roundtable",
+  fixtures: { roundtable_connector_state: teamClosedDemo.connector },
+  after: () =>
+    useRoundtableStore.setState({
+      runId: "room-job-ui",
+      phase: "done",
+      readOnly: false,
+      problem: "Find how to make the agents panel read as a professional tool",
+      jobMode: true,
+      turn: 4,
+      targetTurns: 6,
+      totalTokens: 62_400,
+      approxCostUsd: 0.57,
+      roster: teamClosedDemo.roster,
+      connector: teamClosedDemo.connector,
+      activities: teamClosedDemo.activities,
+      turns: teamClosedDemo.turns,
       view: "team",
     }),
 });

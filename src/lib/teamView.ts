@@ -25,6 +25,23 @@ export interface TeamAgent {
   task: ConnectorTask | null;
   /// Its question the room is waiting on, when there is one.
   question: ConnectorQuestion | null;
+  /// Why its task failed, when it did. Shown as written by the room.
+  failure: string | null;
+}
+
+/// One line of what happened in the room, oldest first.
+export interface TeamEvent {
+  id: string;
+  atMs: number;
+  kind: "delegated" | "result" | "failed" | "cancelled" | "question" | "answer" | "review";
+  /// Participant id of who acted; "human" for your answer.
+  from: string;
+  /// Participant id it was addressed to, when it has one.
+  to: string | null;
+  /// Short label of the step ("task", "review · approved"…).
+  label: string;
+  /// The instructions, the result, the reason or the question, in full.
+  text: string;
 }
 
 export interface TeamModel {
@@ -34,6 +51,12 @@ export interface TeamModel {
   agents: TeamAgent[];
   working: number;
   needsYou: number;
+  failed: number;
+  events: TeamEvent[];
+  /// What the organizer said last once the job is closed: its result as the
+  /// human reads it. Null while it runs, when it was stopped, or in a room
+  /// with no organizer.
+  answer: string | null;
 }
 
 export interface TeamInput {
@@ -56,6 +79,103 @@ const STAGE_LABEL: Record<ConnectorTask["stage"], string> = {
 };
 
 export const taskStageLabel = (stage: ConnectorTask["stage"]) => STAGE_LABEL[stage];
+
+/// A task that ended badly: its turn failed, or its result never reached
+/// the sender. The stage alone does not say it (a failed task still gets
+/// "delivered" once the sender has been told).
+export const taskFailed = (t: ConnectorTask) =>
+  t.outcome === "failed" || t.stage === "delivery_failed";
+
+/// The stage as the human should read it: a failure wins over where the
+/// task sits in the queue.
+export const taskLabel = (t: ConnectorTask) =>
+  t.outcome === "failed" ? "failed" : STAGE_LABEL[t.stage];
+
+/// The room's connector history as one list, oldest first. A step that
+/// shares its time with another keeps the order it was built in.
+export function buildEvents(connector: ConnectorView | null): TeamEvent[] {
+  if (!connector) return [];
+  const out: TeamEvent[] = [];
+  for (const t of connector.tasks) {
+    out.push({
+      id: `${t.id}-sent`,
+      atMs: t.createdMs,
+      kind: "delegated",
+      from: t.sender,
+      to: t.recipient,
+      label: t.kind,
+      text: t.instructions,
+    });
+    if (taskFailed(t)) {
+      out.push({
+        id: `${t.id}-end`,
+        atMs: t.updatedMs,
+        kind: "failed",
+        from: t.recipient,
+        to: t.sender,
+        label: t.outcome === "failed" ? `${t.kind} failed` : "delivery failed",
+        text: t.error || "No reason was recorded.",
+      });
+    } else if (t.stage === "cancelled") {
+      out.push({
+        id: `${t.id}-end`,
+        atMs: t.updatedMs,
+        kind: "cancelled",
+        from: t.recipient,
+        to: t.sender,
+        label: `${t.kind} cancelled`,
+        text: t.error ?? "",
+      });
+    } else if (t.stage === "ready" || t.stage === "delivering" || t.stage === "delivered") {
+      out.push({
+        id: `${t.id}-end`,
+        atMs: t.updatedMs,
+        kind: "result",
+        from: t.recipient,
+        to: t.sender,
+        label: `${t.kind} result`,
+        text: t.result ?? "",
+      });
+    }
+  }
+  for (const q of connector.questions) {
+    out.push({
+      id: `${q.id}-asked`,
+      atMs: q.createdMs,
+      kind: "question",
+      from: q.sender,
+      to: null,
+      label: "asked you",
+      text: q.body,
+    });
+    if (q.answer) {
+      out.push({
+        id: `${q.id}-answer`,
+        atMs: q.answer.answeredMs,
+        kind: "answer",
+        from: "human",
+        to: q.sender,
+        label: "you answered",
+        text: q.answer.body,
+      });
+    }
+  }
+  for (const r of connector.reviews) {
+    out.push({
+      id: r.id,
+      atMs: r.createdMs,
+      kind: "review",
+      from: r.participant,
+      to: null,
+      label: r.verdict === "approved" ? "review · approved" : "review · changes",
+      text: r.body,
+    });
+  }
+  return out
+    .map((e, i) => ({ e, i }))
+    .sort((a, b) => a.e.atMs - b.e.atMs || a.i - b.i)
+    .map(({ e }) => e);
+}
 
 const isOpen = (t: ConnectorTask) =>
   t.stage !== "delivered" && t.stage !== "cancelled" && t.stage !== "delivery_failed";
@@ -109,9 +229,14 @@ export function buildTeam(input: TeamInput): TeamModel {
     } else if (live === p.id) {
       state = "working";
       doing = liveLine(input, p.id);
+    } else if ((input.phase === "done" || input.phase === "stopped") && task && taskFailed(task)) {
+      // A closed room does not turn a failure into "done": the card keeps
+      // saying what the delegation list says.
+      state = "failed";
+      doing = task.outcome === "failed" ? "Its task failed" : "Its result was not handed back";
     } else if (input.phase === "done") {
       state = "done";
-      doing = "The job is closed";
+      doing = task ? "Finished its task" : "The room is closed";
     } else if (input.phase === "stopped") {
       state = "stopped";
       doing = "The room was stopped";
@@ -120,9 +245,9 @@ export function buildTeam(input: TeamInput): TeamModel {
       doing = "Its turn ended in an error";
     } else if (open) {
       doing = `Task ${STAGE_LABEL[open.stage]}`;
-    } else if (task?.outcome === "failed") {
+    } else if (task && taskFailed(task)) {
       state = "failed";
-      doing = task.error || "Its last task failed";
+      doing = task.outcome === "failed" ? "Its task failed" : "Its result was not handed back";
     } else if (input.phase === "paused") {
       doing = "Paused";
     } else if (sent > 0) {
@@ -140,15 +265,23 @@ export function buildTeam(input: TeamInput): TeamModel {
       turns,
       task,
       question,
+      failure: task && taskFailed(task) ? task.error || "No reason was recorded." : null,
     };
   };
 
   const all = input.roster.map(toAgent);
   const organizer = all.find((a) => a.roles.includes("organizer")) ?? null;
+  const said = organizer
+    ? input.turns.filter((t) => !t.isHuman && t.authorId === organizer.id)
+    : [];
+  const answer = input.phase === "done" ? said[said.length - 1]?.text.trim() || null : null;
   return {
     organizer,
     agents: all.filter((a) => a !== organizer),
     working: all.filter((a) => a.state === "working").length,
     needsYou: all.filter((a) => a.state === "needs-you").length,
+    failed: all.filter((a) => a.state === "failed").length,
+    events: buildEvents(input.connector),
+    answer,
   };
 }

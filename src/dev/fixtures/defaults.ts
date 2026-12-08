@@ -1235,6 +1235,111 @@ export const teamDemo: {
   ],
 };
 
+/// A closed job where one delegation failed and another delivered: the
+/// team view must show the failure with its reason, not "done".
+export const teamClosedDemo: typeof teamDemo = {
+  roster: [
+    {
+      id: "p1",
+      name: "Opus",
+      engine: "claude",
+      model: "opus",
+      role: "",
+      roles: ["organizer", "implementer", "reviewer", "planner", "consultant"],
+    },
+    { id: "p2", name: "Codex", engine: "codex", model: "medium", role: "", roles: ["implementer"] },
+    { id: "p3", name: "Sonnet", engine: "claude", model: "sonnet", role: "", roles: ["reviewer"] },
+  ],
+  connector: {
+    team: {
+      jobId: "room-job-ui",
+      members: [
+        { id: "p1", roles: ["organizer", "implementer", "reviewer", "planner", "consultant"] },
+        { id: "p2", roles: ["implementer"] },
+        { id: "p3", roles: ["reviewer"] },
+      ],
+      revision: "initial",
+    },
+    tasks: [
+      {
+        id: "task-1",
+        jobId: "room-job-ui",
+        sender: "p1",
+        recipient: "p2",
+        requestKey: "survey-ui",
+        instructions:
+          "Context: Tauri 2 + React 19 app. Survey the agents panel and list the five changes that would make it read as a professional tool, each with the file it touches.",
+        kind: "task",
+        stage: "delivered",
+        outcome: "failed",
+        error: "codex exited with status 1: not signed in. Run `codex login` and try again.",
+        createdMs: NOW - 9 * 60_000,
+        updatedMs: NOW - 8 * 60_000,
+      },
+      {
+        id: "task-2",
+        jobId: "room-job-ui",
+        sender: "p1",
+        recipient: "p3",
+        requestKey: "review-ui",
+        instructions: "Read src/app/v2/TeamView.tsx and say what a first-time user cannot tell.",
+        kind: "consult",
+        stage: "delivered",
+        outcome: "succeeded",
+        result:
+          "Three gaps: a failed task reads as done, the reason of a failure is nowhere, and the order of events is not shown.",
+        createdMs: NOW - 7 * 60_000,
+        updatedMs: NOW - 5 * 60_000,
+      },
+    ],
+    questions: [],
+    reviews: [],
+    pendingJobs: [],
+  },
+  activities: [],
+  turns: [
+    {
+      id: "room-job-ui",
+      authorId: "p1",
+      authorName: "Opus",
+      engine: "claude",
+      model: "opus",
+      text: "Codex surveys the panel; Sonnet reads the team view.",
+      turn: 1,
+      isHuman: false,
+      totalTokens: 21_000,
+      costUsd: 0.2,
+      kind: "kickoff",
+    },
+    {
+      id: "room-job-ui",
+      authorId: "p3",
+      authorName: "Sonnet",
+      engine: "claude",
+      model: "sonnet",
+      text: "Three gaps: a failed task reads as done, the reason of a failure is nowhere, and the order of events is not shown.",
+      turn: 3,
+      isHuman: false,
+      totalTokens: 44_000,
+      costUsd: 0.06,
+      kind: "consult",
+    },
+    {
+      id: "room-job-ui",
+      authorId: "p1",
+      authorName: "Opus",
+      engine: "claude",
+      model: "opus",
+      text: "Codex could not run (it is not signed in), so this rests on Sonnet's reading only.\n\n1. Show a failed task as failed.\n2. Show why it failed.\n3. Show the order of events.",
+      turn: 4,
+      isHuman: false,
+      totalTokens: 62_400,
+      costUsd: 0.31,
+      kind: "return",
+    },
+  ],
+};
+
 export const rooms: RoomSummary[] = [
   {
     id: "room-backoff",
