@@ -7,7 +7,7 @@ import type {
   RoundtableParticipant,
   RoundtableTurn,
 } from "../types/domain";
-import { buildTeam, taskStageLabel, type TeamInput } from "./teamView";
+import { buildEvents, buildTeam, taskLabel, taskStageLabel, type TeamInput } from "./teamView";
 
 const roster: RoundtableParticipant[] = [
   { id: "p1", name: "Opus", engine: "claude", model: "opus", role: "", roles: ["organizer"] },
@@ -163,7 +163,36 @@ describe("buildTeam", () => {
     const failed = task({ stage: "delivered", outcome: "failed", error: "model unavailable" });
     const team = buildTeam(input({ connector: view({ tasks: [failed] }) }));
     expect(team.agents[0].state).toBe("failed");
-    expect(team.agents[0].doing).toBe("model unavailable");
+    expect(team.agents[0].doing).toBe("Its task failed");
+    expect(team.agents[0].failure).toBe("model unavailable");
+    expect(team.failed).toBe(1);
+  });
+
+  it("closing the job does not turn a failed task into done", () => {
+    const failed = task({ stage: "delivered", outcome: "failed", error: "not signed in" });
+    const team = buildTeam(input({ phase: "done", connector: view({ tasks: [failed] }) }));
+    expect(team.agents[0].state).toBe("failed");
+    expect(team.agents[0].failure).toBe("not signed in");
+    expect(team.organizer?.state).toBe("done");
+    expect(taskLabel(failed)).toBe("failed");
+  });
+
+  it("a failure with no reason says so instead of staying empty", () => {
+    const failed = task({ stage: "delivery_failed" });
+    const team = buildTeam(input({ connector: view({ tasks: [failed] }) }));
+    expect(team.agents[0].failure).toBe("No reason was recorded.");
+    expect(team.agents[0].doing).toBe("Its result was not handed back");
+  });
+
+  it("the answer is the organizer's last word, and only once the job is closed", () => {
+    const turns = [
+      turn({ id: "a", text: "Plan" }),
+      turn({ id: "b", authorId: "p2", text: "Patch" }),
+      turn({ id: "c", text: " Summary of the job " }),
+    ];
+    expect(buildTeam(input({ turns })).answer).toBeNull();
+    expect(buildTeam(input({ turns, phase: "stopped" })).answer).toBeNull();
+    expect(buildTeam(input({ turns, phase: "done" })).answer).toBe("Summary of the job");
   });
 
   it("a closed or stopped room closes every agent", () => {
@@ -179,5 +208,58 @@ describe("taskStageLabel", () => {
   it("names every stage in plain words", () => {
     expect(taskStageLabel("executing")).toBe("in progress");
     expect(taskStageLabel("delivery_failed")).toBe("delivery failed");
+  });
+});
+
+describe("buildEvents", () => {
+  it("is empty without a connector", () => {
+    expect(buildEvents(null)).toEqual([]);
+  });
+
+  it("lists each delegation and how it ended, oldest first", () => {
+    const events = buildEvents(
+      view({
+        tasks: [
+          task({ id: "t2", createdMs: 30, updatedMs: 40, stage: "delivered", result: "Done" }),
+          task({ id: "t1", createdMs: 10, updatedMs: 20, stage: "ready", outcome: "failed" }),
+          task({ id: "t3", createdMs: 50, updatedMs: 50 }),
+        ],
+      }),
+    );
+    expect(events.map((e) => `${e.id}:${e.kind}`)).toEqual([
+      "t1-sent:delegated",
+      "t1-end:failed",
+      "t2-sent:delegated",
+      "t2-end:result",
+      "t3-sent:delegated",
+    ]);
+    expect(events[1]).toMatchObject({ from: "p2", to: "p1", text: "No reason was recorded." });
+  });
+
+  it("includes questions with your answer, and reviews", () => {
+    const events = buildEvents(
+      view({
+        questions: [
+          question({
+            createdMs: 5,
+            status: "answered",
+            answer: { body: "Keep it", answeredMs: 9, delivered: true },
+          }),
+        ],
+        reviews: [
+          {
+            id: "r1",
+            jobId: "room-1",
+            participant: "p3",
+            revision: "initial",
+            verdict: "changes",
+            body: "Missing test",
+            createdMs: 7,
+          },
+        ],
+      }),
+    );
+    expect(events.map((e) => e.label)).toEqual(["asked you", "review · changes", "you answered"]);
+    expect(events[2].from).toBe("human");
   });
 });
