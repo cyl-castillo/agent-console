@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "agent-console"
-version = "0.101.0"
+version = "0.101.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
