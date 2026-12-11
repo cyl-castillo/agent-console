@@ -629,6 +629,8 @@ mod tests {
             agent_session_id: Some("resume-handle-xyz".into()),
             name_suggested: Some(true),
             model: Some("opus".into()),
+            mode: None,
+            effort: None,
             worktree: None,
             agent_id: None,
             runs_in: None,
@@ -709,6 +711,7 @@ mod tests {
             job: None,
             origin_room_id: None,
             base_branch: None,
+            max_agents: 0,
         };
         let r = scrub_room(room);
         assert!(r.resume.is_empty(), "engine resume refs must not travel");
@@ -941,6 +944,7 @@ mod tests {
             job: None,
             origin_room_id: None,
             base_branch: None,
+            max_agents: 0,
         };
         state.roundtable.rooms().save_room(&room, &src).unwrap();
 

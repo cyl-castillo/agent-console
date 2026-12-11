@@ -10,6 +10,7 @@ import { fmtUsd } from "../../../lib/usageStats";
 import { useProofStore, type TimelineTurn } from "../../../stores/proofStore";
 import {
   checkGlyph,
+  checkNote,
   checkTitle,
   checkTone,
   verificationGlyph,
@@ -130,6 +131,13 @@ export function TurnDetail() {
         {turn.interrupted && <Chip tone="warn">interrupted</Chip>}
         {turn.rewound && <Chip tone="warn">rewound here</Chip>}
         {turn.skill && <Chip tone="accent" mono>{`/${turn.skill}`}</Chip>}
+        {turn.permissionMode && (
+          <Tooltip content="The permission mode the engine reported when this prompt was submitted. It is the engine's own word, recorded in the ledger — the console did not set or enforce it.">
+            <span>
+              <Chip mono data-testid="turn-mode">{`mode: ${turn.permissionMode}`}</Chip>
+            </span>
+          </Tooltip>
+        )}
         {turn.usage && (
           <Tooltip
             content={`This turn, from ${turn.usage.engine}'s own ${turn.usage.source}${turn.usage.tokensOut !== undefined ? ` · ${turn.usage.tokensOut.toLocaleString()} output tokens` : ""}${turn.usage.tokensIn !== undefined ? ` · ${turn.usage.tokensIn.toLocaleString()} input` : ""}${turn.usage.costUsd !== undefined && turn.usage.engine === "claude" ? ` · session so far ${fmtUsd(turn.usage.costUsd)}` : ""}${turn.usage.quota?.sevenDayPct !== undefined ? ` · plan week ${Math.round(turn.usage.quota.sevenDayPct)}% used` : ""}`}
@@ -264,11 +272,14 @@ export function TurnDetail() {
         <Section title="Checks">
           <div className="flex flex-wrap gap-1">
             {turn.checks.map((c, i) => (
-              <Chip key={i} mono tone={checkTone(c.status)} title={checkTitle(c.status)}>
+              <Chip
+                key={i}
+                mono
+                tone={checkTone(c.status)}
+                title={checkTitle(c.status, c.exitCodeOf)}
+              >
                 {c.kind ?? "check"} {checkGlyph(c.status)} {c.command}
-                {c.status === "failed" && c.exitCode !== undefined ? ` exit ${c.exitCode}` : ""}
-                {c.status === "empty" ? " · ran 0 tests" : ""}
-                {c.status === "unknown" ? " · exit unknown" : ""}
+                {checkNote(c)}
               </Chip>
             ))}
           </div>

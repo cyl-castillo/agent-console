@@ -3,17 +3,25 @@ import { AlwaysPanel } from "../../components/ApprovalModal";
 import { commitAlways, decideApproval } from "../../lib/approvalActions";
 import { describe, editPreview } from "../../lib/approvalPreview";
 import { tierFor } from "../../lib/decisions";
+import { isPlanRequest } from "../../lib/planDecision";
 import { resolveApprovalEngine, suggestRules } from "../../permissions/rules";
 import type { Scope } from "../../permissions/types";
 import { useTerminalsStore } from "../../stores/terminalsStore";
 import type { ApprovalRequest } from "../../types/domain";
 import { Chip } from "../../ui/Chip";
 import { DecisionCard } from "../../ui/DecisionCard";
+import { PlanDecision } from "./PlanDecision";
 
-/// A pending approval as an Inbox card. Same decisions as the modal (deny /
+/// A pending approval as a card, in the thread and in the Inbox. A plan the
+/// agent presented gets its own card (U4a); everything else is a tool call.
+export function ApprovalDecision(props: { req: ApprovalRequest; index: number; total: number }) {
+  return isPlanRequest(props.req) ? <PlanDecision {...props} /> : <ToolDecision {...props} />;
+}
+
+/// A tool call waiting for approval. Same decisions as the modal (deny /
 /// always / approve once), same rule store; the card adds the tier, the
 /// preview the tier demands and, for high tier, the typed word.
-export function ApprovalDecision({
+function ToolDecision({
   req,
   index,
   total,

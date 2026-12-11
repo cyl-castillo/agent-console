@@ -1,3 +1,4 @@
+import { isPlanRequest } from "../lib/planDecision";
 import { create } from "zustand";
 import { ipc } from "../ipc/tauri";
 import { tierFor, type DecisionTier } from "../lib/decisions";
@@ -113,6 +114,9 @@ export const useSponsorStore = create<SponsorState>((set, get) => ({
   consider: async (req) => {
     const { project, sponsor } = get();
     if (!project || !sponsor?.autoApprove) return false;
+    // U4a: a plan is the human's to decide; no policy approves one (the
+    // backend refuses it too).
+    if (isPlanRequest(req)) return false;
     if (useSessionStore.getState().project?.root !== project) return false;
     const sessions = useTerminalsStore.getState().sessions;
     const session = sessions.find((s) => s.id === req.termId);

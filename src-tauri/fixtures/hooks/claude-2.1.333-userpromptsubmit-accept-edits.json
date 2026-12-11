@@ -1,0 +1,10 @@
+{
+  "session_id": "a877998a-0506-44ef-9aa3-b00bd082524f",
+  "transcript_path": "/home/u/.claude/projects/-home-u-proj/a877998a-0506-44ef-9aa3-b00bd082524f.jsonl",
+  "cwd": "/home/u/proj",
+  "scratchpad_dir": "/tmp/claude-1000/-home-u-proj/a877998a-0506-44ef-9aa3-b00bd082524f/scratchpad",
+  "prompt_id": "6f0660ce-201e-4474-8253-2f21228f5bd7",
+  "permission_mode": "acceptEdits",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "reply with the single word ok"
+}

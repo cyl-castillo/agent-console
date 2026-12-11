@@ -1,4 +1,4 @@
-import { isTabEnabled } from "../../stores/modulesStore";
+import { isTabEnabled, useModulesStore } from "../../stores/modulesStore";
 import { useShellStore } from "../../stores/shellStore";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
 import { Row } from "../../ui/Row";
@@ -16,6 +16,8 @@ export function ListPane() {
   const tab = useWorkbenchStore((s) => s.tab);
   const setTab = useWorkbenchStore((s) => s.setTab);
   const openRoom = useRoundtableStore((s) => s.openRoom);
+  // Re-render when a module is switched on or off in Modules.
+  useModulesStore((s) => s.disabled);
   // Opening a saved room re-hydrates the Room panel read-only and shows it.
   const onOpenRoom = (id: string) => {
     void openRoom(id);
@@ -43,6 +45,17 @@ export function ListPane() {
           </section>
         );
       })}
+      {destination === "settings" && (
+        <section className="mb-2">
+          <SectionHeader title="Workspace" />
+          <Row
+            title="Modules…"
+            subtitle="Switch parts of the console on or off"
+            onClick={() => window.dispatchEvent(new CustomEvent("ac:open-modules"))}
+            data-testid="list-modules"
+          />
+        </section>
+      )}
       {destination === "work" && isTabEnabled("roundtable") && (
         <section className="mb-2 min-h-0" data-testid="saved-rooms">
           <SectionHeader title="Saved rooms" />

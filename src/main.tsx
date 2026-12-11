@@ -1,3 +1,5 @@
+// First: decides new vs existing install before any store writes a key.
+import "./lib/installProfile";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";

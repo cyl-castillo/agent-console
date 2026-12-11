@@ -11,9 +11,13 @@ palette registry and to this document.
 
 | id | opens |
 | --- | --- |
+| `nav.inbox` | the Inbox (what is waiting on the human) |
+| `nav.sessions` | Sessions (the list and the active conversation) |
+| `nav.turns` | Proof → Turns |
 | `nav.terminal` | the Conversation tab of Sessions (the terminal is its drawer) |
 | `nav.changes` | the Changes tab |
 | `nav.preview` | the Preview tab |
+| `nav.agent_tasks` | the Agent tasks tab (subagents and background commands of the session; read-only) |
 | `nav.skills` | Coach → Skills |
 | `nav.advisor` | Coach → Advisor |
 | `nav.learning` | Coach → Learning |
@@ -31,6 +35,7 @@ palette registry and to this document.
 | `nav.jobs` | Jobs board |
 | `nav.schedule` | Schedule |
 | `nav.watch` | Watch (experimental module, off by default) |
+| `nav.worktrees` | Worktrees (every worktree of the project; merge or discard, each behind its own confirmation) |
 | `nav.assistant` | Assistant (experimental module, off by default) |
 | `nav.transfer` | Export / import |
 | `nav.feedback` | Feedback |
@@ -49,8 +54,9 @@ palette registry and to this document.
 
 | id | does |
 | --- | --- |
-| `session.new` | start a new session in this project |
+| `session.new` | open the new-session chooser (agent, model, folder, worktree); Enter starts with the agent and model used last. To start one without a human, the MCP server's `new_session` tool |
 | `session.close` | close the active session (confirms when live) |
+| `session.filter` | open Sessions with the cursor in the list's filter (name, branch or engine); `/` does the same from the list |
 | `prompt.rerun_last` | type the last prompt again |
 | `prompt.composer` | toggle the prompt composer |
 | `snapshot.restore_latest` | restore the latest per-turn snapshot |

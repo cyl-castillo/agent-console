@@ -103,10 +103,31 @@ ProofEvent {
   prev_hash, hash     // hash-chain sobre JSON canónico (JCS)
 }
 ```
+- **Versión del formato de línea** (`schemaVersion`, primer miembro, cubierto por el hash):
+  una línea sin el campo es formato 1 (todo lo escrito hasta v0.98); desde v0.99 las líneas
+  nuevas llevan `"schemaVersion":2`, que es el mismo registro con el campo presente. `hash`
+  sigue siendo el último miembro. Un ledger puede mezclar formatos y verifica igual, porque el
+  recómputo es sobre los bytes crudos de cada línea. Una build no agrega líneas a un ledger
+  que contiene un formato más nuevo que el suyo, ni lo trunca; `verify` informa desde qué
+  `seq` empieza lo que no conoce. Fixtures: `src-tauri/fixtures/ledgers/`.
 - Persistencia: JSONL append-only por proyecto en `~/.local/share/agent-console/proof/`,
   calcado de `activity_service.rs` (atomic, crash-safe) pero **sin trim** (retención = valor).
 - Anclaje barato: head hash publicado como `refs/agent-console/proof-head` y como trailer en
   commits del agente.
+- **Digests sin sal en los payloads** (qué cubre cada uno):
+  - `approval_request.input.sha256` / `bytes` (sólo cuando el input supera 4 KB y queda como
+    `{truncated, preview, sha256, bytes}`): SHA-256 y largo del JSON compacto del input **ya
+    redactado** — cuerpos de archivo reemplazados por su digest y secretos enmascarados, la misma
+    forma que el ledger habría guardado si entraba. Quien tiene el input real aplica las mismas
+    reglas y hashea el resultado. No es el hash del input tal como lo mandó el hook.
+  - `tool_result.commandSha256` (sólo con `commandTruncated`) y `tool_result.outputSha256`:
+    SHA-256 del texto **sin redactar** (la línea de comando completa, la salida completa),
+    calculado en el hook, que no tiene reglas de redacción. **Limitación conocida:** el digest no
+    revela el texto, pero quien ya conoce todos los demás bytes puede probar candidatos contra él
+    cuando el secreto es de baja entropía (un password corto, un PIN); un token aleatorio largo no
+    queda expuesto. Lo mismo vale para el `sha256` de un cuerpo de archivo
+    (`{sha256, bytes, redacted: "file body"}`). Queda como follow-up (digest con clave o sobre la
+    forma redactada).
 
 ### Cambios concretos sobre lo existente
 1. `hooks_service.rs::respond()` — dejar de borrar req/res de approvals; emitir
@@ -131,7 +152,10 @@ ProofEvent {
   génesis `lifecycle/session_start`, cierre `lifecycle/session_end` con `session_hash`,
   `sequence_number` sin huecos, `trust_level` L1 (identificado y registrado de forma
   independiente, no atestado criptográficamente). `action_detail` conserva `testigo_seq`,
-  `testigo_hash` y el payload: las dos cadenas se referencian. Se escribe junto a un
+  `testigo_hash` y el payload: las dos cadenas se referencian. El payload sale redactado
+  (secretos con forma de token en cualquier texto, y el nombre de cuenta en rutas de home);
+  el registro donde pasó lleva `redacted: true` y su `testigo_hash` sigue nombrando la línea
+  original, que queda en la máquina. Se escribe junto a un
   `aat-verify.mjs` sin dependencias (`node aat-verify.mjs *.jsonl`) y un README con la tabla
   de mapeo; cualquier verificador del borrador (p. ej. `last-record`) también sirve. Código:
   `src-tauri/src/services/aat_export.rs`; entrada en Proof → "audit trail".
@@ -148,7 +172,13 @@ ProofEvent {
   deterministas que el modelo no puede rebajar (test editado junto al código que cubre sin que el
   prompt lo pidiera → `block`; resumen que dice "tests pass" sin `check_run` **passed** → `high`;
   desde F1a (2026-10-23) un `check_run` solo es `passed` con exit 0 conocido — `empty` (exit 0 sin
-  correr tests), `unknown` (sin exit code visible) e `interrupted` no cuentan; desde F1b OpenCode
+  correr tests), `unknown` (sin exit code visible) e `interrupted` no cuentan; desde 2026-11-24 el
+  exit code tiene que ser el del runner: si la línea termina con el status de otro comando
+  (`cargo test | tail`, `cargo test || true`, `cargo test; echo done`) o puede terminar en 0 sin
+  que el runner arranque (`false && cargo test; true`), el `check_run` es `unknown` y lleva
+  `exitCodeOf: "line"` (`"runner"` cuando el código habla del runner: comandos unidos por `&&`,
+  el runner al final de una lista, un pipeline bajo `set -o pipefail`). `set -e` no se acredita:
+  el wrapper de un engine puede hacer que el shell lo ignore; desde F1b OpenCode
   también deja `tool_result` por tool call vía su plugin testigo, con `observedVia: "plugin"`; desde
   **F1c** el reviewer lee el evento `verification` en vez de su propia lista de frases) y el
   veredicto del modelo, que solo puede endurecer. Se registra `review_verdict` (actor
@@ -204,14 +234,23 @@ ProofEvent {
   `budget_decision`.
 - **Trust de workspace (COMPETENCIA-2026-10 F4, 2026-10-23)**: antes de auto-lanzar un agente en una
   carpeta, la consola lista y hashea lo que esa carpeta inyecta en los agentes — hooks (`.claude/
-  settings*.json` con `hooks`, `.claude/hooks/`, `.codex/hooks.json`, `[hooks]` de `.codex/config.toml`),
+  settings*.json` con `hooks`, `statusLine`, `apiKeyHelper` u otro comando auxiliar, `.claude/hooks/`,
+  `.codex/hooks.json`, `[hooks]` o `notify` de `.codex/config.toml`),
   comando de setup (`.claude/worktree-setup.json`), plugins (`.opencode/plugins/`), MCP (`.mcp.json`,
-  `opencode.json(c)`, `mcp_servers` de Codex), rules (`.codex/rules/*.rules`), skills
-  (`.claude/skills/*/SKILL.md`), instrucciones (`CLAUDE.md`, `AGENTS.md`) — y pide la palabra del humano
+  `opencode.json(c)`, `mcp_servers` de Codex), rules (`.codex/rules/*.rules`, y `.claude/settings*.json`
+  sin comandos: `permissions` y `env` también cambian lo confiado), skills
+  (`.claude/skills/*/SKILL.md`), instrucciones (`CLAUDE.md`, `AGENTS.md`, `.claude/agents/`,
+  `.claude/commands/`) — y pide la palabra del humano
   en el Inbox (tier alto si hay archivos que ejecutan, medio si sólo instrucciones). Ambas respuestas
   se registran como `trust_decision {decision, digest, surface}` (actor `human`, `unbound`); el digest
   cambia → vuelve a preguntar (`changed`). Sin "trusted" el terminal no tipea el comando del agente:
-  espera la decisión (o, si fue "declined", deja el lanzamiento en manos del humano). Export IETF:
+  espera la decisión (o, si fue "declined", deja el lanzamiento en manos del humano). Los lanzamientos
+  sin terminal (salas, fan-out, revisor, scheduler, advisor, learning, asistente, harness lab) piden lo
+  mismo desde el backend: sin "trusted" sobre la carpeta del proyecto tal como está ahora no arrancan y
+  devuelven el motivo (`trust_service::launch_permit`; cada adaptador vuelve a preguntar justo antes de
+  arrancar un proceso, así que un fan-out o un experimento largo se cortan si la carpeta cambia). El
+  rechazo no es un evento nuevo: un job del scheduler lo deja como `job_run` con error y el asistente
+  como `assistant_turn` fallido; el resto no escribe nada porque nada corrió. Export IETF:
   decision / success (trusted) / denied (declined), fase pre_execution. Código: `trust_service.rs`,
   `commands/trust.rs`, `trustStore.ts`, `TrustDecision.tsx`, sección "workspace trust" en Permissions.
 - **El historial sigue al repo, no a la ruta (V1 F2b, 2026-11-19)**: `projects-index.json` guarda, por
@@ -298,6 +337,32 @@ ProofEvent {
   out" en Room (sólo con edición), tabla de comparación con apply/discard. Tests: tabla de identidades,
   config de job, facts por engine, fan-out real sobre un repo git temporal con runner scripted (dos
   gemelos → verified vs claim_contradicted → apply mergea y limpia), spec Playwright de la tabla.
+- **Salas en el ledger (ORQUESTADOR paso 2, 2026-12-07)**: una sala no dejaba línea propia; ahora es
+  un caso (`case_id = room:<id>`, sin turno ni terminal) escrito por `TestigoService::on_room`.
+  `room_started` (human): el humano abrió la sala — equipo (id, nombre, engine, modelo, roles), modo,
+  job mode, revisión, límites de turnos y tokens; el problema va recortado a 200 caracteres y pasa
+  por `redact_secrets`. Un follow-up aprobado (`create_task`) deja su `room_started` con
+  `originRoomId`. `agent_action` (actor `agent:<participante>`): cada llamada del conector que actúa
+  (`delegate_task`, `send_message`, `create_task`, `ask_user`, `submit_review`), aceptada o rechazada
+  (`ok`, `error`), con un resumen recortado y redactado; las de sólo lectura (`list_participants`,
+  `task_status`) no dejan línea. `room_answer` (human): la respuesta a un `ask_user`. `room_closed`:
+  `how` = stopped | discarded | closed | landed (human) o completed (console, cuando el job llega solo
+  a su fin). Export IETF: started/answer → decision; closed → decision si lo cerró el humano,
+  lifecycle si terminó solo; agent_action como siempre (tool_call, denied si `ok: false`). Sin cambio
+  de esquema: son kinds nuevos sobre la misma línea. `roundtable_stop` deja de ser un comando
+  síncrono (ahora escribe en disco). Tests: payload de apertura, resumen del conector, mapeo.
+- **El organizador crea agentes (ORQUESTADOR paso 3, 2026-12-07)**: `RoundtableConfig.max_agents`
+  (0 = equipo fijo, tope duro 8) es la política que fija el humano al abrir un job y viaja en
+  `room_started` (`maxAgents`). El organizador llama `spawn_agent(role, name?, like?)` por el conector;
+  `roundtable_service::plan_spawn` decide: sólo en job, sólo el organizador, sólo hasta el tope, rol de
+  lista cerrada (nunca otro organizer), engine y modelo copiados de un participante que configuró el
+  humano (`like`, por defecto el organizador — ningún string de modelo que venga del agente llega a
+  un argv), nombre saneado y recortado, y el equipo resultante vuelve a pasar `validate_job_config`
+  (el reviewer nunca es la identidad del productor). Aceptado → `agent_spawned` (actor `console`: la
+  consola lo creó en nombre del humano) con `requestedBy`, el participante, `agents` y
+  `policy: { maxAgents, setBy: "human" }`. Rechazado → `agent_action` con `ok: false` y el motivo;
+  nada se reintenta: el mensaje le dice al agente que delegue o use `ask_user`. Un follow-up hereda el
+  equipo pero no el tope. Export IETF: agent_spawned → decision / pre_execution.
 - **Fallback por presupuesto o cuota a OpenCode (COMPETENCIA-2026-10 F10, 2026-10-25)**: la tarjeta de
   presupuesto (`budget_reached`) y una tarjeta nueva de cuota (último turno cerrado por StopFailure
   `rate_limit`, sin handoff posterior) ofrecen "Continue in OpenCode": el catálogo vivo de OpenCode
@@ -444,6 +509,53 @@ ProofEvent {
   caída = export falla (nunca packet silenciosamente sin lo pedido). El verificador declara
   el token (imprint ✓, genTime escaneado) y entrega el .tsr + comandos `openssl ts -verify`
   — sin fingir verificación CMS en el browser. E2E real contra freetsa en test `#[ignore]`.
+- **U3c-1 — Modo vigente en el prompt (aditivo)** 2026-12-01: el evento `prompt` lleva
+  `payload.permissionMode` cuando el engine lo informa en su hook `UserPromptSubmit`
+  (`permission_mode`). Es lo que el engine DICE, no algo que la consola fije ni haga cumplir.
+  Claude informa el modo real (`default`, `acceptEdits`, `plan`, `auto`…; fixtures reales de
+  2.1.333). Codex 0.172 solo emite `default` o `bypassPermissions`: no distingue su modo Plan
+  ni sus perfiles de permisos. OpenCode no lo informa y el campo queda ausente. Solo se acepta
+  una palabra de letras ASCII (≤ 32); cualquier otra cosa se descarta. Sin bump de formato.
+- **U6a — El PR se crea desde la consola (`pr_created`, aditivo)** 2026-12-04: cuando el
+  humano crea el pull request desde Changes (título y descripción propuestos, editados y
+  enviados por él con un clic), queda un evento `pr_created` (actor `human`): `number`, `url`,
+  `headRef`, `baseRef`, `headSha`, `draft`, `title` (redactado) y los conteos de `evidence`
+  de la rama. Se escribe DESPUÉS de que `gh pr create` confirma: si gh lo rechaza no queda
+  ninguna línea diciendo que existe un PR. El `pr_link` de siempre (actor `console`) aparece
+  aparte, la primera vez que `pr_status` ve el PR. La descripción no se guarda en el ledger:
+  vive en GitHub. El PR se crea con el `gh` y el login del usuario; el cuerpo va por stdin.
+  No depende del engine. Export AAT: `decision` / `post_execution` / `success`. Sin bump de
+  formato.
+- **U5a — La revisión vuelve al agente (`review_comment`, aditivo)** 2026-12-03: cuando el
+  humano comenta líneas del diff en Changes y envía la revisión, queda UN evento
+  `review_comment` por lote (actor `human`): `count`, `comments` (cada uno con `path`
+  relativo al repo, `line`, `side` — `new`, u `old` para una línea eliminada — y `text`),
+  `truncated` y `deliveredAs: "prompt"`. Los comentarios viajan al agente como un solo prompt
+  tipeado por el PTY (por la cola de prompts); ese texto lo registra además el evento `prompt`
+  cuando dispara el hook del engine. Esta línea es la que dice que ese prompt fue una revisión
+  y de qué líneas. El texto pasa por la redacción de secretos y se acota (2000 caracteres por
+  comentario, 50 comentarios por lote); la ruta es un dato, nunca un nombre de archivo que se
+  abra. Se registra al enviar, antes de que el prompt salga: si el humano después quita el
+  prompt de la cola, la línea queda (dice que se envió a la cola, no que el agente lo leyó).
+  Los tres engines: es texto a la sesión. Export AAT: `decision` / `post_execution` /
+  `success`. Sin bump de formato.
+- **U4a — El plan es una decisión (`plan_decision`, aditivo)** 2026-12-03: cuando el agente
+  presenta un plan, la respuesta del humano queda como evento `plan_decision` (actor `human`),
+  ligado por `approvalId` al `approval_request` que trae el plan. `decision` es `approved`,
+  `rejected` o `changes_requested`; `where` dice dónde se decidió. La consola puede rechazar
+  un plan (`where: console`) pero NO aprobarlo: Claude 2.1.334 ignora el `allow` de un hook
+  para `ExitPlanMode` y pregunta en su propio diálogo, donde además se elige el modo
+  siguiente. Por eso la aprobación se registra cuando el engine la informa (`PostToolUse` de
+  `ExitPlanMode`): `where: terminal`, `observed: engine_report` (la consola vio el informe
+  del engine, no la tecla) y `permissionMode` con el modo en que quedó. Solo se registra para
+  un plan que esta consola vio presentar en ese terminal y no rechazó. Un plan rechazado en
+  el terminal no emite nada por hooks: su pedido queda cerrado como decidido fuera de la
+  consola (`approval_decision` `ask`/`external`), sin `plan_decision`. Ninguna superficie
+  aprueba un plan (tarjeta, modal, dispositivo emparejado, voz, política de sponsor):
+  `HooksService::respond` rechaza el `allow`. Solo Claude: Codex 0.173.0 y OpenCode presentan
+  el plan como mensaje, sin llamada a herramienta ni hook (fixture real del `Stop` de Codex,
+  que no trae el plan). Export AAT: `decision` / `pre_execution`, `success` si `approved`,
+  `denied` si no. Sin bump de formato.
 - **V2-E — Process context (spec v0.2, additive)** ✅ HECHO 2026-09-15 (working tree, sin
   commitear): `on_prompt` graba en el evento `prompt` los digests de los archivos de
   instrucciones presentes en el cwd al momento del prompt (`payload.context`, spec §1.7);

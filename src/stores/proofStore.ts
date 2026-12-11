@@ -12,6 +12,7 @@ import type {
   ProofEvent,
   TestigoVerifyReport,
   TestigoExportSummary,
+  SigningKeyStatus,
   AatExportSummary,
   AatVerifyReport,
   ComplianceSummary,
@@ -35,6 +36,10 @@ export interface TimelineTurn {
   ts: number;
   prompt: string;
   skill?: string;
+  /// The permission mode the engine reported when this prompt was submitted
+  /// (the engine's claim, as recorded in the ledger). Absent when it said
+  /// nothing — OpenCode, and prompts witnessed before this was recorded.
+  permissionMode?: string;
   approvals: { tool?: string; decision?: string; reason?: string }[];
   toolResults: number;
   files: { status: string; path: string }[];
@@ -66,6 +71,9 @@ export interface TimelineTurn {
   sessionId?: string;
   cwd?: string;
   postSha?: string;
+  /// The snapshot taken at the prompt: with `postSha`, the pair the turn's
+  /// own diff is taken between (U5b).
+  preSha?: string;
   /// True when a later rewind event points at this turn — the timeline shows
   /// where history was rewound to.
   rewound: boolean;
@@ -151,11 +159,15 @@ export const TIMELINE_TOOLS_CAP = 60;
 
 export interface TimelineCheck {
   command: string;
-  /** passed · failed · interrupted · empty (exit 0, ran nothing) · unknown (no exit code seen). */
+  /** passed · failed · interrupted · empty (exit 0, ran nothing) · unknown (no exit code seen, or
+   *  the line's exit code is another command's: `cargo test | tail`). */
   status: "passed" | "failed" | "interrupted" | "empty" | "unknown" | string;
   /** test · lint · typecheck · build · format (what the runner checks). */
   kind?: string;
   exitCode?: number;
+  /** Whose exit code that is: the runner's, or the line's (it ended with another command's, or
+   *  was cut). Absent when no code was seen and on ledgers older than the field. */
+  exitCodeOf?: "runner" | "line";
   durationMs?: number;
 }
 
@@ -172,6 +184,9 @@ interface ProofState {
   report: TestigoVerifyReport | null;
   exporting: string | null;
   lastExport: TestigoExportSummary | null;
+  /// Whether this install can sign. `missing` blocks exports until the human
+  /// restores the keychain or asks for a new key.
+  signingKey: SigningKeyStatus | null;
   /// D3: last IETF audit-trail export plus the console's own re-verification
   /// of every chain it wrote (a third party runs the same check offline).
   lastAat: { summary: AatExportSummary; reports: [string, AatVerifyReport][] } | null;
@@ -206,6 +221,9 @@ interface ProofState {
   toggleRedact: (seq: number) => void;
   /// Step 2: sign and write the packet with the chosen redactions.
   confirmExport: () => Promise<void>;
+  refreshSigningKey: () => Promise<void>;
+  /// The human's explicit word: replace a key the keychain lost.
+  replaceSigningKey: () => Promise<void>;
   cancelExport: () => void;
   selectCase: (caseId: string | null) => void;
   setSettings: (patch: Partial<TestigoSettings>) => Promise<void>;
@@ -229,7 +247,7 @@ export function summarizeCases(events: ProofEvent[]): CaseSummary[] {
     };
     c.events += 1;
     if (e.kind === "prompt") c.turns += 1;
-    if (e.kind === "approval_decision") c.approvals += 1;
+    if (e.kind === "approval_decision" || e.kind === "plan_decision") c.approvals += 1;
     if (e.ts > c.lastTs) c.lastTs = e.ts;
     by.set(e.caseId, c);
   }
@@ -303,9 +321,22 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
       t.caseId = e.caseId;
       t.prompt = typeof p.prompt === "string" ? p.prompt : "";
       if (typeof p.skill === "string") t.skill = p.skill;
+      if (typeof p.permissionMode === "string" && p.permissionMode)
+        t.permissionMode = p.permissionMode;
       if (e.termId) t.termId = e.termId;
       if (e.sessionId) t.sessionId = e.sessionId;
       if (typeof p.cwd === "string" && p.cwd) t.cwd = p.cwd;
+    } else if (e.kind === "plan_decision") {
+      // U4a: the human's answer to a plan — refused in the console, or
+      // approved in the engine's dialog and recorded from its report.
+      t.approvals.push({
+        tool: "plan",
+        decision: typeof p.decision === "string" ? p.decision : undefined,
+        reason:
+          p.where === "terminal"
+            ? `in the terminal${typeof p.permissionMode === "string" ? `, continuing in ${p.permissionMode}` : ""} (as the engine reported)`
+            : "in the console",
+      });
     } else if (e.kind === "approval_decision") {
       t.approvals.push({
         tool: typeof p.tool === "string" ? p.tool : undefined,
@@ -338,6 +369,7 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
         status: typeof p.status === "string" ? p.status : "unknown",
         kind: typeof p.kind === "string" ? p.kind : undefined,
         exitCode: typeof p.exitCode === "number" ? p.exitCode : undefined,
+        exitCodeOf: p.exitCodeOf === "runner" || p.exitCodeOf === "line" ? p.exitCodeOf : undefined,
         durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined,
       });
     } else if (e.kind === "commit") {
@@ -424,6 +456,7 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
       if (typeof p.error === "string") t.error = p.error;
       if (typeof p.errorDetails === "string") t.errorDetails = p.errorDetails;
       if (typeof p.postSha === "string" && p.postSha) t.postSha = p.postSha;
+      if (typeof p.preSha === "string" && p.preSha) t.preSha = p.preSha;
       if (p.usage && typeof p.usage === "object") {
         const u = p.usage as Record<string, unknown>;
         const tk = (u.tokens ?? {}) as Record<string, unknown>;
@@ -475,6 +508,30 @@ export const useProofStore = create<ProofState>((set, get) => ({
   selectedCase: null,
   review: null,
   settings: null,
+  signingKey: null,
+
+  refreshSigningKey: async () => {
+    // Informational: a keychain that cannot be read shows up on export.
+    let signingKey: SigningKeyStatus | null = null;
+    try {
+      signingKey = await ipc.testigoSigningKeyStatus();
+    } catch {
+      signingKey = null;
+    }
+    set({ signingKey });
+  },
+
+  replaceSigningKey: async () => {
+    const root = get().projectRoot;
+    if (!root) return;
+    try {
+      const signingKey = await ipc.testigoSigningKeyCreate(root);
+      set({ signingKey, error: null });
+      await get().load(root);
+    } catch (e) {
+      set({ error: String(e) });
+    }
+  },
 
   load: async (projectRoot) => {
     // Another ledger: drop what belongs to the previous one instead of showing
@@ -497,6 +554,7 @@ export const useProofStore = create<ProofState>((set, get) => ({
       if (get().projectRoot !== projectRoot) return;
       set({ events, report, settings });
       feedLedgerCosts(events);
+      void get().refreshSigningKey();
     } catch (e) {
       if (get().projectRoot !== projectRoot) return;
       set({ error: String(e) });
@@ -597,6 +655,8 @@ export const useProofStore = create<ProofState>((set, get) => ({
       set({ lastExport, exporting: null, review: null });
     } catch (e) {
       set({ exporting: null, error: String(e) });
+      // The usual reason a signature fails: say which state the key is in.
+      void get().refreshSigningKey();
     }
   },
 

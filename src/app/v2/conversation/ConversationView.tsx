@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, Clock, MessageSquare, Square, TerminalSquare, X } from "lucide-react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  ArrowDown,
+  Clock,
+  MessageSquare,
+  Paperclip,
+  Square,
+  TerminalSquare,
+  X,
+} from "lucide-react";
 import { typeIntoActiveSession } from "../../../lib/termInput";
 import { cn } from "@/lib/cn";
 import type { TermInputDetail } from "../../../components/Terminal";
 import { useChangesStore } from "../../../stores/changesStore";
-import { ipc } from "../../../ipc/tauri";
+import { ipc, pickAttachFiles } from "../../../ipc/tauri";
 import { useBudgetStore } from "../../../stores/budgetStore";
 import { useSessionStore } from "../../../stores/sessionStore";
 import { useTerminalsStore } from "../../../stores/terminalsStore";
@@ -14,7 +23,7 @@ import { useToastStore } from "../../../stores/toastStore";
 import type { TimelineTurn } from "../../../stores/proofStore";
 import { useUIStore } from "../../../stores/uiStore";
 import { useWorkbenchStore } from "../../../stores/workbenchStore";
-import { queueFor, usePromptQueueStore } from "../../../stores/promptQueueStore";
+import { queueFor, sentFor, usePromptQueueStore } from "../../../stores/promptQueueStore";
 import { Button } from "../../../ui/Button";
 import { EmptyState } from "../../../ui/EmptyState";
 import { Kbd } from "../../../ui/Kbd";
@@ -27,22 +36,18 @@ import { StatusGlyph } from "../../../ui/StatusGlyph";
 import { useSessionTimeline } from "./useSessionTimeline";
 import { useTranscriptWatch } from "./useTranscriptWatch";
 import { saidText, streamFor } from "./stream";
+import { draftWithDropped } from "./dropPaths";
 import { SessionCards } from "./SessionCards";
+import { ComposerSuggest } from "./ComposerSuggest";
+import { ComposerSettings } from "./ComposerSettings";
+import { useComposerSuggest } from "./useComposerSuggest";
 import { useApprovalStore } from "../../../stores/approvalStore";
 import { useHooksHealthStore } from "../../../stores/hooksHealthStore";
 import { isBooting, signalsFor, useTermSignalsStore } from "../../../stores/termSignalsStore";
-import {
-  UNWITNESSED_GRACE_MS,
-  holdsQueue,
-  unwitnessed,
-  type PendingPrompt,
-} from "./pendingPrompts";
+import { INTERRUPT_GRACE_MS, UNWITNESSED_GRACE_MS, holdsQueue } from "./pendingPrompts";
+import { hasLiveTurn } from "../../../lib/promptQueueDrain";
 import { copyText } from "../../../lib/clipboard";
 
-/// Claude has no interrupt hook: after Esc the ledger's turn stays open until
-/// the next prompt closes it. Interrupt is taken at its word after this long
-/// with no close — the turn shows as cut short and the queue moves on.
-export const INTERRUPT_GRACE_MS = 3000;
 /// Closer than this to the end counts as "reading the latest".
 const NEAR_BOTTOM_PX = 80;
 /// A turn's height before it is measured (prompt + a few tool calls).
@@ -64,10 +69,59 @@ export function ConversationView() {
   const drawerOpen = useShellStore((s) => s.drawerOpen);
   const toggleDrawer = useShellStore((s) => s.toggleDrawer);
   const showToast = useToastStore((s) => s.show);
-  const [draft, setDraft] = useState("");
+  // The draft, the queue and the echoes belong to the session, not to this
+  // view: switching session shows that session's own, and never sends what
+  // was being written for another agent.
+  const sessionKey = session?.id ?? "";
+  const draft = usePromptQueueStore((s) => s.drafts[sessionKey] ?? "");
+  // Read at call time: the drop listener below is registered once, and a
+  // file dropped after switching session must land in the session on screen.
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const setDraft = useCallback((next: string | ((d: string) => string)) => {
+    const store = usePromptQueueStore.getState();
+    const key = sessionKeyRef.current;
+    store.setDraft(key, typeof next === "function" ? next(store.drafts[key] ?? "") : next);
+  }, []);
   const [now, setNow] = useState(() => Date.now());
   const listRef = useRef<HTMLDivElement>(null);
   const draftRef = useRef<HTMLTextAreaElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // Files dropped on the conversation land in the draft as quoted paths —
+  // what dropping on the terminal does, for the view that stands in for it.
+  // Tauri intercepts webview drag&drop, so HTML5 drop events never fire and
+  // this webview event (which carries real OS paths) is the only source. The
+  // element under the cursor decides: a drop on the terminal drawer, or on a
+  // dialog above this view, is not ours.
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let gone = false;
+    void getCurrentWebview()
+      .onDragDropEvent((e) => {
+        if (e.payload.type !== "drop") return;
+        const root = rootRef.current;
+        const box = draftRef.current;
+        if (!root || !box || box.disabled) return;
+        const scale = window.devicePixelRatio || 1;
+        const under = document.elementFromPoint(
+          e.payload.position.x / scale,
+          e.payload.position.y / scale,
+        );
+        if (!under || !root.contains(under)) return;
+        const paths = e.payload.paths;
+        setDraft((d) => draftWithDropped(d, paths));
+        box.focus();
+      })
+      .then((un) => {
+        if (gone) un();
+        else off = un;
+      })
+      .catch(() => {});
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, []);
   const goTo = useShellStore((s) => s.goTo);
   // Ctrl+E / palette "compose prompt": the conversation's draft IS the
   // composer — bring Sessions up and focus it.
@@ -85,12 +139,9 @@ export function ConversationView() {
   // click never looks like nothing happened (the ledger line arrives through
   // the hook a moment later, or never if the hooks are off — then the echo
   // stays with its note).
-  const [pending, setPending] = useState<PendingPrompt[]>([]);
-  useEffect(() => {
-    if (pending.length === 0) return;
-    const left = unwitnessed(pending, turns);
-    if (left.length !== pending.length) setPending(left);
-  }, [turns, pending]);
+  // Kept per session and pruned by the queue's drain as the ledger witnesses
+  // each one.
+  const pending = usePromptQueueStore((s) => sentFor(s.sent, session?.id));
 
   const last = turns.length > 0 ? turns[turns.length - 1] : null;
   const lastOpen = last !== null && last.endTs === null;
@@ -140,12 +191,15 @@ export function ConversationView() {
   // Interrupt, taken at its word: Codex closes the turn through its hook,
   // Claude never does. Pressing it marks the open turn "stopping"; after the
   // grace with no close the turn shows as cut short and liveTurn lets go.
-  const [stopping, setStopping] = useState<{ turnId: string | null; at: number } | null>(null);
+  const stopping = usePromptQueueStore((s) => (session ? s.interrupted[session.id] : undefined));
+  const setStopping = usePromptQueueStore((s) => s.setInterrupted);
   useEffect(() => {
-    if (stopping && (!lastOpen || last?.turnId !== stopping.turnId)) setStopping(null);
-  }, [stopping, lastOpen, last?.turnId]);
-  const stoppedLocally = stopping !== null && lastOpen && now - stopping.at >= INTERRUPT_GRACE_MS;
-  const liveTurn = lastOpen && !stoppedLocally;
+    if (session && stopping && (!lastOpen || last?.turnId !== stopping.turnId))
+      setStopping(session.id, null);
+  }, [session, stopping, setStopping, lastOpen, last?.turnId]);
+  const stoppedLocally = !!stopping && lastOpen && now - stopping.at >= INTERRUPT_GRACE_MS;
+  // The same rule the drain applies to a session that is not on screen.
+  const liveTurn = hasLiveTurn(turns, stopping, now);
 
   // End-anchored. Whether the reader is at the end is measured when THEY
   // scroll (before anything grows under them), never after the DOM grew —
@@ -215,7 +269,7 @@ export function ConversationView() {
 
   const deliver = async (text: string): Promise<boolean> => {
     const ok = await typeIntoActiveSession(text, { submit: true });
-    if (ok) setPending((p) => [...p, { text, ts: Date.now() }]);
+    if (ok && session) usePromptQueueStore.getState().markSent(session.id, text, Date.now());
     return ok;
   };
   const resume = useTerminalsStore((s) => s.resume);
@@ -244,9 +298,12 @@ export function ConversationView() {
     }
     // Sending is reading the latest: the echo lands in view.
     atBottom.current = true;
+    // The delivery takes a beat: clear the draft of the session it went to,
+    // not of whichever one is on screen by then.
+    const sentFrom = sessionKey;
     const ok = await deliver(text);
     if (ok) {
-      setDraft("");
+      usePromptQueueStore.getState().setDraft(sentFrom, "");
       showToast(`Sent to ${session?.name ?? "the session"}`, "success");
       draftRef.current?.focus();
     } else showToast("No live session to send to — copied to the clipboard instead", "info");
@@ -285,32 +342,60 @@ export function ConversationView() {
     draftRef.current?.focus();
   };
   // The last send holds the queue until it is witnessed, or for the grace
-  // period when nothing witnesses it (hooks off).
+  // period when nothing witnesses it (hooks off). Sending the queue is the
+  // drain's job (lib/promptQueueDrain.ts), for this session and the others.
   const queueHeld = holdsQueue(pending, now);
-  const sending = useRef(false);
-  useEffect(() => {
-    if (!session || !sessionLive || booting || liveTurn || queueHeld || sending.current) return;
-    const next = queued[0];
-    if (!next) return;
-    // The prompt leaves the queue only once it is in the PTY. A failed
-    // delivery leaves it where it is — re-queueing it changed the queue,
-    // which re-ran this effect, which failed again: a hot loop that froze
-    // the webview whenever the session had stopped.
-    sending.current = true;
-    void deliver(next.text).then((ok) => {
-      sending.current = false;
-      if (!ok) return;
-      usePromptQueueStore.getState().remove(session.id, next.id);
-      showToast(`Queued prompt sent to ${session.name}`, "success");
-    });
-    // deliver/showToast are stable enough for this effect's purpose.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.id, sessionLive, booting, liveTurn, queued, queueHeld]);
+  // U3b: `@` finds a project file, `/` an installed skill or command.
+  const projectRoot = useSessionStore((s) => s.project?.root ?? null);
+  // U3c: what the engine said its mode was on the latest witnessed prompt.
+  const lastTurn = turns[turns.length - 1];
+  const lastReportedMode = useMemo(
+    () =>
+      lastTurn?.permissionMode ? { mode: lastTurn.permissionMode, ts: lastTurn.ts } : undefined,
+    [lastTurn?.permissionMode, lastTurn?.ts],
+  );
+  const suggest = useComposerSuggest({ draft, setDraft, box: draftRef, session, projectRoot });
+  // Attach: the same quoted paths a drop writes, from a file dialog or from an
+  // image on the clipboard (saved to a temp file, as the terminal's paste does).
+  // Both wait (a dialog, a file being written): what comes back goes to the
+  // session it was asked for, not to whichever one is on screen by then.
+  const appendTo = (key: string, paths: string[]) => {
+    const store = usePromptQueueStore.getState();
+    store.setDraft(key, draftWithDropped(store.drafts[key] ?? "", paths));
+  };
+  const attach = async () => {
+    const key = sessionKey;
+    try {
+      const paths = await pickAttachFiles();
+      if (paths.length > 0) appendTo(key, paths);
+    } catch (e) {
+      showToast(`Couldn't open the file dialog: ${String(e)}`, "error");
+    }
+    draftRef.current?.focus();
+  };
+  const pasteImage = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    // Text wins, like a native field: only an image-only clipboard is ours.
+    if (dt.getData("text/plain")) return;
+    const file = Array.from(dt.items)
+      .find((it) => it.type.startsWith("image/"))
+      ?.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    const subtype = file.type.split("/")[1] ?? "png";
+    const ext = subtype === "jpeg" ? "jpg" : subtype;
+    const key = sessionKey;
+    file
+      .arrayBuffer()
+      .then((buf) => ipc.termSavePasteImage(new Uint8Array(buf), ext))
+      .then((path) => appendTo(key, [path]))
+      .catch((err) => showToast(`Couldn't attach the image: ${String(err)}`, "error"));
+  };
   const interrupt = () => {
     if (!session) return;
     const detail: TermInputDetail = { sessionId: session.id, data: "\x1b" };
     window.dispatchEvent(new CustomEvent("ac:term-input", { detail }));
-    setStopping({ turnId: last?.turnId ?? null, at: Date.now() });
+    setStopping(session.id, { turnId: last?.turnId ?? null, at: Date.now() });
   };
   const openTerminal = useCallback(() => {
     if (!useShellStore.getState().drawerOpen) useShellStore.getState().toggleDrawer();
@@ -364,7 +449,7 @@ export function ConversationView() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-testid="conversation">
+    <div ref={rootRef} className="flex h-full min-h-0 flex-col" data-testid="conversation">
       <div className="relative min-h-0 flex-1">
         <div
           ref={listRef}
@@ -520,9 +605,23 @@ export function ConversationView() {
         }}
         data-testid="composer"
       >
+        {suggest.open && suggest.trigger && (
+          <ComposerSuggest
+            id={suggest.listId}
+            trigger={suggest.trigger}
+            items={suggest.items}
+            index={suggest.index}
+            note={suggest.note}
+            onPick={suggest.pick}
+            onHover={suggest.setIndex}
+          />
+        )}
         <Textarea
           ref={draftRef}
           aria-label="Prompt for the agent"
+          aria-autocomplete="list"
+          aria-controls={suggest.open && suggest.items.length > 0 ? suggest.listId : undefined}
+          aria-activedescendant={suggest.activeId}
           disabled={budgetPaused}
           placeholder={
             budgetPaused
@@ -534,9 +633,15 @@ export function ConversationView() {
                   : "Tell the agent what to do next…"
           }
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            suggest.onCaret(e.target.selectionStart);
+          }}
+          onSelect={(e) => suggest.onCaret(e.currentTarget.selectionStart)}
+          onPaste={pasteImage}
           rows={2}
           onKeyDown={(e) => {
+            if (suggest.onKeyDown(e)) return;
             if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
             // Enter sends, like the terminal it stands in for. Ctrl/Cmd+Enter
             // queues for later (sent when the turn ends). Shift/Alt+Enter
@@ -580,7 +685,12 @@ export function ConversationView() {
             ))}
           </ul>
         )}
-        <div className="flex items-center gap-2">
+        {/* The row wraps: at the default 1280 px with the inspector open the
+            selectors and the actions do not fit on one line, and a row that
+            neither wraps nor shrinks pushed Queue and Send under the
+            inspector. The actions travel as one right-aligned group, so Send
+            is always at the row's bottom right and Interrupt beside it. */}
+        <div className="flex flex-wrap items-center gap-2">
           <Tooltip
             content={drawerOpen ? "Hide the terminal (Ctrl+`)" : "Show the terminal (Ctrl+`)"}
           >
@@ -592,45 +702,64 @@ export function ConversationView() {
               data-testid="toggle-drawer"
             />
           </Tooltip>
-          {liveTurn && (
-            <Button
-              size="sm"
-              variant="danger"
-              icon={<Square size={12} />}
-              onClick={interrupt}
-              disabled={stopping !== null}
-              data-testid="interrupt"
-            >
-              {stopping ? "Stopping…" : "Interrupt"}
-            </Button>
+          <Tooltip content="Attach files — their paths go into the prompt. Type @ to find a project file, / for a skill or command">
+            <IconButton
+              label="Attach files"
+              icon={<Paperclip size={16} />}
+              onClick={() => void attach()}
+              disabled={budgetPaused}
+              data-testid="composer-attach"
+            />
+          </Tooltip>
+          {session && (
+            <ComposerSettings
+              session={session}
+              projectRoot={projectRoot}
+              lastReportedMode={lastReportedMode}
+              turnRunning={liveTurn}
+              booting={booting}
+            />
           )}
-          <span className="flex-1" />
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={!draft.trim() || !session}
-            trailing={
-              <>
-                <Kbd>Ctrl</Kbd>
-                <Kbd>⏎</Kbd>
-              </>
-            }
-            title="Queue for later: sent on its own when the current turn ends"
-            onClick={queueLater}
-          >
-            Queue
-          </Button>
-          <Button
-            type="submit"
-            variant="primary"
-            size="sm"
-            disabled={!draft.trim()}
-            trailing={<Kbd>⏎</Kbd>}
-            title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
-          >
-            Send
-          </Button>
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {liveTurn && (
+              <Button
+                size="sm"
+                variant="danger"
+                icon={<Square size={12} />}
+                onClick={interrupt}
+                disabled={!!stopping}
+                data-testid="interrupt"
+              >
+                {stopping ? "Stopping…" : "Interrupt"}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={!draft.trim() || !session}
+              trailing={
+                <>
+                  <Kbd>Ctrl</Kbd>
+                  <Kbd>⏎</Kbd>
+                </>
+              }
+              title="Queue for later: sent on its own when the current turn ends"
+              onClick={queueLater}
+            >
+              Queue
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!draft.trim()}
+              trailing={<Kbd>⏎</Kbd>}
+              title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
+            >
+              Send
+            </Button>
+          </div>
         </div>
       </form>
     </div>

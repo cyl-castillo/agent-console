@@ -5,9 +5,13 @@
 /// breaking change for every client. Tested against the palette registry.
 export const ACTION_IDS = [
   // Navigation
+  "nav.inbox",
+  "nav.sessions",
+  "nav.turns",
   "nav.terminal",
   "nav.changes",
   "nav.preview",
+  "nav.agent_tasks",
   "nav.skills",
   "nav.permissions",
   "nav.advisor",
@@ -27,6 +31,7 @@ export const ACTION_IDS = [
   "nav.schedule",
   "nav.watch",
   "nav.assistant",
+  "nav.worktrees",
   "nav.transfer",
   "modules.configure",
   // Git
@@ -37,6 +42,7 @@ export const ACTION_IDS = [
   // Sessions and prompts
   "session.new",
   "session.close",
+  "session.filter",
   "prompt.rerun_last",
   "prompt.composer",
   "snapshot.restore_latest",

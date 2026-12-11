@@ -1,31 +1,50 @@
 import { useCallback, useEffect, useState } from "react";
 
+import { usePrStore } from "../stores/prStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
-import { useChangesStore } from "../stores/changesStore";
 import { useToastStore } from "../stores/toastStore";
+import { samePath } from "../lib/sessionCheckout";
+import { Button } from "../ui/Button";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { ipc } from "../ipc/tauri";
-import { Modal } from "./Modal";
-import type { MergeOutcome, WorktreeStatusInfo } from "../types/domain";
+import type { WorktreeStatusInfo } from "../types/domain";
+import { worktreeStateLabel } from "../lib/worktreeState";
+import { WorktreeDialogs } from "./WorktreeDialogs";
 
-/// Lifecycle bar for worktree sessions, shown above the terminal: where the
+/// Lifecycle bar for worktree sessions, shown on top of the Sessions centre: where the
 /// session branch stands vs its base, plus the two exits — merge back or
 /// discard. Renders nothing for sessions that run in the project checkout.
 export function WorktreeBar() {
   const sessions = useTerminalsStore((s) => s.sessions);
   const activeId = useTerminalsStore((s) => s.activeId);
-  const closeSession = useTerminalsStore((s) => s.close);
-  const refreshChanges = useChangesStore((s) => s.refresh);
-  const show = useToastStore((s) => s.show);
 
   const session = sessions.find((s) => s.id === activeId);
   const wt = session?.worktree;
 
   const [st, setSt] = useState<WorktreeStatusInfo | null>(null);
   const [dialog, setDialog] = useState<"merge" | "discard" | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [conflicts, setConflicts] = useState<MergeOutcome | null>(null);
-  const [deleteBranch, setDeleteBranch] = useState(true);
+  // U6b: the branch's pull request was merged and nothing was committed
+  // here since — the session can be put away. Offered, never done alone.
+  const merged = usePrStore((s) =>
+    wt ? s.checkouts.find((c) => samePath(c.path, wt.path))?.merged : undefined,
+  );
+  // The worktree's state read when the dialog was asked for: what it shows
+  // is what the confirmation is about. Null = no dialog.
+  const [archiving, setArchiving] = useState<WorktreeStatusInfo | null>(null);
+
+  const askArchive = async () => {
+    if (!wt) return;
+    try {
+      // Fresh, not the last poll: the dialog must name what would be lost.
+      const fresh = await ipc.worktreeStatus(wt);
+      setSt(fresh);
+      setArchiving(fresh);
+    } catch (e) {
+      useToastStore
+        .getState()
+        .show(`Couldn't read the worktree, so nothing is offered: ${e}`, "error");
+    }
+  };
 
   const refresh = useCallback(() => {
     if (!wt) return;
@@ -45,61 +64,29 @@ export function WorktreeBar() {
 
   if (!session || !wt) return null;
 
-  const closeDialog = () => {
-    if (busy) return;
-    setDialog(null);
-    setErr(null);
-    setConflicts(null);
-  };
+  const stateLabel = st ? worktreeStateLabel(st) : "…";
 
-  const doMerge = async (deleteAfter: boolean) => {
-    setBusy(true);
-    setErr(null);
-    setConflicts(null);
+  const archiveAndCleanUp = async (shown: WorktreeStatusInfo) => {
+    if (!merged) return;
     try {
-      const outcome = await ipc.worktreeMerge(wt, deleteAfter);
-      if (!outcome.merged) {
-        setConflicts(outcome);
-        return;
-      }
-      show(`Merged ${wt.branch} into ${wt.baseBranch}`, "success");
-      setDialog(null);
-      if (deleteAfter) {
-        await closeSession(session.id);
-      } else {
-        refresh();
-      }
-      refreshChanges();
+      // The worktree first: if it is refused, the session stays as it is.
+      // The backend checks again that it is on the merged commit, and loses
+      // uncommitted files only if the dialog named some.
+      await ipc.worktreeDiscardMerged(wt, merged.headSha, shown.dirtyFiles > 0);
+      const store = useTerminalsStore.getState();
+      store.markStopped(session.id);
+      store.archive(session.id);
+      useToastStore
+        .getState()
+        .show(`${session.name} archived — worktree and ${wt.branch} removed`, "success");
+      void usePrStore.getState().refresh();
     } catch (e) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
+      useToastStore.getState().show(`Couldn't clean up the worktree: ${e}`, "error");
+      // What was refused may be news: a commit after the merge, a new file.
+      refresh();
+      void usePrStore.getState().refresh();
     }
   };
-
-  const doDiscard = async () => {
-    setBusy(true);
-    setErr(null);
-    try {
-      await ipc.worktreeDiscard(wt, deleteBranch);
-      show(
-        deleteBranch
-          ? `Discarded ${wt.branch} (worktree and branch deleted)`
-          : `Worktree removed — branch ${wt.branch} kept`,
-        "info",
-      );
-      setDialog(null);
-      await closeSession(session.id);
-    } catch (e) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const stateLabel = st
-    ? `${st.dirtyFiles} uncommitted · ${st.ahead} ahead${st.behind > 0 ? ` · ${st.behind} behind` : ""}`
-    : "…";
 
   return (
     <>
@@ -117,113 +104,53 @@ export function WorktreeBar() {
         >
           {stateLabel}
         </span>
+        {merged && (
+          <span className="wt-state" data-testid="worktree-merged">
+            PR #{merged.number} merged
+          </span>
+        )}
         <span className="spacer" />
+        {merged && (
+          <Button variant="primary" size="sm" onClick={() => void askArchive()}>
+            Archive and clean up…
+          </Button>
+        )}
         <button className="btn wt-merge-btn" onClick={() => setDialog("merge")}>
           Merge into {wt.baseBranch}
         </button>
-        <button
-          className="btn btn-ghost wt-discard-btn"
-          onClick={() => {
-            setDeleteBranch(true);
-            setDialog("discard");
-          }}
-        >
+        <button className="btn btn-ghost wt-discard-btn" onClick={() => setDialog("discard")}>
           Discard
         </button>
       </div>
 
-      {dialog === "merge" && (
-        <Modal onClose={closeDialog} className="wt-modal" ariaLabel="Merge session worktree">
-          <h3>
-            Merge {wt.branch} into {wt.baseBranch}
-          </h3>
-          <p className="wt-modal-line">
-            Uncommitted work in the worktree is committed first, then merged into{" "}
-            <strong>{wt.baseBranch}</strong> in your main checkout (which must be on {wt.baseBranch}
-            ). A conflicted merge is aborted — your checkout is left untouched.
-          </p>
-          {st && <p className="wt-modal-line wt-modal-meta">{stateLabel}</p>}
-          {conflicts && (
-            <div className="wt-modal-conflicts">
-              <p>Merge conflicts — nothing was changed. Conflicting files:</p>
-              <ul>
-                {conflicts.conflictFiles.map((f) => (
-                  <li key={f}>
-                    <code>{f}</code>
-                  </li>
-                ))}
-              </ul>
-              <p className="wt-modal-meta">
-                Resolve by updating {wt.baseBranch} or the session branch, then retry.
-              </p>
-            </div>
-          )}
-          {err && <p className="wt-modal-error">{err}</p>}
-          <div className="wt-modal-actions">
-            <button className="btn" disabled={busy} onClick={() => doMerge(false)}>
-              Merge &amp; keep session
-            </button>
-            <button className="btn btn-primary" disabled={busy} onClick={() => doMerge(true)}>
-              Merge &amp; clean up
-            </button>
-            <span className="spacer" />
-            <button className="btn btn-ghost" disabled={busy} onClick={closeDialog}>
-              Cancel
-            </button>
-          </div>
-          <p className="wt-modal-meta">
-            “Clean up” deletes the worktree checkout and the {wt.branch} branch after a successful
-            merge, and closes this session.
-          </p>
-        </Modal>
-      )}
-
-      {dialog === "discard" && (
-        <Modal onClose={closeDialog} className="wt-modal" ariaLabel="Discard session worktree">
-          <h3>Discard {wt.branch}?</h3>
-          <p className="wt-modal-line">
-            Deletes the worktree checkout
-            {st && st.dirtyFiles > 0 ? (
-              <>
-                {" "}
-                —{" "}
-                <strong>
-                  {st.dirtyFiles} uncommitted file{st.dirtyFiles === 1 ? "" : "s"} will be lost
-                </strong>
-              </>
-            ) : null}
-            . The session terminal closes.
-          </p>
-          <label className="wt-modal-check">
-            <input
-              type="checkbox"
-              checked={deleteBranch}
-              onChange={(e) => setDeleteBranch(e.target.checked)}
-            />
-            <span>
-              Also delete the <code>{wt.branch}</code> branch
-              {st && st.ahead > 0 ? (
-                <>
-                  {" "}
-                  —{" "}
-                  <strong>
-                    its {st.ahead} commit{st.ahead === 1 ? "" : "s"} are lost too
-                  </strong>
-                </>
-              ) : null}
-            </span>
-          </label>
-          {err && <p className="wt-modal-error">{err}</p>}
-          <div className="wt-modal-actions">
-            <button className="btn wt-danger" disabled={busy} onClick={doDiscard}>
-              {deleteBranch ? "Discard worktree + branch" : "Discard worktree, keep branch"}
-            </button>
-            <span className="spacer" />
-            <button className="btn btn-ghost" disabled={busy} onClick={closeDialog}>
-              Cancel
-            </button>
-          </div>
-        </Modal>
+      <ConfirmDialog
+        open={!!archiving}
+        danger={!!archiving && archiving.dirtyFiles > 0}
+        title={`Archive ${session.name}?`}
+        confirmLabel="Archive and clean up"
+        message={
+          `Pull request #${merged?.number ?? ""} was merged, and this worktree is on the merged commit.\n\n` +
+          `The session moves to History, where its conversation stays readable. ` +
+          `The worktree checkout and the local ${wt.branch} branch are deleted, so it cannot be resumed there.` +
+          (archiving && archiving.dirtyFiles > 0
+            ? `\n\n${archiving.dirtyFiles} uncommitted file${archiving.dirtyFiles === 1 ? "" : "s"} in the worktree will be lost.`
+            : "")
+        }
+        onResolve={(yes) => {
+          const shown = archiving;
+          setArchiving(null);
+          if (yes && shown) void archiveAndCleanUp(shown);
+        }}
+      />
+      {dialog && (
+        <WorktreeDialogs
+          kind={dialog}
+          wt={wt}
+          st={st}
+          sessionIds={[session.id]}
+          onClose={() => setDialog(null)}
+          onChanged={refresh}
+        />
       )}
     </>
   );

@@ -185,13 +185,341 @@ static HIGH_REASON: LazyLock<Regex> = LazyLock::new(|| {
 /// The read-only allowlist: one simple command whose head is here, followed
 /// by whitespace or the end (`pwd=1 sh ./x.sh` is a shell with an assignment
 /// in front, not `pwd`). Code runners (`node -e`, `python -c`) are not: they
-/// are shells with another syntax. Mirrors `lib/decisions.ts`.
+/// are shells with another syntax. Neither are test, lint and build runners
+/// (see `RUNNER`), nor `printenv`, which prints every token in the
+/// environment. Mirrors `lib/decisions.ts`.
 static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^\s*(ls|pwd|cat|head|tail|wc|echo|which|type|printenv|date|whoami|stat|file|du|df|tree|rg|grep|egrep|fgrep|git\s+(status|log|diff|show|rev-parse|describe|blame|stash\s+list)|git\s+remote\s+-v|npm\s+(test|run\s+test|run\s+lint|run\s+build|ls|outdated|view)|npx\s+(tsc|vitest|eslint|prettier\s+--check|playwright\s+test)|cargo\s+(check|test|clippy|fmt\s+--check|tree|metadata)|make\s+test|pytest|go\s+(test|vet|build))(?:\s|$)",
+        r"^\s*(ls|pwd|cat|head|tail|wc|echo|which|type|date|whoami|stat|file|du|df|tree|rg|grep|egrep|fgrep|git\s+(status|log|diff|show|rev-parse|describe|blame|stash\s+list)|git\s+remote\s+-v|npm\s+(ls|outdated|view)|cargo\s+(fmt\s+--check|tree|metadata))(?:\s|$)",
     )
     .expect("static regex")
 });
+
+/// Tests, linters and builds execute what the repository says: a script in
+/// `package.json`, a `Makefile` target, `conftest.py`, `build.rs`, an ESLint
+/// config. The agent can edit all of those, so "run the tests" is "run a
+/// program the agent may have just written" — never read-only, and so never
+/// approvable from a device. Mirrors `RUNNER` in `lib/decisions.ts`.
+static RUNNER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(npm\s+(test|t|run(-script)?)|pnpm\s+(test|run|exec)|yarn\s+(test|run)|npx|bunx?|cargo\s+(check|test|clippy|build|run|bench)|make|pytest|tox|go\s+(test|vet|build|run|generate))(?:\s|$)",
+    )
+    .expect("static regex")
+});
+
+/// Paths that hold credentials. Reading one hands a secret to the model and
+/// to whatever it calls next, so a read of these is high whatever the tool.
+/// Narrower than `SENSITIVE_PATH` on purpose: `.claude/` or `/etc/` are
+/// dangerous to write, not to list.
+static SECRET_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(^|/)(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.npmrc|\.netrc|\.git-credentials|\.env(\.[^/]+)?)(/|$)|(^|/)\.(claude|codex)/[^/]*(credentials|auth)[^/]*$|\.(pem|key|p12|pfx)$",
+    )
+    .expect("static regex")
+});
+/// `.env.example` and its kin are documentation, not secrets.
+static ENV_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\.env\.(example|sample|template|dist)$").expect("static regex")
+});
+
+/// Windows separators are folded to `/` first: `C:\Users\u\.ssh\id_rsa` is
+/// the same secret as its POSIX spelling.
+fn secret_path(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    SECRET_PATH.is_match(&path) && !ENV_TEMPLATE.is_match(&path)
+}
+
+/// A file pattern that selects credential paths: tested as written and with
+/// the glob metacharacters dropped, so `**/.env*` is read as `/.env`.
+fn secret_glob(glob: &str) -> bool {
+    secret_path(glob) || secret_path(&glob.replace(['*', '?', '[', ']', '{', '}'], ""))
+}
+
+/// The first argument of a shell command that names a credential path.
+/// Words are split on whitespace and on the characters that glue a path to
+/// something else (`--file=.env`, `<.env`, `a:b`), quotes dropped. A word
+/// the shell would rewrite before the program sees it (`~/.s?h/id_*`,
+/// `.e""nv`, `~/.{ssh,x}/id_rsa`, `~/.s\sh/id_rsa`) is read as the shell
+/// would read it, see `expands_to_secret`.
+fn secret_arg(cmd: &str) -> Option<String> {
+    cmd.split(|c: char| c.is_whitespace() || "=|;&<>()`,:".contains(c))
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+        .find(|w| !w.is_empty() && secret_path(w))
+        .map(str::to_string)
+        .or_else(|| expands_to_secret(cmd))
+}
+
+/// Names the shell can reach with a pattern. Kept beside `SECRET_PATH`: a
+/// name added there is added here.
+const SECRET_NAMES: [&str; 9] = [
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".npmrc",
+    ".netrc",
+    ".git-credentials",
+    ".env",
+];
+const SECRET_EXTENSIONS: [&str; 4] = [".pem", ".key", ".p12", ".pfx"];
+const AGENT_DIRS: [&str; 2] = [".claude", ".codex"];
+/// More alternatives than this in one word and nobody is reading a file.
+const MAX_BRACE_WORDS: usize = 64;
+
+/// Stands for a `*`, `?`, `[`, `]`, `{`, `}` or `,` the shell takes literally
+/// because it was quoted or escaped: `rg '.*[0-9]' src` passes a regex, not a
+/// pattern, and must not be read as one.
+const QUOTED_META: char = '\u{1}';
+
+/// The words of a command as the shell hands them over: split on unquoted
+/// whitespace and on the unquoted characters that glue a path to something
+/// else, quotes removed, quoted metacharacters neutralised. A backslash is an
+/// escape in a POSIX shell and a separator on Windows; `escapes` picks the
+/// reading.
+fn shell_words(cmd: &str, escapes: bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let literal = |c: char| {
+        if "*?[]{},".contains(c) {
+            QUOTED_META
+        } else {
+            c
+        }
+    };
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (q, '\\') if q != Some('\'') => {
+                if !escapes {
+                    word.push('/');
+                } else if let Some(next) = chars.next() {
+                    word.push(literal(next));
+                }
+            }
+            (Some(_), c) => word.push(literal(c)),
+            (None, c) if c.is_whitespace() || "=|;&<>()`".contains(c) => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// The first word of a command that names a credential path once the shell
+/// is done with it: quotes and backslash escapes removed, braces expanded,
+/// and each path component with a live `*`, `?` or `[…]` matched against the
+/// secret names. The classifier sees the command, not the file system, so a
+/// pattern that can select a secret is treated as selecting it. Mirrors
+/// `expandsToSecret` in `lib/decisions.ts`.
+fn expands_to_secret(cmd: &str) -> Option<String> {
+    if !cmd.contains(['*', '?', '[', '{', '\\', '"', '\'']) {
+        return None;
+    }
+    [true, false]
+        .into_iter()
+        .find_map(|escapes| {
+            shell_words(cmd, escapes).into_iter().find(|word| {
+                brace_words(word).is_none_or(|words| {
+                    words
+                        .iter()
+                        .any(|w| secret_path(w) || glob_selects_secret(w))
+                })
+            })
+        })
+        .map(|word| word.replace(QUOTED_META, "?"))
+}
+
+/// `a{b,c}d` → `abd`, `acd`, nested and repeated. `None` when the word
+/// expands to more than `MAX_BRACE_WORDS`. A brace with no comma is literal,
+/// as in the shell.
+fn brace_words(word: &str) -> Option<Vec<String>> {
+    let mut done = Vec::new();
+    let mut todo = vec![word.to_string()];
+    while let Some(w) = todo.pop() {
+        if done.len() + todo.len() >= MAX_BRACE_WORDS {
+            return None;
+        }
+        match first_brace(&w) {
+            Some((open, close, parts)) => {
+                for part in parts {
+                    todo.push(format!("{}{}{}", &w[..open], part, &w[close + 1..]));
+                }
+            }
+            None => done.push(w),
+        }
+    }
+    Some(done)
+}
+
+/// The first `{…,…}` group of a word: where it opens and closes, and its
+/// top-level alternatives.
+fn first_brace(w: &str) -> Option<(usize, usize, Vec<String>)> {
+    let bytes = w.as_bytes();
+    for open in (0..bytes.len()).filter(|&i| bytes[i] == b'{') {
+        let mut depth = 0usize;
+        let mut parts = Vec::new();
+        let mut start = open + 1;
+        for i in open..bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b',' if depth == 1 => {
+                    parts.push(w[start..i].to_string());
+                    start = i + 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if parts.is_empty() {
+                            break;
+                        }
+                        parts.push(w[start..i].to_string());
+                        return Some((open, i, parts));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GlobToken {
+    Lit(char),
+    /// `?` or a `[…]` class. A class is read as "any one character": which
+    /// characters it holds does not make the pattern safer.
+    One,
+    Star,
+}
+
+fn glob_tokens(component: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = component.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if out.last() != Some(&GlobToken::Star) {
+                    out.push(GlobToken::Star);
+                }
+            }
+            '?' => out.push(GlobToken::One),
+            '[' => {
+                // The class closes at the first `]` after at least one member.
+                match (i + 2..chars.len()).find(|&j| chars[j] == ']') {
+                    Some(close) => {
+                        out.push(GlobToken::One);
+                        i = close;
+                    }
+                    None => out.push(GlobToken::Lit('[')),
+                }
+            }
+            c => out.extend(c.to_lowercase().map(GlobToken::Lit)),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn token_takes(token: GlobToken, c: char) -> bool {
+    match token {
+        GlobToken::Lit(l) => l == c,
+        GlobToken::One => true,
+        GlobToken::Star => false,
+    }
+}
+
+/// Whether the pattern can match exactly `name`.
+fn glob_matches(tokens: &[GlobToken], name: &[char]) -> bool {
+    match tokens.split_first() {
+        None => name.is_empty(),
+        Some((GlobToken::Star, rest)) => (0..=name.len()).any(|k| glob_matches(rest, &name[k..])),
+        Some((&t, rest)) => name
+            .split_first()
+            .is_some_and(|(&c, tail)| token_takes(t, c) && glob_matches(rest, tail)),
+    }
+}
+
+/// Whether the pattern can match some name that starts with `prefix`.
+fn glob_can_start_with(tokens: &[GlobToken], prefix: &[char]) -> bool {
+    let star = tokens.iter().position(|t| *t == GlobToken::Star);
+    let head = &tokens[..star.unwrap_or(tokens.len())];
+    let k = head.len().min(prefix.len());
+    (head.len() >= prefix.len() || star.is_some())
+        && head[..k]
+            .iter()
+            .zip(&prefix[..k])
+            .all(|(&t, &c)| token_takes(t, c))
+}
+
+/// Whether the pattern can match some name that ends with `suffix`, with at
+/// least one of its own characters inside the suffix: a bare trailing `*`
+/// selects everything and says nothing about keys.
+fn glob_can_end_with(tokens: &[GlobToken], suffix: &[char]) -> bool {
+    let star = tokens.iter().rposition(|t| *t == GlobToken::Star);
+    let tail = &tokens[star.map_or(0, |s| s + 1)..];
+    let k = tail.len().min(suffix.len());
+    k > 0
+        && (tail.len() >= suffix.len() || star.is_some())
+        && tail[tail.len() - k..]
+            .iter()
+            .zip(&suffix[suffix.len() - k..])
+            .all(|(&t, &c)| token_takes(t, c))
+}
+
+/// A path whose components carry `*`, `?` or `[…]` and can select one of the
+/// secret names. Like bash and zsh by default, a wildcard does not match a
+/// leading dot, so `ls *` is not a read of `.env`; `.e*` and `.s?h` are.
+fn glob_selects_secret(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let components: Vec<&str> = path.split('/').collect();
+    let chars = |s: &str| s.chars().collect::<Vec<char>>();
+    let is_pattern = |c: &str| c.contains(['*', '?', '[']);
+    let dotted = |tokens: &[GlobToken]| tokens.first() == Some(&GlobToken::Lit('.'));
+    let last = components.len() - 1;
+    for (i, component) in components.iter().enumerate() {
+        let tokens = glob_tokens(component);
+        if is_pattern(component)
+            && dotted(&tokens)
+            && (SECRET_NAMES
+                .iter()
+                .any(|name| glob_matches(&tokens, &chars(name)))
+                || glob_can_start_with(&tokens, &chars(".env.")))
+        {
+            return true;
+        }
+        // `.claude/*` and `.c?dex/auth.json`: the agents' own credentials.
+        if i + 1 == last
+            && dotted(&tokens)
+            && AGENT_DIRS
+                .iter()
+                .any(|dir| glob_matches(&tokens, &chars(dir)))
+            && (is_pattern(component) || is_pattern(components[last]))
+        {
+            let file = components[last].to_lowercase();
+            if is_pattern(components[last]) || file.contains("credentials") || file.contains("auth")
+            {
+                return true;
+            }
+        }
+    }
+    is_pattern(components[last]) && {
+        let tokens = glob_tokens(components[last]);
+        SECRET_EXTENSIONS
+            .iter()
+            .any(|ext| glob_can_end_with(&tokens, &chars(ext)))
+    }
+}
 
 /// `find` unless it deletes, executes or writes; `git branch` only when it
 /// lists (no flag that deletes, moves, copies or sets upstream, and no bare
@@ -318,6 +646,9 @@ pub fn tier_for(
         if let Some((_, why)) = DANGEROUS.iter().find(|(re, _)| re.is_match(&cmd)) {
             return ("high", "Irreversible", why.to_string());
         }
+        if let Some(path) = secret_arg(&cmd) {
+            return ("high", "Reads or touches secrets", path);
+        }
         if let Some((_, why)) = CAUTION.iter().find(|(re, _)| re.is_match(&cmd)) {
             return if HIGH_REASON.is_match(why) {
                 ("high", "Irreversible or external", why.to_string())
@@ -326,7 +657,18 @@ pub fn tier_for(
             };
         }
         if read_only_bash(&cmd) {
-            return ("low", "Read-only", "inspects, builds or tests".into());
+            return (
+                "low",
+                "Read-only",
+                "inspects without changing anything".into(),
+            );
+        }
+        if RUNNER.is_match(&cmd) {
+            return (
+                "medium",
+                "Runs project code",
+                "tests, linters and builds execute what the repository says".into(),
+            );
         }
         return (
             "medium",
@@ -358,6 +700,27 @@ pub fn tier_for(
                 "Edits a file",
                 "the diff is not on the device".into(),
             )
+        }
+        "Read" | "Grep" | "Glob" => {
+            let path = ["file_path", "path"]
+                .iter()
+                .find_map(|k| input.get(k).and_then(Value::as_str))
+                .unwrap_or("");
+            if secret_path(path) {
+                return ("high", "Reads secrets", path.to_string());
+            }
+            // A file pattern names what will be read just as a path does.
+            // Grep's `pattern` is a content regex, not a path: left alone.
+            let file_glob = match tool {
+                "Glob" => input.get("pattern"),
+                "Grep" => input.get("glob"),
+                _ => None,
+            }
+            .and_then(Value::as_str);
+            if let Some(glob) = file_glob.filter(|g| secret_glob(g)) {
+                return ("high", "Reads secrets", glob.to_string());
+            }
+            ("medium", "Uses a tool", format!("{tool} is not classified"))
         }
         "WebFetch" | "WebSearch" => ("medium", "Reaches a host", "outside the machine".into()),
         t if t.starts_with("mcp__") => {
@@ -764,6 +1127,14 @@ impl BridgeCore<'_> {
             .into_iter()
             .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
             .ok_or_else(|| AppError::InvalidArgument("that request is no longer pending".into()))?;
+        // U4a: a device does not approve a plan either. Refused BEFORE the
+        // ledger line below, which would otherwise record an approval the
+        // engine never took.
+        if decision == "allow" && self.hooks.is_plan_request(id) {
+            return Err(AppError::InvalidArgument(
+                "a plan is approved in the agent's own dialog, in the terminal".into(),
+            ));
+        }
         // SEGURIDAD-MOVIL F1 (A1): the device's text never reaches the hook
         // — the hook's reason is what the model reads, so a stolen phone
         // would be writing prompts. The hook gets a fixed sentence; the
@@ -1009,6 +1380,7 @@ mod tests {
 
     fn ev(kind: &str, ts: i64, id: &str) -> ProofEvent {
         ProofEvent {
+            schema_version: 1,
             seq: 0,
             ts,
             case_id: "term:t1".into(),
@@ -1058,7 +1430,7 @@ mod tests {
     fn tiers_mirror_the_console_rules() {
         assert_eq!(
             tier_for("Bash", &json!({"command": "npm test"}), None).0,
-            "low"
+            "medium"
         );
         assert_eq!(
             tier_for("Bash", &json!({"command": "git status"}), None).0,
@@ -1130,7 +1502,6 @@ mod tests {
         // Still low: one read-only command, or a pipe of read-only commands.
         for c in [
             "git status",
-            "npm test",
             "git log --oneline | head -20",
             "grep -rn foo src | wc -l",
             "find . -name '*.rs'",
@@ -1282,9 +1653,176 @@ mod tests {
         );
     }
 
+    /// Running the tests is running a program the agent can edit, and
+    /// reading a credential hands it to the model: neither is "read-only",
+    /// so neither is approvable from a device. Mirrored in decisions.test.ts.
+    #[test]
+    fn runners_and_secret_reads_are_never_low() {
+        let tier = |c: &str| tier_for("Bash", &json!({ "command": c }), Some("/home/u/proj"));
+        for c in [
+            "npm test",
+            "npm run lint",
+            "npm run build",
+            "npx eslint .",
+            "npx tsc --noEmit",
+            "cargo test",
+            "cargo check",
+            "cargo clippy",
+            "make test",
+            "pytest -q",
+            "go test ./...",
+            "go vet -vettool=./x ./...",
+        ] {
+            let (t, label, _) = tier(c);
+            assert_eq!(t, "medium", "{c}");
+            assert_eq!(label, "Runs project code", "{c}");
+        }
+        assert_eq!(tier("printenv").0, "medium");
+        for c in [
+            "cat ~/.ssh/id_rsa",
+            "cat .env",
+            "head -3 config/.env.production",
+            "grep -r TOKEN ~/.aws/credentials",
+            "cat \"$HOME/.netrc\"",
+            "base64 ~/.ssh/id_ed25519",
+            "git diff --no-index /dev/null server.pem",
+            "tail --lines=5 --file=.env",
+        ] {
+            let (t, label, _) = tier(c);
+            assert_eq!(t, "high", "{c}");
+            assert_eq!(label, "Reads or touches secrets", "{c}");
+        }
+        // The shell rewrites these before `cat` sees them: a pattern, an
+        // empty quote, a brace or an escape names the same file.
+        for c in [
+            "cat ~/.s?h/id_*",
+            "cat ~/.a*s/credentials",
+            "cat .e\"\"nv",
+            "cat .e''nv",
+            "cat ~/.ss[h]/id_rsa",
+            "cat ~/.{ssh,x}/id_rsa",
+            "cat ~/.s\\sh/id_rsa",
+            "cat ~/.*/id_rsa",
+            "head .env.l?cal",
+            "cat certs/server.p[e]m",
+            "cat certs/*.k?y",
+            "cat ~/.c?dex/auth.json",
+            "cat ~/.claude/.cred*",
+            "cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}",
+            "cat '.env'*",
+            "cat \"$HOME\"/.s?h/id_rsa",
+        ] {
+            let (t, label, _) = tier(c);
+            assert_eq!(t, "high", "{c}");
+            assert_eq!(label, "Reads or touches secrets", "{c}");
+        }
+        // Patterns that cannot select a secret stay what they were.
+        for c in [
+            "ls src/*.rs",
+            "ls *",
+            "wc -l src/**/*.ts",
+            "cat docs/{a,b}.md",
+            "rg \"foo.*bar\" src",
+            "grep -n 'a[0-9]' README.md",
+            "git log --format='%h %s'",
+            "ls .claude/skills/*",
+            // Quoted or escaped, a metacharacter is a regex, not a pattern.
+            "rg '.*[0-9]' src",
+            "grep '.*[a-z]' README.md",
+            "rg \"foo .*\" src",
+            "grep -n foo\\.\\*bar README.md",
+        ] {
+            assert_eq!(tier(c).0, "low", "{c}");
+        }
+        // Not secrets: templates, and directories that are only risky to write.
+        for c in [
+            "cat .env.example",
+            "ls .claude/skills",
+            "cat /etc/os-release",
+            "cat README.md",
+        ] {
+            assert_eq!(tier(c).0, "low", "{c}");
+        }
+        // Still inspection: these do not run the project.
+        for c in ["cargo tree", "cargo fmt --check", "npm ls", "npm outdated"] {
+            assert_eq!(tier(c).0, "low", "{c}");
+        }
+        // The file tools read secrets too.
+        assert_eq!(
+            tier_for("Read", &json!({"file_path": "/home/u/.ssh/id_rsa"}), None).0,
+            "high"
+        );
+        assert_eq!(
+            tier_for("Read", &json!({"file_path": "/home/u/proj/.env"}), None).0,
+            "high"
+        );
+        assert_eq!(
+            tier_for("Grep", &json!({"pattern": "x", "path": ".aws"}), None).0,
+            "high"
+        );
+        assert_eq!(
+            tier_for("Read", &json!({"file_path": "src/main.rs"}), None).0,
+            "medium"
+        );
+        // Windows separators name the same secrets.
+        for p in [
+            r"C:\Users\u\.ssh\id_rsa",
+            r"C:\Users\u\proj\.env",
+            r"C:\Users\u\.aws\credentials",
+        ] {
+            assert_eq!(
+                tier_for("Read", &json!({ "file_path": p }), None).0,
+                "high",
+                "{p}"
+            );
+        }
+        for c in [
+            r"cat 'C:\Users\u\.aws\credentials'",
+            r"type C:\Users\u\proj\.env",
+        ] {
+            let (t, label, _) = tier(c);
+            assert_eq!(t, "high", "{c}");
+            assert_eq!(label, "Reads or touches secrets", "{c}");
+        }
+        assert_eq!(
+            tier_for(
+                "Read",
+                &json!({"file_path": r"C:\Users\u\proj\.env.example"}),
+                None
+            )
+            .0,
+            "medium"
+        );
+        // A file pattern selects secrets as a path does; Grep's content
+        // regex does not.
+        for input in [
+            json!({"pattern": "~/.ssh/**"}),
+            json!({"pattern": "**/.env*"}),
+            json!({"pattern": "**/*.pem"}),
+        ] {
+            assert_eq!(tier_for("Glob", &input, None).0, "high", "{input}");
+        }
+        for input in [
+            json!({"pattern": "KEY", "glob": ".env"}),
+            json!({"pattern": "BEGIN", "glob": "**/*.pem"}),
+        ] {
+            assert_eq!(tier_for("Grep", &input, None).0, "high", "{input}");
+        }
+        assert_eq!(
+            tier_for("Glob", &json!({"pattern": "src/**/*.ts"}), None).0,
+            "medium"
+        );
+        assert_eq!(
+            tier_for("Grep", &json!({"pattern": r"\.env", "glob": "*.ts"}), None).0,
+            "medium"
+        );
+        // A destructive command keeps its own reason.
+        assert_eq!(tier("rm -rf ~/.ssh").1, "Irreversible");
+    }
+
     #[test]
     fn gate_never_lets_a_device_allow_a_dangerous_action() {
-        let low = item("Bash", json!({"command": "npm test"}));
+        let low = item("Bash", json!({"command": "git status"}));
         let high = item("Bash", json!({"command": "rm -rf /tmp/x"}));
         assert!(gate(DeviceScope::ReadApprovals, &low, "allow").is_ok());
         assert!(gate(DeviceScope::ReadApprovals, &low, "deny").is_ok());
@@ -1338,7 +1876,7 @@ mod tests {
         // else (the id names a file).
         let a_low = uuid::Uuid::new_v4().to_string();
         let a_high = uuid::Uuid::new_v4().to_string();
-        write(&a_low, 10, "npm test");
+        write(&a_low, 10, "git status");
         write(&a_high, 20, "rm -rf dist");
         let core = BridgeCore {
             hooks: &hooks,
@@ -1408,6 +1946,8 @@ mod tests {
                 agent_session_id: None,
                 name_suggested: None,
                 model: None,
+                mode: None,
+                effort: None,
                 worktree: None,
                 agent_id: None,
                 runs_in: None,
@@ -1503,6 +2043,7 @@ mod tests {
     #[test]
     fn decision_carries_the_ledgers_evidence() {
         let ev = |seq: u64, kind: &str, term: &str, payload: Value| ProofEvent {
+            schema_version: 1,
             seq,
             ts: seq as i64,
             case_id: format!("term:{term}"),

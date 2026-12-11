@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { profileFor, isSafeSessionId, reconcileSwitchedModel } from "./profiles";
+import { profileFor, isSafeSessionId, reconcileSwitchedModel, reportedMode } from "./profiles";
 
 const UUID = "0198c2f2-8a25-7e11-b3a4-8d6a3d5c2f10";
 
@@ -165,5 +165,61 @@ describe("reconcileSwitchedModel", () => {
     // Codex has no model-switch event; if one ever arrived, its effort presets
     // ("low"/"high") must not be matched against a model name.
     expect(reconcileSwitchedModel("codex", "high", "gpt-5-low-latency")).toBe("gpt-5-low-latency");
+  });
+});
+
+describe("U3c: mode and effort on the launch command", () => {
+  const claude = profileFor("claude");
+  const codex = profileFor("codex");
+  const opencode = profileFor("opencode");
+  const base = { agentSessionId: "0000-aaaa", transcriptExists: true, hasScrollback: true };
+
+  it("Claude: flags ride with --resume (checked on 2.1.333)", () => {
+    const l = claude.buildLaunch({ ...base, model: "haiku", mode: "plan", effort: "high" });
+    expect(l.cmd).toBe(
+      "claude --resume 0000-aaaa --model haiku --permission-mode plan --effort high",
+    );
+  });
+
+  it("Codex: sandbox / reviewer flags with resume; Plan has no launch flag", () => {
+    expect(codex.buildLaunch({ ...base, mode: "read-only" }).cmd).toBe(
+      "codex resume 0000-aaaa -s read-only",
+    );
+    expect(codex.buildLaunch({ ...base, mode: "approve-for-me" }).cmd).toBe(
+      "codex resume 0000-aaaa --approve-for-me",
+    );
+    expect(codex.buildLaunch({ ...base, mode: "plan" }).cmd).toBe("codex resume 0000-aaaa");
+  });
+
+  it("OpenCode: the agent is the mode; no effort flag exists", () => {
+    expect(opencode.buildLaunch({ ...base, mode: "plan", effort: "high" }).cmd).toBe(
+      "opencode -s 0000-aaaa --agent plan",
+    );
+  });
+
+  it("a stored value that is no preset adds nothing — never interpolated", () => {
+    for (const p of [claude, codex, opencode]) {
+      const plain = p.buildLaunch(base).cmd;
+      const odd = p.buildLaunch({ ...base, mode: "plan; rm -rf ~", effort: "$(x)" }).cmd;
+      expect(odd).toBe(plain);
+    }
+    expect(claude.buildLaunch({ ...base, mode: "bypassPermissions" }).cmd).toBe(
+      "claude --resume 0000-aaaa",
+    );
+  });
+
+  it("no profile offers a mode that switches the gates off", () => {
+    for (const p of [claude, codex, opencode]) {
+      for (const m of p.modes) {
+        const text = `${m.value} ${m.launchArgs ?? ""} ${m.liveInput ?? ""}`;
+        expect(text).not.toMatch(/bypass|danger|dontAsk|--auto\b|yolo|never/i);
+      }
+    }
+  });
+
+  it("only Claude's own report of its mode is specific enough to show", () => {
+    expect(reportedMode(claude, "acceptEdits")?.label).toBe("Accept edits");
+    expect(reportedMode(claude, "bypassPermissions")).toBeUndefined();
+    expect(reportedMode(codex, "default")).toBeUndefined();
   });
 });

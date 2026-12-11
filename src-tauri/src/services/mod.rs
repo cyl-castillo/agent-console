@@ -4,7 +4,9 @@ pub mod activity_service;
 pub mod advisor_service;
 pub mod agent_run;
 pub mod agent_sessions;
+pub mod assistant_log;
 pub mod assistant_service;
+pub mod check_commands;
 pub mod claude_cli;
 pub mod codex_app_server;
 pub mod compliance;
@@ -17,6 +19,7 @@ pub mod embedding_service;
 pub mod engine_runner;
 pub mod fanout_service;
 pub mod feedback_service;
+pub mod firewall_service;
 pub mod flywheel;
 pub mod fs_names;
 pub mod gate_discovery;
@@ -60,6 +63,7 @@ pub mod sas;
 pub mod scheduler_service;
 pub mod secure_channel;
 pub mod semantic_index;
+pub mod session_tasks;
 pub mod sessions_service;
 pub mod skills_service;
 pub mod snapshot_service;
@@ -84,5 +88,7 @@ pub mod workspace_archive;
 pub mod worktree_service;
 pub mod ws;
 
+#[cfg(test)]
+mod ledger_schema_tests;
 #[cfg(test)]
 mod upgrade_tests;

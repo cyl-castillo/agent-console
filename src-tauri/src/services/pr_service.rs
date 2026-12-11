@@ -566,6 +566,492 @@ pub fn merge(repo: &Path, number: u64, ci_green: bool) -> AppResult<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// U6b: an open pull request, by the branch it was opened from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub is_draft: bool,
+    pub head_sha: String,
+    /// green · red · pending · none
+    pub ci: String,
+}
+
+/// U6b: one checkout of the project — its root or one of its worktrees —
+/// the branch it has checked out and that branch's open pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPr {
+    pub path: String,
+    /// Empty when the checkout is on a detached HEAD.
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<BranchPr>,
+    /// U6b: the branch's pull request was merged and the checkout still
+    /// stands on the commit that was merged. Only for a worktree with no
+    /// open pull request; never for the project's own checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<MergedPr>,
+}
+
+/// U6b: a merged pull request, as far as a checkout needs to know.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub merged_at: String,
+    /// The commit that was merged: what a cleanup checks the worktree
+    /// against again before it removes anything.
+    pub head_sha: String,
+}
+
+/// `gh pr list --state merged --json …` → (head branch, head commit, pull
+/// request) for THIS repository's branches (forks skipped, as for open ones).
+pub fn parse_merged_list(v: &Value) -> Vec<(String, String, MergedPr)> {
+    v.as_array()
+        .map(|prs| {
+            prs.iter()
+                .filter(|p| p.get("isCrossRepository").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| {
+                    let branch = s(p, "headRefName");
+                    let head = s(p, "headRefOid");
+                    let number = p.get("number").and_then(Value::as_u64)?;
+                    if branch.is_empty() || head.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        branch,
+                        head.clone(),
+                        MergedPr {
+                            number,
+                            url: s(p, "url"),
+                            title: s(p, "title"),
+                            merged_at: s(p, "mergedAt"),
+                            head_sha: head.clone(),
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The merged pull request a checkout's work went in with: same branch AND
+/// the checkout's HEAD is the commit that was merged. A branch name used
+/// again, or a commit made after the merge, matches nothing — that work is
+/// not in the pull request. Pure.
+pub fn merged_for(
+    branch: &str,
+    head: &str,
+    merged: &[(String, String, MergedPr)],
+) -> Option<MergedPr> {
+    if branch.is_empty() || head.is_empty() {
+        return None;
+    }
+    merged
+        .iter()
+        .find(|(b, h, _)| b == branch && h == head)
+        .map(|(_, _, pr)| pr.clone())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrs {
+    /// ok · missing (gh not installed) · error
+    pub gh: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub checkouts: Vec<CheckoutPr>,
+}
+
+/// How many open pull requests one listing asks for. A repository with
+/// more shows the most recently created; a session's own PR is recent.
+pub const PR_LIST_LIMIT: usize = 100;
+
+/// `gh pr list --json …` → the open pull requests of THIS repository by
+/// head branch. A pull request from a fork is skipped: its branch name
+/// belongs to another repository and may coincide with a local one.
+pub fn parse_pr_list(v: &Value) -> Vec<(String, BranchPr)> {
+    v.as_array()
+        .map(|prs| {
+            prs.iter()
+                .filter(|p| p.get("isCrossRepository").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| {
+                    let branch = s(p, "headRefName");
+                    let number = p.get("number").and_then(Value::as_u64)?;
+                    if branch.is_empty() {
+                        return None;
+                    }
+                    let checks: Vec<PrCheck> = p
+                        .get("statusCheckRollup")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().map(parse_check).collect())
+                        .unwrap_or_default();
+                    Some((
+                        branch,
+                        BranchPr {
+                            number,
+                            url: s(p, "url"),
+                            title: s(p, "title"),
+                            is_draft: p.get("isDraft").and_then(Value::as_bool) == Some(true),
+                            head_sha: s(p, "headRefOid"),
+                            ci: ci_of(&checks).into(),
+                        },
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn gh_pr_list(repo: &Path) -> AppResult<Value> {
+    gh_pr_list_of(
+        repo,
+        "open",
+        "number,url,title,isDraft,headRefName,headRefOid,isCrossRepository,statusCheckRollup",
+    )
+}
+
+fn gh_pr_list_of(repo: &Path, state: &str, fields: &str) -> AppResult<Value> {
+    let limit = PR_LIST_LIMIT.to_string();
+    let out = proc::command("gh")
+        .args([
+            "pr", "list", "--state", state, "--limit", &limit, "--json", fields,
+        ])
+        .current_dir(repo)
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .map_err(|e| {
+            AppError::Other(format!(
+                "gh CLI not available ({e}). Install: https://cli.github.com/"
+            ))
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AppError::Other(format!("gh pr list failed: {stderr}")));
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| AppError::Other(format!("gh pr list: unreadable JSON ({e})")))
+}
+
+/// Pair each checkout with the open pull request of its branch. Pure.
+pub fn match_checkouts(
+    checkouts: Vec<(String, String)>,
+    prs: &[(String, BranchPr)],
+) -> Vec<CheckoutPr> {
+    checkouts
+        .into_iter()
+        .map(|(path, branch)| {
+            let pr = (!branch.is_empty())
+                .then(|| {
+                    prs.iter()
+                        .find(|(b, _)| *b == branch)
+                        .map(|(_, pr)| pr.clone())
+                })
+                .flatten();
+            CheckoutPr {
+                path,
+                branch,
+                pr,
+                merged: None,
+            }
+        })
+        .collect()
+}
+
+/// U6b: the project's checkouts — its root and its registered worktrees —
+/// each with the open pull request of the branch it is on. One `gh` call
+/// for all of them, in the project root. gh missing or failing is reported
+/// in `gh`/`error`, and the checkouts still come back with their branches.
+pub fn checkout_prs(root: &Path) -> AppResult<CheckoutPrs> {
+    let mut checkouts = vec![(
+        root.to_string_lossy().to_string(),
+        git_service::current_branch_name(root).unwrap_or_default(),
+    )];
+    checkouts.extend(
+        crate::services::worktree_service::list(root)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.path, e.branch)),
+    );
+    let (prs, gh, error) = match gh_pr_list(root) {
+        Ok(v) => (parse_pr_list(&v), "ok".to_string(), None),
+        Err(e) => {
+            let msg = e.to_string();
+            let gh = if msg.contains("not available") {
+                "missing"
+            } else {
+                "error"
+            };
+            (Vec::new(), gh.to_string(), Some(msg))
+        }
+    };
+    let mut checkouts = match_checkouts(checkouts, &prs);
+    // Merged pull requests are asked for only when a worktree could have
+    // one: it is on a branch and no open pull request is. A failure here
+    // leaves `merged` empty; the open ones above are still good.
+    let wants = |c: &CheckoutPr| c.pr.is_none() && !c.branch.is_empty();
+    if gh == "ok" && checkouts.iter().skip(1).any(wants) {
+        if let Ok(v) = gh_pr_list_of(
+            root,
+            "merged",
+            "number,url,title,headRefName,headRefOid,isCrossRepository,mergedAt",
+        ) {
+            let merged = parse_merged_list(&v);
+            for c in checkouts.iter_mut().skip(1).filter(|c| wants(c)) {
+                let head = git_service::head_sha(Path::new(&c.path)).unwrap_or_default();
+                c.merged = merged_for(&c.branch, &head, &merged);
+            }
+        }
+    }
+    Ok(CheckoutPrs {
+        gh,
+        error,
+        checkouts,
+    })
+}
+
+/// U6a: a pull request proposed for the checked-out branch — what the human
+/// edits before it is created. Built from the branch's commits and the
+/// ledger's evidence for them; no model writes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrDraft {
+    pub branch: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    /// Commits on the branch that are not on the base.
+    pub commits: usize,
+}
+
+pub const PR_TITLE_MAX: usize = 256;
+pub const PR_BODY_MAX: usize = 60_000;
+
+/// One line of a markdown table cell or list item: no newline, no pipe that
+/// would open a column, bounded. Commit subjects are the repository's text.
+fn md_inline(s: &str, max: usize) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out: String = flat.trim().replace('|', "\\|").chars().take(max).collect();
+    if flat.trim().chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// The proposal: gh's own convention for the title (the subject of a
+/// single commit, else the branch name spelled out), the commits as a list,
+/// and the ledger's evidence for each as the receipt.
+pub fn draft(ov: &PrOverview) -> PrDraft {
+    let ev = &ov.evidence;
+    // Oldest first: the order the work happened in.
+    let commits: Vec<&CommitEvidence> = ev.commits.iter().rev().collect();
+    let title = match commits.as_slice() {
+        [one] if !one.subject.trim().is_empty() => md_inline(&one.subject, PR_TITLE_MAX),
+        _ => {
+            let name = ov.branch.rsplit('/').next().unwrap_or(&ov.branch);
+            let mut words = name.replace(['-', '_'], " ");
+            if let Some(first) = words.get(..1).map(str::to_uppercase) {
+                words.replace_range(..1, &first);
+            }
+            md_inline(&words, PR_TITLE_MAX)
+        }
+    };
+    let short = |sha: &str| sha.chars().take(7).collect::<String>();
+    let mut body = String::from("## Changes\n\n");
+    if commits.is_empty() {
+        body.push_str("_No commits on this branch that are not on the base._\n");
+    }
+    for c in &commits {
+        body.push_str(&format!(
+            "- {} (`{}`)\n",
+            md_inline(&c.subject, 200),
+            short(&c.sha)
+        ));
+    }
+    body.push_str(
+        "\n## Evidence\n\nRecorded by Agent Console in its Testigo ledger, per commit on this branch:\n\n\
+         | Commit | Witnessed turn | Verification |\n| --- | --- | --- |\n",
+    );
+    for c in &commits {
+        body.push_str(&format!(
+            "| `{}` | {} | {} |\n",
+            short(&c.sha),
+            if c.turn_id.is_some() { "yes" } else { "no" },
+            md_inline(&c.verification, 40),
+        ));
+    }
+    body.push_str(&format!(
+        "\nVerified: {} · accepted by a human: {} · unverified: {} · contradicted: {} · not witnessed: {}\n",
+        ev.verified, ev.accepted, ev.unverified, ev.contradicted, ev.unbound
+    ));
+    // Commit subjects are the repository's text: the proposal is masked
+    // like anything else headed off the machine.
+    let text = redact_pr_text(&title, &body);
+    PrDraft {
+        branch: ov.branch.clone(),
+        base: ev.base.clone(),
+        title: text.title,
+        body: text.body,
+        commits: commits.len(),
+    }
+}
+
+/// A PR title as it will be sent: one line, no control characters, bounded,
+/// not empty.
+pub fn clean_title(title: &str) -> AppResult<String> {
+    let flat: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let t = flat.trim();
+    if t.is_empty() {
+        return Err(AppError::InvalidArgument(
+            "the pull request needs a title".into(),
+        ));
+    }
+    if t.chars().count() > PR_TITLE_MAX {
+        return Err(AppError::InvalidArgument(format!(
+            "the title is longer than {PR_TITLE_MAX} characters"
+        )));
+    }
+    Ok(t.to_string())
+}
+
+/// A branch name safe to hand to gh as `--base`: what git itself allows in a
+/// ref, minus anything that could read as an option or a range.
+pub fn is_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+}
+
+/// U6a: the title and description as they may leave the machine — with
+/// anything that looks like a credential masked — and whether that changed
+/// them. The human is shown the masked text and creates the pull request
+/// from it: what is published is what they last read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PrText {
+    pub title: String,
+    pub body: String,
+    /// Something was masked: the text differs from what was given.
+    pub changed: bool,
+}
+
+pub fn redact_pr_text(title: &str, body: &str) -> PrText {
+    let t = crate::services::redact::redact_secrets(title);
+    let b = crate::services::redact::redact_secrets(body);
+    PrText {
+        changed: t != title || b != body,
+        title: t,
+        body: b,
+    }
+}
+
+/// The argument vector of `gh pr create`. The title and the base ride as
+/// `--flag=value` (a value can never be read as another flag); the body is
+/// free text and goes over stdin, never on the command line.
+pub fn create_args(title: &str, base: &str, draft: bool) -> Vec<String> {
+    let mut args = vec![
+        "pr".to_string(),
+        "create".to_string(),
+        format!("--title={title}"),
+        "--body-file=-".to_string(),
+        format!("--base={base}"),
+    ];
+    if draft {
+        args.push("--draft".into());
+    }
+    args
+}
+
+/// The pull request URL gh prints when it creates one.
+pub fn created_url(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| {
+            l.starts_with("https://") && l.contains("/pull/") && !l.contains(char::is_whitespace)
+        })
+        .map(String::from)
+}
+
+/// The number at the end of a pull request URL.
+pub fn number_of(url: &str) -> Option<u64> {
+    url.rsplit('/').next()?.parse().ok()
+}
+
+/// `gh pr create` for the checked-out branch, through the user's own gh and
+/// its login. The branch must already be on the remote: gh would otherwise
+/// ask where to push, and there is no terminal here to answer.
+pub fn create(repo: &Path, title: &str, body: &str, base: &str, draft: bool) -> AppResult<String> {
+    use std::io::Write;
+    let title = clean_title(title)?;
+    // Nothing leaves the machine unredacted. Text that still holds what
+    // looks like a secret is refused, not silently rewritten: the caller
+    // shows the masked version (`redact_pr_text`) and the human sends that.
+    if redact_pr_text(&title, body).changed {
+        return Err(AppError::InvalidArgument(
+            "the title or the description holds what looks like a secret; review the masked text and create it again"
+                .into(),
+        ));
+    }
+    if !is_branch_name(base) {
+        return Err(AppError::InvalidArgument(format!(
+            "not a branch name: {base}"
+        )));
+    }
+    if body.len() > PR_BODY_MAX {
+        return Err(AppError::InvalidArgument(format!(
+            "the description is longer than {PR_BODY_MAX} bytes"
+        )));
+    }
+    let mut child = proc::command("gh")
+        .args(create_args(&title, base, draft))
+        .current_dir(repo)
+        // Never a prompt: with no terminal gh would wait on one forever.
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            AppError::Other(format!(
+                "gh CLI not available ({e}). Install: https://cli.github.com/"
+            ))
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A gh that exits before reading (bad flag, not logged in) closes
+        // the pipe: its stderr is the error worth reporting, not this one.
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AppError::Other(format!("gh pr create failed: {stderr}")));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    created_url(&stdout).ok_or_else(|| {
+        AppError::Other(format!(
+            "gh pr create did not print a pull request URL: {}",
+            stdout.trim().chars().take(200).collect::<String>()
+        ))
+    })
+}
+
 /// What `pr_link` carries: enough to find the PR and the sessions again
 /// without re-asking GitHub.
 pub fn link_payload(ov: &PrOverview) -> Value {
@@ -604,6 +1090,7 @@ mod tests {
         payload: Value,
     ) -> ProofEvent {
         ProofEvent {
+            schema_version: 1,
             seq,
             ts: seq as i64 * 1000,
             case_id: case.into(),
@@ -686,6 +1173,323 @@ mod tests {
     /// The gate in one table: a verified turn passes, a human-accepted
     /// verdict passes, an unverified turn and a commit the ledger never
     /// saw both hold the automatic merge.
+    /// U6b, real `gh pr list` output (gh 2.46): every open pull request by
+    /// its head branch, with its CI in one word; then each checkout gets the
+    /// pull request of the branch it is on, and only that one.
+    #[test]
+    fn a_merged_pull_request_matches_only_the_commit_that_was_merged() {
+        let merged = parse_merged_list(&fixture("gh-2.46-pr-list-merged.json"));
+        assert_eq!(merged.len(), 3);
+        let (branch, head, pr) = merged[0].clone();
+        assert_eq!(head.len(), 40);
+        assert_eq!(pr.head_sha, head);
+        assert!(pr.url.ends_with(&format!("/pull/{}", pr.number)));
+        assert!(pr.merged_at.ends_with('Z'), "{}", pr.merged_at);
+
+        assert_eq!(merged_for(&branch, &head, &merged), Some(pr));
+        // A commit made after the merge, or the branch name used again:
+        // that work is not in the pull request.
+        assert_eq!(merged_for(&branch, &"0".repeat(40), &merged), None);
+        assert_eq!(merged_for("another", &head, &merged), None);
+        assert_eq!(merged_for("", "", &merged), None);
+
+        let forked = json!([
+            { "number": 9, "headRefName": "x", "headRefOid": "a", "isCrossRepository": true },
+            { "number": 10, "headRefName": "x", "headRefOid": "" },
+            { "headRefName": "x", "headRefOid": "a" },
+        ]);
+        assert!(parse_merged_list(&forked).is_empty());
+    }
+
+    #[test]
+    fn each_checkout_gets_the_pull_request_of_its_own_branch() {
+        let prs = parse_pr_list(&fixture("gh-2.46-pr-list.json"));
+        assert_eq!(prs.len(), 3);
+        let by = |b: &str| {
+            prs.iter()
+                .find(|(branch, _)| branch == b)
+                .map(|(_, p)| p.clone())
+        };
+        let side = by("feat/sessions-sidebar-attention").expect("listed by head branch");
+        assert_eq!(side.number, 386);
+        assert!(side.url.ends_with("/pull/386"));
+        assert!(!side.is_draft);
+        assert_eq!(side.head_sha.len(), 40);
+        assert!(
+            ["green", "red", "pending"].contains(&side.ci.as_str()),
+            "{}",
+            side.ci
+        );
+        assert!(by("feat/firewall-ledger-codex").unwrap().is_draft);
+
+        let out = match_checkouts(
+            vec![
+                ("/p".into(), "main".into()),
+                ("/p-wt/a".into(), "feat/sessions-sidebar-attention".into()),
+                ("/p-wt/b".into(), "fix/visual-port-per-checkout".into()),
+                ("/p-wt/c".into(), String::new()),
+            ],
+            &prs,
+        );
+        let numbers: Vec<Option<u64>> = out
+            .iter()
+            .map(|c| c.pr.as_ref().map(|p| p.number))
+            .collect();
+        assert_eq!(numbers, [None, Some(386), Some(387), None]);
+        assert_eq!(out[1].path, "/p-wt/a");
+
+        // A pull request from a fork is not this repository's branch, even
+        // when the name coincides; an entry with no branch or number is dropped.
+        let forked = json!([
+            { "number": 9, "headRefName": "main", "isCrossRepository": true, "url": "u" },
+            { "number": 10, "headRefName": "", "url": "u" },
+            { "headRefName": "x", "url": "u" },
+            { "number": 11, "headRefName": "x", "url": "https://h/pull/11", "statusCheckRollup": [] },
+        ]);
+        let kept = parse_pr_list(&forked);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].0.as_str(), kept[0].1.number, kept[0].1.ci.as_str()),
+            ("x", 11, "none")
+        );
+        assert!(parse_pr_list(&json!({ "not": "a list" })).is_empty());
+    }
+
+    fn commit(sha: &str, subject: &str, turn: Option<&str>, verification: &str) -> CommitEvidence {
+        CommitEvidence {
+            sha: sha.into(),
+            subject: subject.into(),
+            case_id: None,
+            turn_id: turn.map(String::from),
+            term_id: None,
+            actor: None,
+            verification: verification.into(),
+        }
+    }
+
+    fn overview_of(branch: &str, commits: Vec<CommitEvidence>) -> PrOverview {
+        PrOverview {
+            branch: branch.into(),
+            pr: None,
+            evidence: BranchEvidence {
+                branch: branch.into(),
+                base: "main".into(),
+                verified: 1,
+                accepted: 0,
+                unverified: 0,
+                contradicted: 0,
+                unbound: commits.len().saturating_sub(1),
+                all_verified: false,
+                commits,
+            },
+            gh: "no_pr".into(),
+            error: None,
+        }
+    }
+
+    /// U6a: the proposal is built from the branch's commits and the
+    /// ledger's evidence for them, oldest first, as text that cannot break
+    /// the table it sits in.
+    #[test]
+    fn a_pr_draft_lists_the_commits_and_their_evidence() {
+        // Newest first, as `branch_commits` returns them.
+        let ov = overview_of(
+            "feat/rate-limit_login",
+            vec![
+                commit(
+                    "bbbbbbb2222",
+                    "second | with a pipe\nand a newline",
+                    None,
+                    "unbound",
+                ),
+                commit("aaaaaaa1111", "first", Some("t1"), "verified"),
+            ],
+        );
+        let d = draft(&ov);
+        assert_eq!(
+            d.title, "Rate limit login",
+            "several commits: the branch, spelled out"
+        );
+        assert_eq!(
+            (d.base.as_str(), d.branch.as_str(), d.commits),
+            ("main", "feat/rate-limit_login", 2)
+        );
+        let first = d.body.find("- first (`aaaaaaa`)").expect("oldest first");
+        let second = d
+            .body
+            .find("- second \\| with a pipe and a newline (`bbbbbbb`)")
+            .expect("the subject stays on one line and opens no column");
+        assert!(first < second);
+        assert!(d.body.contains("| `aaaaaaa` | yes | verified |"));
+        assert!(d.body.contains("| `bbbbbbb` | no | unbound |"));
+        assert!(d.body.contains("Verified: 1 · accepted by a human: 0"));
+        // One commit: its subject is the title, as gh itself would fill it.
+        let one = draft(&overview_of(
+            "fix/x",
+            vec![commit("ccccccc3", "Fix the limiter", Some("t"), "verified")],
+        ));
+        assert_eq!(one.title, "Fix the limiter");
+        // Nothing ahead of the base: said, not left blank.
+        assert!(draft(&overview_of("fix/x", vec![]))
+            .body
+            .contains("No commits on this branch"));
+    }
+
+    #[test]
+    fn pr_text_is_masked_before_it_can_leave_and_says_when_it_changed() {
+        let secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let masked = redact_pr_text(&format!("Rotate {secret}"), &format!("key: {secret}\nrest"));
+        assert!(masked.changed);
+        assert!(!masked.title.contains(secret) && !masked.body.contains(secret));
+        assert!(masked.body.contains("rest"));
+        // Masked text is stable: sending it again changes nothing.
+        assert!(!redact_pr_text(&masked.title, &masked.body).changed);
+        assert!(!redact_pr_text("Fix the limiter", "## Changes\n- one").changed);
+        // The proposal itself is masked: a commit subject is repository text.
+        let d = draft(&overview_of(
+            "fix/x",
+            vec![commit(
+                "ccccccc3",
+                &format!("add {secret}"),
+                None,
+                "unbound",
+            )],
+        ));
+        assert!(!d.title.contains(secret) && !d.body.contains(secret));
+    }
+
+    #[test]
+    fn what_reaches_gh_is_checked_and_the_body_is_never_an_argument() {
+        assert_eq!(
+            clean_title("  Fix\tthe\nlimiter ").unwrap(),
+            "Fix the limiter"
+        );
+        assert!(clean_title("   ").is_err());
+        assert!(clean_title(&"x".repeat(PR_TITLE_MAX + 1)).is_err());
+        for ok in ["main", "release/1.2", "feat/a_b-c"] {
+            assert!(is_branch_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-main",
+            "--repo=evil/x",
+            "a..b",
+            "a b",
+            "a;b",
+            "$(x)",
+            "a\nb",
+        ] {
+            assert!(!is_branch_name(bad), "{bad:?}");
+        }
+        // A title that looks like a flag is still only the title's value.
+        assert_eq!(
+            create_args("--repo=evil/x", "main", true),
+            [
+                "pr",
+                "create",
+                "--title=--repo=evil/x",
+                "--body-file=-",
+                "--base=main",
+                "--draft"
+            ]
+        );
+        assert_eq!(create_args("T", "main", false).len(), 5);
+        assert_eq!(
+            created_url(
+                "Creating pull request for a into main\n\nhttps://github.com/o/r/pull/42\n"
+            )
+            .as_deref(),
+            Some("https://github.com/o/r/pull/42")
+        );
+        assert_eq!(created_url("warning: 3 uncommitted changes\n"), None);
+        assert_eq!(number_of("https://github.com/o/r/pull/42"), Some(42));
+        assert_eq!(number_of("https://github.com/o/r/pull/x"), None);
+    }
+
+    /// The gate's "gh simulado": a stand-in `gh` on PATH records what it was
+    /// run with. The title and base are single arguments, the description
+    /// arrives on stdin byte for byte, and gh's own refusal is reported.
+    #[cfg(unix)]
+    #[test]
+    fn create_runs_gh_with_the_body_on_stdin_and_reports_its_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::test_support::lock_env();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ac-fake-gh-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "#!/bin/sh\n\
+            for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$FAKE_GH_DIR/argv\"; done\n\
+            cat > \"$FAKE_GH_DIR/stdin\"\n\
+            printf '%s' \"$GH_PROMPT_DISABLED\" > \"$FAKE_GH_DIR/prompt\"\n\
+            if [ -f \"$FAKE_GH_DIR/fail\" ]; then echo 'a pull request for branch \"x\" already exists' >&2; exit 1; fi\n\
+            echo 'Creating pull request for feat/x into main'\n\
+            echo 'https://github.com/o/r/pull/7'\n";
+        let gh = dir.join("gh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH");
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(&old_path.clone().unwrap_or_default()));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        std::env::set_var("FAKE_GH_DIR", &dir);
+
+        let body = "## Changes\n\n- one `$(touch /tmp/x)`; \"quoted\" 'single'\n-- --title=evil\n";
+        let url = create(&dir, "Fix: the \"limiter\" $HOME", body, "main", true);
+        let argv = std::fs::read_to_string(dir.join("argv")).unwrap_or_default();
+        let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap_or_default();
+        let prompt = std::fs::read_to_string(dir.join("prompt")).unwrap_or_default();
+        std::fs::write(dir.join("fail"), "1").unwrap();
+        let refused = create(&dir, "T", "b", "main", false);
+        // A description that still holds a credential never reaches gh.
+        let _ = std::fs::remove_file(dir.join("argv"));
+        let secret = "token sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let leaked_body = create(&dir, "T", secret, "main", false);
+        let leaked_title = create(&dir, secret, "b", "main", false);
+        let ran_for_secret = dir.join("argv").exists();
+        // Nothing reaches gh when the input is refused here first.
+        let _ = std::fs::remove_file(dir.join("argv"));
+        let bad_base = create(&dir, "T", "b", "--repo=evil/x", false);
+        let ran_for_bad_base = dir.join("argv").exists();
+
+        match old_path {
+            Some(p) => std::env::set_var("PATH", p),
+            None => std::env::remove_var("PATH"),
+        }
+        std::env::remove_var("FAKE_GH_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(url.unwrap(), "https://github.com/o/r/pull/7");
+        assert_eq!(
+            argv.lines().collect::<Vec<_>>(),
+            [
+                "pr",
+                "create",
+                "--title=Fix: the \"limiter\" $HOME",
+                "--body-file=-",
+                "--base=main",
+                "--draft"
+            ],
+            "one argument each, nothing expanded"
+        );
+        assert_eq!(stdin, body, "the description arrives on stdin, untouched");
+        assert_eq!(prompt, "1", "gh is told never to prompt");
+        let err = refused.unwrap_err().to_string();
+        assert!(
+            err.contains("gh pr create failed") && err.contains("already exists"),
+            "{err}"
+        );
+        for leaked in [leaked_body, leaked_title] {
+            let err = leaked.unwrap_err().to_string();
+            assert!(err.contains("looks like a secret"), "{err}");
+        }
+        assert!(!ran_for_secret, "gh was run with a credential in its input");
+        assert!(matches!(bad_base, Err(AppError::InvalidArgument(_))));
+        assert!(!ran_for_bad_base);
+    }
+
     #[test]
     fn evidence_binds_commits_to_turns_and_verdicts() {
         let events = vec![

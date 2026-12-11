@@ -5,6 +5,8 @@ import {
   useRoundtableStore,
   modelsFor,
   CONNECTOR_ROLES,
+  MAX_ROOM_AGENTS,
+  agentCeiling,
   type RtParticipantDraft,
 } from "../stores/roundtableStore";
 import { engineGlyph, type AgentKind } from "../agents/profiles";
@@ -13,6 +15,8 @@ import { useChangesStore } from "../stores/changesStore";
 import { ipc } from "../ipc/tauri";
 import { AGENT_PROFILES } from "../agents/profiles";
 import { MarkdownText } from "./MarkdownText";
+import { TeamView } from "../app/v2/TeamView";
+import { Button } from "../ui/Button";
 import type {
   ConnectorPendingJob,
   ConnectorQuestion,
@@ -206,7 +210,7 @@ function ConfigForm() {
             {
               mode: "act",
               title: "Act in the folder",
-              hint: "Edit files here and use your MCP servers (Jira, Linear, …) — comment a ticket, move it, update a document. Changes land directly: no branch, no diff review. Shell stays off; every tool call is in the ledger. Works without a git repo.",
+              hint: "Edit files here and use your MCP servers (Jira, Linear, …) — comment a ticket, move it, update a document. Changes land directly: no branch, no diff review. Shell stays off. Room turns are not recorded in the ledger. Works without a git repo.",
             },
             {
               mode: "branch",
@@ -297,49 +301,89 @@ function ConfigForm() {
       </label>
 
       {draft.jobMode && (
-        <div className="rt-knobs">
-          <label className="rt-toggle rt-toggle-inline">
-            <input
-              type="checkbox"
-              checked={draft.reviewRequired}
-              onChange={(e) => setDraft({ reviewRequired: e.target.checked })}
-            />
-            <span className="rt-toggle-text">
-              <span className="rt-toggle-title">Require a review</span>
-              <span className="rt-toggle-hint">
-                A participant with the reviewer role approves the result before the job closes;
-                "changes" sends a correction back.
-              </span>
-            </span>
-          </label>
-          <label className="rt-field rt-field-sm">
-            <span>max corrections</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              value={draft.maxCorrections}
-              onChange={(e) => setDraft({ maxCorrections: Number(e.target.value) })}
-            />
-          </label>
-          {draft.allowEdits && (
+        <>
+          <div className="rt-knobs">
             <label className="rt-toggle rt-toggle-inline">
               <input
                 type="checkbox"
-                checked={draft.confirmLanding}
-                onChange={(e) => setDraft({ confirmLanding: e.target.checked })}
+                checked={draft.reviewRequired}
+                onChange={(e) => setDraft({ reviewRequired: e.target.checked })}
               />
               <span className="rt-toggle-text">
-                <span className="rt-toggle-title">Confirm before landing</span>
+                <span className="rt-toggle-title">Require a review</span>
                 <span className="rt-toggle-hint">
-                  {draft.confirmLanding
-                    ? "On — the job merges the base and gets reviewed, then waits for you to land it on the base branch."
-                    : "Off — the job lands on the base branch by itself once approved."}
+                  A participant with the reviewer role approves the result before the job closes;
+                  "changes" sends a correction back.
                 </span>
               </span>
             </label>
-          )}
-        </div>
+            <label className="rt-field rt-field-sm">
+              <span>max corrections</span>
+              <input
+                type="number"
+                min={0}
+                max={10}
+                value={draft.maxCorrections}
+                onChange={(e) => setDraft({ maxCorrections: Number(e.target.value) })}
+              />
+            </label>
+            {draft.allowEdits && (
+              <label className="rt-toggle rt-toggle-inline">
+                <input
+                  type="checkbox"
+                  checked={draft.confirmLanding}
+                  onChange={(e) => setDraft({ confirmLanding: e.target.checked })}
+                />
+                <span className="rt-toggle-text">
+                  <span className="rt-toggle-title">Confirm before landing</span>
+                  <span className="rt-toggle-hint">
+                    {draft.confirmLanding
+                      ? "On — the job merges the base and gets reviewed, then waits for you to land it on the base branch."
+                      : "Off — the job lands on the base branch by itself once approved."}
+                  </span>
+                </span>
+              </label>
+            )}
+          </div>
+          <div className="rt-knobs">
+            <label className="rt-toggle rt-toggle-inline" data-testid="rt-spawn-toggle">
+              <input
+                type="checkbox"
+                checked={draft.maxAgents > 0}
+                onChange={(e) =>
+                  setDraft({
+                    maxAgents: e.target.checked
+                      ? Math.min(MAX_ROOM_AGENTS, draft.participants.length + 2)
+                      : 0,
+                  })
+                }
+              />
+              <span className="rt-toggle-text">
+                <span className="rt-toggle-title">Let the organizer add agents by itself</span>
+                <span id="rt-max-agents-hint" className="rt-toggle-hint">
+                  {draft.maxAgents === 0
+                    ? "Off — the team stays exactly as you set it above."
+                    : agentCeiling(draft.maxAgents, draft.participants.length) > 0
+                      ? `On — the organizer may add agents until the team has ${agentCeiling(draft.maxAgents, draft.participants.length)}. Each one copies the engine and model of a participant above, and is recorded in the ledger.`
+                      : `On, but the limit is not above the ${draft.participants.length} you already have, so nobody can be added. Raise it (up to ${MAX_ROOM_AGENTS}).`}
+                </span>
+              </span>
+            </label>
+            {draft.maxAgents > 0 && (
+              <label className="rt-field rt-field-sm">
+                <span>team size limit</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={MAX_ROOM_AGENTS}
+                  value={draft.maxAgents}
+                  aria-describedby="rt-max-agents-hint"
+                  onChange={(e) => setDraft({ maxAgents: Number(e.target.value) })}
+                />
+              </label>
+            )}
+          </div>
+        </>
       )}
 
       {message && (
@@ -453,6 +497,8 @@ function RoomView() {
   const roster = useRoundtableStore((s) => s.roster);
   const jobMode = useRoundtableStore((s) => s.jobMode);
   const originRoomId = useRoundtableStore((s) => s.originRoomId);
+  const view = useRoundtableStore((s) => s.view);
+  const setView = useRoundtableStore((s) => s.setView);
   // Streamed text is coalesced into the SAME activity object, so activities.length
   // doesn't change mid-message — lastActivityAt does (every chunk), so it's the
   // signal that keeps the feed pinned to the bottom while an answer streams in.
@@ -541,54 +587,83 @@ function RoomView() {
             </span>
           </>
         )}
+        <span className="spacer" />
+        <span role="group" aria-label="Room view" className="inline-flex gap-1">
+          <Button
+            size="sm"
+            variant={view === "feed" ? "secondary" : "ghost"}
+            aria-pressed={view === "feed"}
+            onClick={() => setView("feed")}
+          >
+            Feed
+          </Button>
+          <Button
+            size="sm"
+            variant={view === "team" ? "secondary" : "ghost"}
+            aria-pressed={view === "team"}
+            onClick={() => setView("team")}
+            data-testid="room-view-team"
+          >
+            Team
+          </Button>
+        </span>
       </div>
 
       <div className="rt-topic-banner" title={problem}>
         {problem}
       </div>
 
-      <div className="rt-roster">
-        {roster.map((p) => (
-          <RosterChip
-            key={p.id}
-            id={p.id}
-            name={p.name}
-            model={p.model}
-            engine={p.engine}
-            active={phase === "running" && liveAuthorId === p.id}
-          />
-        ))}
-      </div>
+      {view === "team" ? (
+        <TeamView />
+      ) : (
+        <>
+          <div className="rt-roster">
+            {roster.map((p) => (
+              <RosterChip
+                key={p.id}
+                id={p.id}
+                name={p.name}
+                model={p.model}
+                engine={p.engine}
+                active={phase === "running" && liveAuthorId === p.id}
+              />
+            ))}
+          </div>
 
-      <div className="rt-transcript" ref={scrollRef} onScroll={onScroll}>
-        {turns.map((t, i) => (
-          <MessageBubble
-            key={i}
-            turn={t}
-            activities={
-              t.isHuman
-                ? []
-                : activities.filter((a) => a.authorId === t.authorId && a.turn === t.turn)
-            }
-          />
-        ))}
+          <div className="rt-transcript" ref={scrollRef} onScroll={onScroll}>
+            {turns.map((t, i) => (
+              <MessageBubble
+                key={i}
+                turn={t}
+                activities={
+                  t.isHuman
+                    ? []
+                    : activities.filter((a) => a.authorId === t.authorId && a.turn === t.turn)
+                }
+              />
+            ))}
 
-        {phase === "running" && (
-          <div className="rt-turn rt-live" style={{ borderLeftColor: authorColor(liveAuthorId) }}>
-            <div className="rt-turn-head">
-              <span className="rt-dot" style={{ background: authorColor(liveAuthorId) }} />
-              <span className="rt-turn-name">{liveParticipant?.name ?? liveAuthorId}</span>
-              <span className="spacer" />
-              <LiveStatus live={live} />
-            </div>
-            {live.length > 0 ? (
-              <ActivityFeed items={live} showText />
-            ) : (
-              <div className="rt-activity-empty">starting turn…</div>
+            {phase === "running" && (
+              <div
+                className="rt-turn rt-live"
+                style={{ borderLeftColor: authorColor(liveAuthorId) }}
+              >
+                <div className="rt-turn-head">
+                  <span className="rt-dot" style={{ background: authorColor(liveAuthorId) }} />
+                  <span className="rt-turn-name">{liveParticipant?.name ?? liveAuthorId}</span>
+                  <span className="spacer" />
+                  <LiveStatus live={live} />
+                </div>
+                {live.length > 0 ? (
+                  <ActivityFeed items={live} showText />
+                ) : (
+                  <div className="rt-activity-empty">starting turn…</div>
+                )}
+              </div>
             )}
           </div>
-        )}
-      </div>
+        </>
+      )}
 
       <ConnectorBlock />
 

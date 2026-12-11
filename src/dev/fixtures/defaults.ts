@@ -22,6 +22,7 @@ import type {
   Preflight,
   Project,
   ProofEvent,
+  SessionTasks,
   RecentProject,
   RoomSummary,
   RunRecord,
@@ -31,6 +32,7 @@ import type {
   TestigoSettings,
   TestigoVerifyReport,
   VaultEntryView,
+  AssistantLogSummary,
   VoiceStatus,
   WatchExchange,
   WatchGoal,
@@ -40,6 +42,10 @@ import type {
   PrOverview,
   RemoteStatus,
   FanOut,
+  ConnectorView,
+  RoundtableActivity,
+  RoundtableParticipant,
+  RoundtableTurn,
 } from "../../types/domain";
 import { emit } from "../tauri-shim/event";
 import type { FixtureMap } from "./registry";
@@ -185,10 +191,26 @@ index 3f1c2a9..b7e4d10 100644
  }
 `;
 
+/// U5b: what the demo's last finished turn did to its one file.
+export const diffRetryTest = `diff --git a/tests/retry.test.ts b/tests/retry.test.ts
+new file mode 100644
+index 0000000..4b1d2aa
+--- /dev/null
++++ b/tests/retry.test.ts
+@@ -0,0 +1,6 @@
++import { retry } from "../src/retry";
++
++test("gives up after the ceiling", async () => {
++  const calls = await retry(() => Promise.reject(new Error("x")), { max: 3 });
++  expect(calls.attempts).toBe(3);
++});
+`;
+
 export const preflight: Preflight = {
   tools: [
     { name: "claude", found: true, version: "2.1.296", fixCommand: null, fixNote: null },
     { name: "codex", found: true, version: "0.162.1", fixCommand: null, fixNote: null },
+    { name: "opencode", found: true, version: "1.19.3", fixCommand: null, fixNote: null },
     { name: "git", found: true, version: "2.51.0", fixCommand: null, fixNote: null },
     { name: "node", found: true, version: "22.23.3", fixCommand: null, fixNote: null },
   ],
@@ -262,6 +284,7 @@ function ev(
   seq += 1;
   const hash = (seq * 2654435761).toString(16).padStart(8, "0").repeat(8).slice(0, 64);
   const e: ProofEvent = {
+    schemaVersion: 2,
     seq,
     ts,
     caseId: CASE,
@@ -565,12 +588,70 @@ export const pendingApproval: ApprovalRequest = {
   sessionDir: "/home/demo/.claude",
   cwd: ROOT,
   tool: "Bash",
-  input: { command: "npm test -- --run tests/retry.test.ts", description: "Run the retry tests" },
+  input: { command: "git log --oneline -5", description: "List the last commits" },
   termId: "sess-auth",
   timeoutMs: 55_000,
   source: "permission_request",
   permissionMode: "default",
   sessionId: sessions[0].agentSessionId,
+};
+
+/// U4b: what the demo session delegated and left running.
+export const sessionTasks: SessionTasks = {
+  supported: true,
+  truncated: false,
+  tasks: [
+    {
+      id: "toolu_demo_1",
+      kind: "subagent",
+      title: "Map the auth module",
+      detail: "Explore",
+      status: "completed",
+      background: false,
+      startedMs: NOW - 9 * 60_000,
+      endedMs: NOW - 8 * 60_000 + 12_000,
+    },
+    {
+      id: "toolu_demo_2",
+      kind: "command",
+      title: "Run the dev server",
+      detail: "npm run dev -- --port 5173",
+      status: "open",
+      background: true,
+      startedMs: NOW - 6 * 60_000,
+    },
+    {
+      id: "toolu_demo_3",
+      kind: "subagent",
+      title: "Review the limiter tests",
+      detail: "general-purpose",
+      status: "open",
+      background: true,
+      startedMs: NOW - 95_000,
+    },
+    {
+      id: "toolu_demo_4",
+      kind: "command",
+      title: "Watch the test suite",
+      detail: "npm test -- --watch limiter",
+      status: "failed",
+      background: true,
+      startedMs: NOW - 4 * 60_000,
+      endedMs: NOW - 3 * 60_000,
+    },
+  ],
+};
+
+/// U4a: a plan the agent presented (Claude's `ExitPlanMode`).
+export const approvalPlan: ApprovalRequest = {
+  ...pendingApproval,
+  id: "apr-0050",
+  tool: "ExitPlanMode",
+  permissionMode: "plan",
+  input: {
+    plan: "# Plan: rate-limit the login endpoint\n\n## Context\nRepeated failed logins are not throttled.\n\n## Steps\n1. Add a per-IP counter in `src/auth/limiter.ts`.\n2. Return `429` after 5 failures in 10 minutes.\n3. Cover both paths in `limiter.test.ts`.\n\n## Verification\n- `npm test -- limiter`",
+    planFilePath: "/home/demo/.claude/plans/rate-limit-login.md",
+  },
 };
 
 /// A high-tier request (irreversible) and a medium one with a diff preview.
@@ -841,7 +922,10 @@ export const watchEvidence: ProofEvent[] = [
     kind: "prompt",
     termId: "sess-auth",
     actor: "human",
-    payload: { prompt: "Apply the discount before tax instead of after" },
+    payload: {
+      prompt: "Apply the discount before tax instead of after",
+      permissionMode: "acceptEdits",
+    },
     prevHash: "f".repeat(64),
     hash: "a".repeat(64),
   },
@@ -1039,6 +1123,223 @@ export const fanoutDemo: FanOut = {
   ],
 };
 
+/// A job-mode room mid-flight, for the team view: the organizer delegated,
+/// one agent is editing, one waits in the queue and one asked the human.
+export const teamDemo: {
+  roster: RoundtableParticipant[];
+  connector: ConnectorView;
+  activities: RoundtableActivity[];
+  turns: RoundtableTurn[];
+} = {
+  roster: [
+    { id: "p1", name: "Opus", engine: "claude", model: "opus", role: "", roles: ["organizer"] },
+    { id: "p2", name: "Codex", engine: "codex", model: "medium", role: "", roles: ["implementer"] },
+    { id: "p3", name: "Sonnet", engine: "claude", model: "sonnet", role: "", roles: ["reviewer"] },
+    {
+      id: "p4",
+      name: "OpenCode",
+      engine: "opencode",
+      model: "anthropic/claude-sonnet-4-5",
+      role: "",
+      roles: ["planner"],
+    },
+  ],
+  connector: {
+    team: {
+      jobId: "room-job-429",
+      members: [
+        { id: "p1", roles: ["organizer"] },
+        { id: "p2", roles: ["implementer"] },
+        { id: "p3", roles: ["reviewer"] },
+        { id: "p4", roles: ["planner"] },
+      ],
+      revision: "initial",
+    },
+    tasks: [
+      {
+        id: "task-1",
+        jobId: "room-job-429",
+        sender: "p1",
+        recipient: "p2",
+        requestKey: "retry-429",
+        instructions: "Honour Retry-After on 429 in src/retry.ts and cover it with a test.",
+        kind: "task",
+        stage: "executing",
+        createdMs: NOW - 4 * 60_000,
+        updatedMs: NOW - 3 * 60_000,
+      },
+      {
+        id: "task-2",
+        jobId: "room-job-429",
+        sender: "p1",
+        recipient: "p3",
+        requestKey: "review-429",
+        instructions: "Review the retry change once it lands.",
+        kind: "review",
+        stage: "queued",
+        createdMs: NOW - 4 * 60_000,
+        updatedMs: NOW - 4 * 60_000,
+      },
+    ],
+    questions: [
+      {
+        id: "question-1",
+        jobId: "room-job-429",
+        sender: "p4",
+        body: "Should the retry cap stay at 5 attempts or follow the server's header?",
+        options: [],
+        status: "waiting",
+        createdMs: NOW - 2 * 60_000,
+      },
+    ],
+    reviews: [],
+    pendingJobs: [],
+  },
+  activities: [
+    {
+      id: "room-job-429",
+      authorId: "p2",
+      turn: 3,
+      kind: "tool",
+      label: "Edit",
+      text: "src/retry.ts",
+    },
+  ],
+  turns: [
+    {
+      id: "room-job-429",
+      authorId: "p1",
+      authorName: "Opus",
+      engine: "claude",
+      model: "opus",
+      text: "Codex implements the retry; Sonnet reviews it afterwards.",
+      turn: 1,
+      isHuman: false,
+      totalTokens: 18_400,
+      costUsd: 0.21,
+      kind: "kickoff",
+    },
+    {
+      id: "room-job-429",
+      authorId: "p4",
+      authorName: "OpenCode",
+      engine: "opencode",
+      model: "anthropic/claude-sonnet-4-5",
+      text: "I need one decision before planning the rollout.",
+      turn: 2,
+      isHuman: false,
+      totalTokens: 27_900,
+      costUsd: 0.04,
+      kind: "question",
+    },
+  ],
+};
+
+/// A closed job where one delegation failed and another delivered: the
+/// team view must show the failure with its reason, not "done".
+export const teamClosedDemo: typeof teamDemo = {
+  roster: [
+    {
+      id: "p1",
+      name: "Opus",
+      engine: "claude",
+      model: "opus",
+      role: "",
+      roles: ["organizer", "implementer", "reviewer", "planner", "consultant"],
+    },
+    { id: "p2", name: "Codex", engine: "codex", model: "medium", role: "", roles: ["implementer"] },
+    { id: "p3", name: "Sonnet", engine: "claude", model: "sonnet", role: "", roles: ["reviewer"] },
+  ],
+  connector: {
+    team: {
+      jobId: "room-job-ui",
+      members: [
+        { id: "p1", roles: ["organizer", "implementer", "reviewer", "planner", "consultant"] },
+        { id: "p2", roles: ["implementer"] },
+        { id: "p3", roles: ["reviewer"] },
+      ],
+      revision: "initial",
+    },
+    tasks: [
+      {
+        id: "task-1",
+        jobId: "room-job-ui",
+        sender: "p1",
+        recipient: "p2",
+        requestKey: "survey-ui",
+        instructions:
+          "Context: Tauri 2 + React 19 app. Survey the agents panel and list the five changes that would make it read as a professional tool, each with the file it touches.",
+        kind: "task",
+        stage: "delivered",
+        outcome: "failed",
+        error: "codex exited with status 1: not signed in. Run `codex login` and try again.",
+        createdMs: NOW - 9 * 60_000,
+        updatedMs: NOW - 8 * 60_000,
+      },
+      {
+        id: "task-2",
+        jobId: "room-job-ui",
+        sender: "p1",
+        recipient: "p3",
+        requestKey: "review-ui",
+        instructions: "Read src/app/v2/TeamView.tsx and say what a first-time user cannot tell.",
+        kind: "consult",
+        stage: "delivered",
+        outcome: "succeeded",
+        result:
+          "Three gaps: a failed task reads as done, the reason of a failure is nowhere, and the order of events is not shown.",
+        createdMs: NOW - 7 * 60_000,
+        updatedMs: NOW - 5 * 60_000,
+      },
+    ],
+    questions: [],
+    reviews: [],
+    pendingJobs: [],
+  },
+  activities: [],
+  turns: [
+    {
+      id: "room-job-ui",
+      authorId: "p1",
+      authorName: "Opus",
+      engine: "claude",
+      model: "opus",
+      text: "Codex surveys the panel; Sonnet reads the team view.",
+      turn: 1,
+      isHuman: false,
+      totalTokens: 21_000,
+      costUsd: 0.2,
+      kind: "kickoff",
+    },
+    {
+      id: "room-job-ui",
+      authorId: "p3",
+      authorName: "Sonnet",
+      engine: "claude",
+      model: "sonnet",
+      text: "Three gaps: a failed task reads as done, the reason of a failure is nowhere, and the order of events is not shown.",
+      turn: 3,
+      isHuman: false,
+      totalTokens: 44_000,
+      costUsd: 0.06,
+      kind: "consult",
+    },
+    {
+      id: "room-job-ui",
+      authorId: "p1",
+      authorName: "Opus",
+      engine: "claude",
+      model: "opus",
+      text: "Codex could not run (it is not signed in), so this rests on Sonnet's reading only.\n\n1. Show a failed task as failed.\n2. Show why it failed.\n3. Show the order of events.",
+      turn: 4,
+      isHuman: false,
+      totalTokens: 62_400,
+      costUsd: 0.31,
+      kind: "return",
+    },
+  ],
+};
+
 export const rooms: RoomSummary[] = [
   {
     id: "room-backoff",
@@ -1139,6 +1440,39 @@ export const jobsBoard: JobsBoard = {
   busy: 1,
 };
 
+export const assistantLog: AssistantLogSummary = {
+  entries: 42,
+  failed: 3,
+  ratedUp: 11,
+  ratedDown: 4,
+  path: "/home/dev/.local/share/agent-console/assistant-log/demo-0123456789abcdef.jsonl",
+  lastProposals: {
+    at: 1_794_000_000_000,
+    analyzed: 42,
+    proposals: [
+      {
+        kind: "product",
+        title: "Stop an assistant turn in flight",
+        rationale:
+          "Three turns were abandoned by starting a new conversation while the assistant was still working.",
+        evidence: ["asked to cancel a long answer", "started over mid-turn twice"],
+      },
+      {
+        kind: "guide",
+        title: "Explain where a session's worktree lives",
+        rationale: "Asked four times; the assistant answered from the guide without the path.",
+        evidence: ["asked where the worktree folder is"],
+      },
+      {
+        kind: "voice",
+        title: "Accept “asistenta” as the wake word",
+        rationale: "Two spoken questions were dictated into the composer instead.",
+        evidence: [],
+      },
+    ],
+  },
+};
+
 export const voice: VoiceStatus = {
   enabled: false,
   capturing: false,
@@ -1180,7 +1514,7 @@ export const demoTranscript = [
   "\r\n",
   "\x1b[32m✓\x1b[0m Read \x1b[36msrc/retry.ts\x1b[0m\r\n",
   "\x1b[32m✓\x1b[0m Edit \x1b[36msrc/retry.ts\x1b[0m  \x1b[90m+18 −6\x1b[0m\r\n",
-  "\x1b[33m▸\x1b[0m Bash \x1b[90mnpm test -- --run tests/retry.test.ts\x1b[0m\r\n",
+  "\x1b[33m▸\x1b[0m Bash \x1b[90mgit log --oneline -5\x1b[0m\r\n",
   "\r\n",
   "\x1b[90m  waiting for approval…\x1b[0m\r\n",
 ].join("");
@@ -1208,6 +1542,22 @@ export const defaultFixtures: FixtureMap = {
   worktree_setup_get: { copy: [".env"], setup: "npm install" },
   worktree_prune_orphans: [],
   worktree_status: { dirtyFiles: 0, ahead: 2, behind: 0 },
+  worktree_overview: {
+    baseBranch: "main",
+    worktrees: [
+      {
+        path: sessions[1].worktree?.path ?? "",
+        branch: "ac/retry-path",
+        managed: true,
+        dirtyFiles: 0,
+        ahead: 2,
+        behind: 0,
+      },
+    ],
+  },
+  worktree_merge: { merged: true, mergeCommit: "9f3c2ab", conflictFiles: [], detail: "" },
+  worktree_discard: undefined,
+  worktree_discard_merged: undefined,
   // sessions & terminal
   sessions_list: sessions,
   sessions_save: undefined,
@@ -1229,7 +1579,15 @@ export const defaultFixtures: FixtureMap = {
     { path: `${ROOT}/web`, name: "web", branch: "develop" },
   ],
   git_branches: branches,
+  git_push: {
+    branch: "ac/fix-auth-test",
+    remote: "origin",
+    setUpstream: false,
+    defaultBranch: "main",
+    prUrl: null,
+  },
   git_diff_file: diffApi,
+  git_diff_turn_file: { diff: diffRetryTest, truncated: false },
   git_recent_messages: ["Fix expired token fixture in auth test", "Add retry regression test"],
   git_head_message: "Fix expired token fixture in auth test",
   git_file_log: [],
@@ -1240,6 +1598,7 @@ export const defaultFixtures: FixtureMap = {
   hooks_status: hooksStatus,
   // trust
   approvals_pending: [],
+  plan_respond: null,
   permissions_snapshot: permissions,
   vault_list: vault,
   // proof
@@ -1247,6 +1606,8 @@ export const defaultFixtures: FixtureMap = {
   testigo_verify: verifyReport,
   testigo_get_settings: testigoSettings,
   testigo_public_key: { keyId: "ac-demo-2026", publicKey: "MCowBQYDK2VwAyEA…" },
+  testigo_signing_key_status: { state: "ready", keyId: "ac-demo-2026" },
+  testigo_signing_key_create: { state: "ready", keyId: "ac-demo-2026" },
   testigo_export_preview: {
     caseId: "case-2026-10-13",
     entries: proofEvents.map((e) => ({
@@ -1364,6 +1725,7 @@ export const defaultFixtures: FixtureMap = {
     commit: "c3d4e5f6",
   },
   transcript_watch: null,
+  session_tasks: sessionTasks,
   transcript_unwatch: null,
   sponsor_get: {
     objective: "",
@@ -1441,6 +1803,16 @@ export const defaultFixtures: FixtureMap = {
     kind: "verification_decision",
     actor: "human",
     payload: { decision: "accept", verificationSeq: 700 },
+    prevHash: "",
+    hash: "",
+  },
+  testigo_review_comments: {
+    seq: 998,
+    ts: NOW,
+    caseId: "case-2026-10-13",
+    kind: "review_comment",
+    actor: "human",
+    payload: { count: 1, comments: [], truncated: false, deliveredAs: "prompt" },
     prevHash: "",
     hash: "",
   },
@@ -1629,6 +2001,20 @@ export const defaultFixtures: FixtureMap = {
     source: "project",
     projectSettings: `${ROOT}/.claude/settings.json`,
   },
+  // Firewall mode: not installed in the fixture.
+  firewall_status: {
+    state: "off",
+    problems: [],
+    dropinPath: "/etc/claude-code/managed-settings.d/50-agent-console.json",
+    bridgePath: "/opt/agent-console/hook-bridge",
+    expected: '{\n  "allowManagedHooksOnly": true\n}\n',
+    expectedSha256: "0".repeat(64),
+    engines: [
+      { engine: "claude", covered: false, note: "Not enforced." },
+      { engine: "codex", covered: false, note: "Not supported." },
+      { engine: "opencode", covered: false, note: "Not supported." },
+    ],
+  },
   remote_status: remoteStatus(false),
   remote_server_start: (args: Record<string, unknown>) => ({
     ...remoteStatus(true),
@@ -1656,6 +2042,28 @@ export const defaultFixtures: FixtureMap = {
   remote_set_scope: undefined,
   remote_pending: [],
   remote_devices: [],
+  // U6b: no worktree has a pull request by default (the demo's one PR
+  // reaches its session through the evidence of `pr_status`).
+  pr_checkouts: {
+    gh: "ok",
+    checkouts: [
+      { path: ROOT, branch: "main" },
+      { path: sessions[1].worktree?.path ?? "", branch: "ac/retry-path" },
+    ],
+  },
+  pr_draft: {
+    branch: "ac/fix-auth-test",
+    base: "main",
+    title: "Fix auth test",
+    body: "## Changes\n\n- Fix the expired fixture token (`a1b2c3d`)\n\n## Evidence\n\nRecorded by Agent Console in its Testigo ledger, per commit on this branch:\n\n| Commit | Witnessed turn | Verification |\n| --- | --- | --- |\n| `a1b2c3d` | yes | verified |\n\nVerified: 1 · accepted by a human: 0 · unverified: 0 · contradicted: 0 · not witnessed: 0\n",
+    commits: 1,
+  },
+  pr_redact: (args: Record<string, unknown>) => ({
+    title: args.title,
+    body: args.body,
+    changed: false,
+  }),
+  pr_create: "https://github.com/demo/demo-playground/pull/43",
   pr_merge: "✓ Pull request #41 will be automatically merged when all requirements are met",
   project_history_adoptable: {
     currentEvents: 12,
@@ -1731,15 +2139,23 @@ export const defaultFixtures: FixtureMap = {
   scheduler_history: runHistory,
   scheduler_is_paused: false,
   // console assistant (experimental)
-  assistant_ask: (args: Record<string, unknown>) => ({
-    text: /ledger|proof/i.test(String(args.message))
-      ? "The ledger is under **Proof → Ledger**. I opened it for you."
-      : "You can see what each turn did under **Proof → Turns**: tool calls, checks and the verification verdict.",
-    sessionId: "assistant-demo-1",
-    tokens: 412,
-    costUsd: 0,
-    toolsAttached: true,
-  }),
+  assistant_ask: (args: Record<string, unknown>) => {
+    const turn = (args.turn ?? {}) as { message?: string; remember?: boolean };
+    return {
+      text: /ledger|proof/i.test(String(turn.message))
+        ? "The ledger is under **Proof → Ledger**. I opened it for you."
+        : "You can see what each turn did under **Proof → Turns**: tool calls, checks and the verification verdict.",
+      sessionId: "assistant-demo-1",
+      tokens: 412,
+      costUsd: 0,
+      toolsAttached: true,
+      logId: turn.remember ? "log-demo-1" : null,
+    };
+  },
+  assistant_log_summary: assistantLog,
+  assistant_log_rate: null,
+  assistant_log_clear: null,
+  assistant_propose: assistantLog.lastProposals,
   // goal watch (experimental)
   watch_list: [watchGoal],
   watch_source: { witness: true, headSeq: 64 },

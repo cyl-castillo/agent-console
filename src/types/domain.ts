@@ -148,6 +148,22 @@ export interface WorktreeStatusInfo {
   behind: number;
 }
 
+/// U6b: one linked worktree in the worktrees view (`worktree_overview`).
+export interface WorktreeRow extends WorktreeStatusInfo {
+  path: string;
+  branch: string;
+  /// Made by a session of this console; only these can be merged or removed.
+  managed: boolean;
+  /// Why its numbers could not be read (they are zero then).
+  error?: string;
+}
+
+export interface WorktreeOverview {
+  /// The branch the project's checkout is on; empty on a detached HEAD.
+  baseBranch: string;
+  worktrees: WorktreeRow[];
+}
+
 export interface MergeOutcome {
   merged: boolean;
   mergeCommit: string | null;
@@ -188,6 +204,10 @@ export interface PersistedSession {
   /// Model alias / tuning value last chosen for this session, encoded by the
   /// agent profile on launch. Undefined = account/config default.
   model?: string;
+  /// Mode / effort last chosen in the composer: a preset value of the agent
+  /// profile, turned into launch flags by it. Undefined = the engine decides.
+  mode?: string;
+  effort?: string;
   /// Isolated worktree this session runs in. Undefined = runs in the project checkout.
   worktree?: WorktreeRef;
   /// D14: the agent's own id (`urn:agent-console:agent:<uuid>`).
@@ -294,7 +314,44 @@ export interface HooksStatus {
 /// One link in the Testigo evidence chain (mirrors the Rust ProofEvent):
 /// hash-chained, append-only record of a prompt, approval, snapshot, or turn
 /// boundary, grouped by case (intent thread, e.g. "jira:FIXY-1").
+/// U5b: one file's diff between a turn's two snapshots (`git_diff_turn_file`).
+export interface TurnFileDiff {
+  diff: string;
+  /// The diff was cut to fit; the rest is in git.
+  truncated: boolean;
+}
+
+/// U4b: something an agent session delegated or left running, as the CLI's
+/// transcript records it (`session_tasks`). Claude only.
+export interface SessionTask {
+  /// The tool call that started it.
+  id: string;
+  kind: "subagent" | "command";
+  /// What the agent called it.
+  title: string;
+  /// Subagent: its type. Command: the command line, secrets redacted.
+  detail: string;
+  /// `open` (no end recorded), `completed`, `failed`, `stopped`, or the
+  /// CLI's own word.
+  status: string;
+  background: boolean;
+  startedMs: number;
+  endedMs?: number;
+}
+
+export interface SessionTasks {
+  /// False when this engine's transcript is not read for tasks.
+  supported: boolean;
+  /// Oldest first, the most recent ones.
+  tasks: SessionTask[];
+  /// Older tasks were dropped to fit the cap.
+  truncated: boolean;
+}
+
 export interface ProofEvent {
+  /// The line format the record was written in. Absent means 1 (every line
+  /// up to v0.98); the backend omits it for those so their bytes round-trip.
+  schemaVersion?: number;
   seq: number;
   ts: number;
   caseId: string;
@@ -324,6 +381,11 @@ export interface TestigoVerifyReport {
   total: number;
   brokenAtSeq?: number;
   tornTail: boolean;
+  /// First line written in a format newer than this build knows. With `ok`
+  /// the bytes hash and link, but this build cannot vouch for what they
+  /// mean; with `ok` false and `brokenAtSeq` equal to it, the line could not
+  /// be read at all (see `unreadableNewerFormatSeq`).
+  newerSchemaAtSeq?: number;
 }
 
 /// Result of exporting a signed proof packet (mirrors the Rust ExportSummary).
@@ -338,6 +400,17 @@ export interface TestigoExportSummary {
   chainOk: boolean;
   /// TSA that timestamped the packet signature (RFC 3161), when opted in.
   timestampTsa?: string;
+}
+
+/// Whether this install can sign packets (mirrors the Rust SigningKeyStatus).
+/// `missing`: it signed before and the keychain no longer has that key.
+/// `mismatch`: the keychain holds `keyId`, but this install signed with
+/// `recordedKeyId`; nothing is signed until the human accepts the change.
+export interface SigningKeyStatus {
+  state: "ready" | "none" | "missing" | "mismatch";
+  keyId?: string;
+  /// The key this install last signed with, when it is not `keyId`.
+  recordedKeyId?: string;
 }
 
 /// D3: an IETF Agent Audit Trail export (draft-sharif-agent-audit-trail-08):
@@ -538,6 +611,64 @@ export interface BranchEvidence {
   unbound: number;
   allVerified: boolean;
 }
+/// U6a: the pull request the console proposes for the checked-out branch
+/// (`pr_draft`): what the human edits before creating it.
+export interface PrDraft {
+  branch: string;
+  base: string;
+  title: string;
+  body: string;
+  /// Commits on the branch that are not on the base.
+  commits: number;
+}
+
+/// U6b: an open pull request, as listed for the branch it was opened from.
+export interface BranchPr {
+  number: number;
+  url: string;
+  title: string;
+  isDraft: boolean;
+  headSha: string;
+  /// green · red · pending · none
+  ci: string;
+}
+
+/// U6b: one checkout of the project (its root or a worktree), the branch it
+/// is on and that branch's open pull request (`pr_checkouts`).
+export interface CheckoutPr {
+  path: string;
+  /// Empty on a detached HEAD.
+  branch: string;
+  pr?: BranchPr;
+  /// The branch's pull request was merged and the checkout still stands on
+  /// the merged commit (worktrees only, and only with no open pull request).
+  merged?: MergedPr;
+}
+
+export interface MergedPr {
+  number: number;
+  url: string;
+  title: string;
+  mergedAt: string;
+  /// The merged commit: a cleanup is refused if the worktree left it.
+  headSha: string;
+}
+
+export interface CheckoutPrs {
+  /// ok · missing (gh not installed) · error
+  gh: string;
+  error?: string;
+  checkouts: CheckoutPr[];
+}
+
+/// U6a: a pull request's text with credentials masked (`pr_redact`).
+export interface PrText {
+  title: string;
+  body: string;
+  /// Something was masked: the text differs from what was given.
+  changed: boolean;
+}
+
 export interface PrOverview {
   branch: string;
   pr?: PrInfo;
@@ -647,6 +778,32 @@ export interface SandboxStatus {
   enabled?: boolean | null;
   source?: "project-local" | "project" | "user" | string;
   projectSettings: string;
+}
+
+/// Firewall mode (mirrors Rust `FirewallStatus`): the console's hooks and a
+/// baseline policy in Claude Code's managed settings, where the agent cannot
+/// edit them. Claude only; `engines` says so for Codex and OpenCode.
+///
+/// `enforced` means the drop-in is installed, intact, owned by the
+/// administrator and not overridden by a later drop-in in the same directory.
+/// It does not prove Claude Code applies it: a higher-priority managed source
+/// (server-managed settings or MDM) replaces the file tier and cannot be seen
+/// from disk. The Claude `note` says so and points at Claude Code's `/status`.
+/// `drifted` also covers a later drop-in that undoes one of the locks.
+export interface FirewallEngineCoverage {
+  engine: "claude" | "codex" | "opencode" | string;
+  covered: boolean;
+  note: string;
+}
+export interface FirewallStatus {
+  state: "unsupported" | "off" | "enforced" | "drifted" | "unsafe" | string;
+  problems: string[];
+  dropinPath?: string;
+  bridgePath?: string;
+  /// The drop-in this version would install, and its sha256.
+  expected?: string;
+  expectedSha256?: string;
+  engines: FirewallEngineCoverage[];
 }
 
 /// F6: the project's approval policy as code (mirrors the Rust PolicyStatus).
@@ -1070,6 +1227,10 @@ export interface HookUserPromptEvent {
   /// Frontend terminal-session id the prompt came from (from AGENT_CONSOLE_TERM_ID).
   /// When present, the claude session id is bound to exactly this terminal.
   termId?: string;
+  /// The permission mode the engine reported with this prompt (Claude:
+  /// `default`, `acceptEdits`, `plan`, `auto`…; Codex only `default` or
+  /// `bypassPermissions`; OpenCode never sends it).
+  permissionMode?: string;
 }
 
 export type FeedbackCategory = "bug" | "feature" | "ux" | "other";
@@ -1202,6 +1363,9 @@ export interface RoundtableConfig {
   /// Working-room jobs: "confirm" (default) waits for you to land the merged,
   /// reviewed branch; "auto" lands by itself.
   closure?: "confirm" | "auto";
+  /// Job mode: how many participants the room may hold once the organizer
+  /// adds agents by itself (`spawn_agent`). 0 or omitted = the team is fixed.
+  maxAgents?: number;
 }
 
 export type RoomMode = "converse" | "act" | "branch";
@@ -1671,6 +1835,35 @@ export interface AssistantReply {
   costUsd: number;
   /// False when the turn ran without the console's tools (no hook bridge).
   toolsAttached: boolean;
+  /// The turn's id in the learning log, when the human keeps one.
+  logId?: string | null;
+}
+
+/// One gap the assistant's learning log points at (`assistant_propose`).
+export interface AssistantProposal {
+  /// "product" | "guide" | "tooling" | "voice".
+  kind: string;
+  title: string;
+  rationale: string;
+  evidence: string[];
+}
+
+export interface AssistantProposalSet {
+  at: number;
+  /// How many logged turns the engine read.
+  analyzed: number;
+  proposals: AssistantProposal[];
+}
+
+/// The assistant's learning log of the open project (`assistant_log_summary`).
+export interface AssistantLogSummary {
+  entries: number;
+  failed: number;
+  ratedUp: number;
+  ratedDown: number;
+  /// Where the JSONL file is on this machine.
+  path: string;
+  lastProposals: AssistantProposalSet | null;
 }
 
 /// Goal watch (experimental; mirrors the Rust `watch_service`). An alert is

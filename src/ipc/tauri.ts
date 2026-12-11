@@ -4,6 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 import type { AgentKind } from "../agents/profiles";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
+  WorktreeOverview,
+  AssistantLogSummary,
+  AssistantProposalSet,
   AssistantReply,
   ConsoleMcpConfig,
   LinkedFolder,
@@ -47,8 +50,11 @@ import type {
   McpAddInput,
   StickyNote,
   ProofEvent,
+  SessionTasks,
+  TurnFileDiff,
   TestigoVerifyReport,
   TestigoExportSummary,
+  SigningKeyStatus,
   TestigoExportPreview,
   TestigoSettings,
   TurnRewindResult,
@@ -101,6 +107,9 @@ import type {
   LabSummary,
   TrustStatus,
   AdoptableHistories,
+  CheckoutPrs,
+  PrDraft,
+  PrText,
   PrOverview,
   RemoteStatus,
   FanOut,
@@ -109,6 +118,7 @@ import type {
   PairedDevice,
   DeviceScope,
   PolicyStatus,
+  FirewallStatus,
   SandboxStatus,
 } from "../types/domain";
 
@@ -162,6 +172,9 @@ export const ipc = {
 
   gitStatus: () => invoke<GitStatus>("git_status"),
   gitDiffFile: (file: string) => invoke<string>("git_diff_file", { file }),
+  /// U5b: what one file changed between a turn's pre- and post-turn snapshots.
+  gitDiffTurnFile: (file: string, preSha: string, postSha: string) =>
+    invoke<TurnFileDiff>("git_diff_turn_file", { file, preSha, postSha }),
   gitRevertFile: (file: string) => invoke<void>("git_revert_file", { file }),
   gitStageFile: (file: string) => invoke<void>("git_stage_file", { file }),
   gitUnstageFile: (file: string) => invoke<void>("git_unstage_file", { file }),
@@ -204,8 +217,11 @@ export const ipc = {
       "semantic_reindex",
       { projectRoot },
     ),
-  paletteIndexFiles: (limit?: number) =>
-    invoke<string[]>("palette_index_files", { limit: limit ?? null }),
+  /// Files under the project root, or under `root` when given: a checkout the
+  /// backend already allows reading (a worktree of this project, a linked
+  /// folder). Paths come back relative to that root.
+  paletteIndexFiles: (limit?: number, root?: string) =>
+    invoke<string[]>("palette_index_files", { limit: limit ?? null, root: root ?? null }),
 
   // Returns the "pre-restore" snapshot sha (a backup of the tree taken right
   // before the destructive restore), or null if the repo couldn't be snapshotted.
@@ -271,6 +287,14 @@ export const ipc = {
       branch: wt.branch,
       deleteBranch,
     }),
+  worktreeDiscardMerged: (wt: WorktreeRef, expectedHead: string, acceptDirty: boolean) =>
+    invoke<void>("worktree_discard_merged", {
+      path: wt.path,
+      branch: wt.branch,
+      expectedHead,
+      acceptDirty,
+    }),
+  worktreeOverview: () => invoke<WorktreeOverview>("worktree_overview"),
   worktreeSetupGet: () => invoke<WorktreeSetupConfig>("worktree_setup_get"),
   worktreeSetupSet: (config: WorktreeSetupConfig) => invoke<void>("worktree_setup_set", { config }),
   // Aim git/snapshot commands + the change watcher at the active session's
@@ -299,6 +323,10 @@ export const ipc = {
   hooksInstall: () => invoke<HooksStatus>("hooks_install"),
   hooksUninstall: () => invoke<HooksStatus>("hooks_uninstall"),
 
+  /// U4a: answer a plan — refuse it, or leave it to the agent's own dialog.
+  planRespond: (id: string, decision: "reject" | "request_changes" | "terminal") =>
+    invoke<void>("plan_respond", { id, decision }),
+
   approvalRespond: (
     id: string,
     decision: "allow" | "deny" | "ask",
@@ -320,6 +348,9 @@ export const ipc = {
   harnessLabRun: (projectRoot: string) => invoke<Experiment>("harness_lab_run", { projectRoot }),
   /// D11: the product's sponsor policy.
   /// F5: follow / stop following the CLI's transcript of an agent session.
+  /// U4b: the subagents and background commands of an agent session.
+  sessionTasks: (sessionId: string, engine: string) =>
+    invoke<SessionTasks>("session_tasks", { sessionId, engine }),
   transcriptWatch: (sessionId: string, engine: string) =>
     invoke<void>("transcript_watch", { sessionId, engine }),
   transcriptUnwatch: (sessionId: string) => invoke<void>("transcript_unwatch", { sessionId }),
@@ -330,6 +361,7 @@ export const ipc = {
   /// SEGURIDAD-MOVIL F2: the engine's sandbox flag for a project.
   sandboxStatus: (projectRoot: string) => invoke<SandboxStatus>("sandbox_status", { projectRoot }),
   sandboxEnable: (projectRoot: string) => invoke<SandboxStatus>("sandbox_enable", { projectRoot }),
+  firewallStatus: () => invoke<FirewallStatus>("firewall_status"),
 
   permissionsSnapshot: () => invoke<PermissionsSnapshot>("permissions_snapshot"),
   permissionsAdd: (
@@ -443,6 +475,15 @@ export const ipc = {
     invoke<TrustStatus>("trust_decide", { projectRoot, decision }),
   /// F7: the checked-out branch's PR, its CI and the evidence behind it.
   prStatus: () => invoke<PrOverview>("pr_status"),
+  /// U6b: every checkout of the project with its branch's open pull request.
+  prCheckouts: () => invoke<CheckoutPrs>("pr_checkouts"),
+  /// U6a: the proposed pull request for the checked-out branch (read-only).
+  prDraft: () => invoke<PrDraft>("pr_draft"),
+  /// U6a: the text as it may leave the machine, with credentials masked.
+  prRedact: (title: string, body: string) => invoke<PrText>("pr_redact", { title, body }),
+  /// U6a: create the pull request through the user's `gh`. Returns its URL.
+  prCreate: (title: string, body: string, base: string, draft: boolean) =>
+    invoke<string>("pr_create", { title, body, base, draft }),
   prAutofix: (number: number, commentIds: number[]) =>
     invoke<void>("pr_autofix", { number, commentIds }),
   prMerge: (number: number, gate: "verified" | "human", reason?: string) =>
@@ -520,6 +561,13 @@ export const ipc = {
       toTermId,
       context,
     }),
+  /// U5a: record a review sent to the agent (one `review_comment` line).
+  testigoReviewComments: (
+    projectRoot: string,
+    termId: string | null,
+    sessionId: string | null,
+    comments: { path: string; line: number; side: "new" | "old"; text: string }[],
+  ) => invoke<ProofEvent>("testigo_review_comments", { projectRoot, termId, sessionId, comments }),
   /// D5: `budget_reached` (no decision) or `budget_decision` into the ledger.
   testigoBudgetEvent: (
     projectRoot: string,
@@ -605,6 +653,9 @@ export const ipc = {
       caseId: caseId ?? null,
     }),
   testigoPublicKey: () => invoke<{ keyId: string; publicKey: string }>("testigo_public_key"),
+  testigoSigningKeyStatus: () => invoke<SigningKeyStatus>("testigo_signing_key_status"),
+  testigoSigningKeyCreate: (projectRoot: string) =>
+    invoke<SigningKeyStatus>("testigo_signing_key_create", { projectRoot }),
   testigoGetSettings: (projectRoot: string) =>
     invoke<TestigoSettings>("testigo_get_settings", { projectRoot }),
   testigoSetSettings: (projectRoot: string, settings: TestigoSettings) =>
@@ -625,8 +676,25 @@ export const ipc = {
 
   /// One turn of the console's assistant. `resume` is the previous reply's
   /// `sessionId`; null starts a new conversation.
-  assistantAsk: (message: string, engine: AgentKind, resume: string | null) =>
-    invoke<AssistantReply>("assistant_ask", { message, engine, model: null, resume }),
+  /// `remember` writes the turn to the local learning log (the human's
+  /// opt-in); `spoken` marks a question that came by voice.
+  assistantAsk: (
+    message: string,
+    engine: AgentKind,
+    resume: string | null,
+    remember = false,
+    spoken = false,
+  ) =>
+    invoke<AssistantReply>("assistant_ask", {
+      turn: { message, engine, model: null, resume, remember, spoken },
+    }),
+  assistantLogSummary: () => invoke<AssistantLogSummary>("assistant_log_summary"),
+  assistantLogRate: (id: string, rating: "up" | "down" | null) =>
+    invoke<void>("assistant_log_rate", { id, rating }),
+  assistantLogClear: () => invoke<void>("assistant_log_clear"),
+  /// One turn of the engine over the log: where the console falls short.
+  assistantPropose: (engine: AgentKind) =>
+    invoke<AssistantProposalSet>("assistant_propose", { engine, model: null }),
 
   advisorAnalyze: () => invoke<AdvisorAnalysisResult>("advisor_analyze"),
   advisorCreateSkill: (scope: "project" | "user", name: string, skillMdContent: string) =>
@@ -756,6 +824,15 @@ export async function pickFolder(): Promise<string | null> {
   const result = await openDialog({ directory: true, multiple: false });
   if (Array.isArray(result)) return result[0] ?? null;
   return result ?? null;
+}
+
+/// Open-file picker for the composer's "Attach": any files, several at once.
+/// Returns their absolute paths (empty when cancelled). Nothing is read or
+/// copied — the paths go into the prompt for the human to review and send.
+export async function pickAttachFiles(): Promise<string[]> {
+  const result = await openDialog({ multiple: true, directory: false });
+  if (!result) return [];
+  return Array.isArray(result) ? result : [result];
 }
 
 /// Save-file picker for an export archive. Defaults the name and `.acwork`

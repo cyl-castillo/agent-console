@@ -98,19 +98,40 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Replace `path` with `bytes` so that a reader, or a crash at any point,
 /// sees either the old content or the new one — never a half-written file.
 /// No-op when the file already holds exactly these bytes.
+///
+/// The replacement keeps what an in-place write kept: a symlink stays a
+/// symlink (the file it points at is the one replaced) and the file keeps its
+/// permission bits. Several callers write files the user owns — `CLAUDE.md`
+/// is often a link to `AGENTS.md`, a skill may be `0600` — and a rename over
+/// the name itself would silently turn the link into a copy and reset the
+/// mode to the process default.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if fs::read(path).ok().as_deref() == Some(bytes) {
         return Ok(());
     }
-    let tmp = tmp_sibling(path);
+    let is_link = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let resolved = if is_link {
+        fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    let target = resolved.as_deref().unwrap_or(path);
+    let tmp = tmp_sibling(target);
     write_synced(&tmp, bytes)?;
-    rename_with_retry(&tmp, path)
+    if let Ok(meta) = fs::metadata(target) {
+        // Best effort: a filesystem that refuses the mode still gets the bytes.
+        let _ = fs::set_permissions(&tmp, meta.permissions());
+    }
+    rename_with_retry(&tmp, target)
 }
 
 fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_whitespace)
 }
 
+#[cfg(test)]
 fn parses_as_json(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok()
 }
@@ -175,14 +196,28 @@ pub fn load_json_store<T: DeserializeOwned + Default>(
             )));
         }
     }
-    let from_bak = || {
-        fs::read_to_string(bak)
+    // The same refusal holds for the backup: reading a newer `.bak` as this
+    // schema would drop its fields, and the saves that follow would then
+    // write the older projection over it.
+    let from_bak = || -> AppResult<Option<T>> {
+        let Some(b) = fs::read_to_string(bak)
             .ok()
             .filter(|b| !b.trim().is_empty())
-            .and_then(|b| serde_json::from_str::<T>(&b).ok())
+        else {
+            return Ok(None);
+        };
+        if let (Some(supported), Some(found)) = (schema, schema_version_of(&b)) {
+            if found > u64::from(supported) {
+                return Err(AppError::Other(format!(
+                    "{name}.bak {NEWER_SCHEMA} (schema {found}, this build reads up to \
+                     {supported}) and {name} itself is unreadable; both were left untouched"
+                )));
+            }
+        }
+        Ok(serde_json::from_str::<T>(&b).ok())
     };
     if txt.trim().is_empty() {
-        return Ok(match from_bak() {
+        return Ok(match from_bak()? {
             Some(file) => {
                 tracing::warn!("{name} was blank; recovered from its backup");
                 file
@@ -192,7 +227,7 @@ pub fn load_json_store<T: DeserializeOwned + Default>(
     }
     match serde_json::from_str::<T>(&txt) {
         Ok(file) => Ok(file),
-        Err(e) => match from_bak() {
+        Err(e) => match from_bak()? {
             Some(file) => {
                 tracing::warn!("{name} did not parse ({e}); recovered from its backup");
                 Ok(file)
@@ -207,10 +242,12 @@ pub fn load_json_store<T: DeserializeOwned + Default>(
 /// `schemaVersion`.
 ///
 /// The `.bak` is the last resort of `load_json_store`, so it is only ever
-/// replaced by a main file that is itself good: a blank or unparseable main
-/// (the very thing the backup exists for) is never copied over it. No-op
-/// when nothing changed, so a periodic save does not rewrite the file.
-pub fn save_json_store<T: serde::Serialize>(
+/// replaced by a main file that is itself good — one that reads as this
+/// store. A blank main, an unparseable one, or valid JSON of another shape
+/// (`null`, a field of the wrong type: exactly the files `load_json_store`
+/// answers from the backup) is never copied over it. No-op when nothing
+/// changed, so a periodic save does not rewrite the file.
+pub fn save_json_store<T: serde::Serialize + DeserializeOwned>(
     path: &Path,
     bak: &Path,
     tmp: &Path,
@@ -232,7 +269,7 @@ pub fn save_json_store<T: serde::Serialize>(
     }
     write_synced(tmp, json.as_bytes())?;
     if let Some(cur) = &current {
-        if !is_blank(cur) && parses_as_json(cur) {
+        if !is_blank(cur) && serde_json::from_slice::<T>(cur).is_ok() {
             let _ = fs::copy(path, bak);
         }
     }
@@ -478,6 +515,85 @@ mod tests {
         fs::write(&bak, "nope").unwrap();
         let plain = load_json_store::<Store>(&path, &bak, "s.json", Some(1)).unwrap_err();
         assert!(!is_newer_schema(&plain));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_main_file_of_another_shape_never_replaces_the_backup() {
+        for wrong in ["null", r#"{"items":7}"#] {
+            let dir = scratch("shape");
+            let (path, bak, tmp) = paths(&dir);
+            save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["a"])).unwrap();
+            save_json_store(&path, &bak, &tmp, "s.json", Some(1), &store(&["a", "b"])).unwrap();
+            // Valid JSON, but not this store: load answers from the backup…
+            fs::write(&path, wrong).unwrap();
+            let loaded: Store = load_json_store(&path, &bak, "s.json", Some(1)).unwrap();
+            assert_eq!(loaded.items, vec!["a"], "{wrong}");
+            // …and the save that follows must not copy that file over it.
+            save_json_store(&path, &bak, &tmp, "s.json", Some(1), &loaded).unwrap();
+            let kept: Store = serde_json::from_str(&fs::read_to_string(&bak).unwrap()).unwrap();
+            assert_eq!(kept.items, vec!["a"], "{wrong}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_backup_from_a_newer_build_is_refused_when_the_main_file_is_damaged() {
+        let newer = r#"{"schemaVersion":2,"items":["x"],"fieldThisBuildDoesNotKnow":true}"#;
+        for damaged in ["", "{ half"] {
+            let dir = scratch("newer-bak");
+            let (path, bak, _tmp) = paths(&dir);
+            fs::write(&path, damaged).unwrap();
+            fs::write(&bak, newer).unwrap();
+            let err = load_json_store::<Store>(&path, &bak, "s.json", Some(1)).unwrap_err();
+            assert!(is_newer_schema(&err), "{damaged:?}: {err}");
+            assert_eq!(fs::read_to_string(&bak).unwrap(), newer, "backup untouched");
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                damaged,
+                "main untouched"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_permission_bits_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ac-atomic-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SKILL.md");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a private file must stay private");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_writes_through_a_symlink_and_leaves_it_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("ac-atomic-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("real")).unwrap();
+        let target = dir.join("real").join("AGENTS.md");
+        let link = dir.join("CLAUDE.md");
+        fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must not be replaced by a copy"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!tmp_sibling(&link).exists() && !tmp_sibling(&target).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

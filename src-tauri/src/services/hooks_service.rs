@@ -131,6 +131,26 @@ pub struct HooksRuntime {
     /// wrote is a forged approval (something running as the user — the
     /// agent's own shell — wrote the file) and is denied and interrupted.
     answered: Mutex<HashMap<String, String>>,
+    /// Every pending request as this console FIRST read it, by request id,
+    /// with the SHA-256 of the file's bytes. The request file stays on disk
+    /// where anything running as the user can rewrite it, so what is shown,
+    /// tiered and answered is this copy, and the answer names its hash: the
+    /// hook honours an allow only for the request it actually made.
+    first_seen: Mutex<HashMap<String, SeenRequest>>,
+}
+
+#[derive(Clone)]
+struct SeenRequest {
+    sha256: String,
+    request: Value,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Session dirs are keyed by PID and never reused, so every app run leaves one
@@ -230,6 +250,7 @@ impl HooksRuntime {
             watcher_started: Mutex::new(false),
             approvals_watcher_started: Mutex::new(false),
             answered: Mutex::new(HashMap::new()),
+            first_seen: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1100,14 +1121,74 @@ impl HooksRuntime {
         let Ok(entries) = fs::read_dir(&dir) else {
             return Vec::new();
         };
-        let mut reqs: Vec<Value> = entries
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".req.json"))
-            .filter_map(|e| fs::read_to_string(e.path()).ok())
-            .filter_map(|txt| serde_json::from_str::<Value>(&txt).ok())
-            .collect();
+        let mut on_disk: HashSet<String> = HashSet::new();
+        let mut reqs: Vec<Value> = Vec::new();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".req.json") else {
+                continue;
+            };
+            on_disk.insert(id.to_string());
+            if let Some(seen) = self.first_sight(id) {
+                reqs.push(seen.request);
+            }
+        }
+        // A request the hook cleaned up is no longer pending: forget it.
+        self.first_seen.lock().retain(|id, _| on_disk.contains(id));
         reqs.sort_by_key(|v| v.get("ts").and_then(|t| t.as_i64()).unwrap_or(0));
         reqs
+    }
+
+    /// The request `id` as this console first read it. The first call reads
+    /// and remembers the file; every later one returns that copy, whatever
+    /// the file says by then. None while the file is absent, half-written,
+    /// or names a different id than its filename.
+    fn first_sight(&self, id: &str) -> Option<SeenRequest> {
+        let mut map = self.first_seen.lock();
+        if let Some(seen) = map.get(id) {
+            return Some(seen.clone());
+        }
+        let path = self
+            .session_dir
+            .join("approvals")
+            .join(format!("{id}.req.json"));
+        let txt = fs::read_to_string(path).ok()?;
+        let request: Value = serde_json::from_str(&txt).ok()?;
+        if request.get("id").and_then(Value::as_str) != Some(id) {
+            return None;
+        }
+        let seen = SeenRequest {
+            sha256: sha256_hex(txt.as_bytes()),
+            request,
+        };
+        map.insert(id.to_string(), seen.clone());
+        Some(seen)
+    }
+
+    /// Has the request file changed since this console first read it?
+    /// (Something running as the user rewrote it: what a human or a device
+    /// is looking at is no longer what the hook is waiting on.)
+    pub fn request_rewritten(&self, id: &str) -> bool {
+        let Some(seen) = self.first_seen.lock().get(id).cloned() else {
+            return false;
+        };
+        let path = self
+            .session_dir
+            .join("approvals")
+            .join(format!("{id}.req.json"));
+        match fs::read(path) {
+            Ok(bytes) => sha256_hex(&bytes) != seen.sha256,
+            Err(_) => false,
+        }
+    }
+
+    /// Is the pending request `id` a plan the agent presented? False for an
+    /// id that is not pending.
+    pub fn is_plan_request(&self, id: &str) -> bool {
+        uuid::Uuid::parse_str(id).is_ok()
+            && self
+                .first_sight(id)
+                .is_some_and(|seen| request_is_plan(&seen.request))
     }
 
     /// Write a response for an in-flight approval. The hook script is polling
@@ -1132,8 +1213,32 @@ impl HooksRuntime {
                 "that request is no longer pending".into(),
             ));
         }
+        // The answer names the request it answers, as first seen: the hook
+        // compares it with the request it made and refuses an allow given
+        // to anything else.
+        let Some(seen) = self.first_sight(id) else {
+            return Err(AppError::InvalidArgument(
+                "that request could not be read".into(),
+            ));
+        };
+        // U4a: nothing approves a plan from here — not the card, a paired
+        // device, voice or a sponsor policy. The engine ignores an "allow"
+        // for its plan tool and asks in its own dialog anyway (Claude
+        // 2.1.334), so writing one would put an approval in the ledger that
+        // approved nothing. A plan is refused here ("deny") or left to that
+        // dialog ("ask").
+        if decision == "allow" && request_is_plan(&seen.request) {
+            return Err(AppError::InvalidArgument(
+                "a plan is approved in the agent's own dialog, in the terminal".into(),
+            ));
+        }
         let path = dir.join(format!("{id}.res.json"));
-        let body = json!({ "id": id, "decision": decision, "reason": reason });
+        let body = json!({
+            "id": id,
+            "decision": decision,
+            "reason": reason,
+            "requestSha256": seen.sha256,
+        });
         // Write to a temp file, then LINK it into place: the hook never reads
         // a partial JSON, and a second answer (keyboard vs device racing
         // inside the hook's poll interval) fails with EEXIST instead of
@@ -1351,6 +1456,14 @@ fn upsert_hook(settings: &mut Value, event: &str, script_path: &Path, binary: Op
         .insert("hooks".to_string(), hooks);
 }
 
+/// A pending approval request whose tool is the engine's plan tool.
+fn request_is_plan(request: &Value) -> bool {
+    request
+        .get("tool")
+        .and_then(Value::as_str)
+        .is_some_and(crate::services::testigo_service::is_plan_tool)
+}
+
 /// Does the installed Claude CLI run PermissionRequest hooks? Version-gated
 /// on `claude --version` (never on hook markers — the trust marker lesson,
 /// W5). Unknown ⇒ false: an unrecognized event key in settings.json is a
@@ -1363,7 +1476,7 @@ fn permissionrequest_supported() -> bool {
 /// outside CLAUDE_EVENT_FLOORS are the base set every CLI knows. Unknown
 /// version (`None`) ⇒ base set only: the one thing we know about a CLI we
 /// couldn't identify is that an unknown key can stop it from starting.
-fn claude_event_supported(event: &str, version: Option<(u64, u64, u64)>) -> bool {
+pub(crate) fn claude_event_supported(event: &str, version: Option<(u64, u64, u64)>) -> bool {
     match CLAUDE_EVENT_FLOORS.iter().find(|(e, _)| *e == event) {
         None => true,
         Some((_, floor)) => version.is_some_and(|v| v >= *floor),
@@ -1387,7 +1500,7 @@ const CLAUDE_VERSION_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// setup). The first failure is logged, because its consequence (base hook
 /// set only) is otherwise invisible; `HooksStatus.claude_version` carries
 /// it to the UI.
-fn detect_claude_version() -> Option<(u64, u64, u64)> {
+pub(crate) fn detect_claude_version() -> Option<(u64, u64, u64)> {
     type Probe = (Instant, Option<(u64, u64, u64)>);
     static CACHE: std::sync::OnceLock<Mutex<Option<Probe>>> = std::sync::OnceLock::new();
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1731,12 +1844,12 @@ fn install_opencode_plugin_at(path: &Path) -> AppResult<bool> {
 
 /// The native bridge binary's filename (with .exe on Windows).
 #[cfg(windows)]
-const BRIDGE_BIN_NAME: &str = "hook-bridge.exe";
+pub(crate) const BRIDGE_BIN_NAME: &str = "hook-bridge.exe";
 #[cfg(not(windows))]
-const BRIDGE_BIN_NAME: &str = "hook-bridge";
+pub(crate) const BRIDGE_BIN_NAME: &str = "hook-bridge";
 
 /// Hook event → bridge binary mode argument.
-fn bridge_mode(event: &str) -> &'static str {
+pub(crate) fn bridge_mode(event: &str) -> &'static str {
     match event {
         "UserPromptSubmit" => "userprompt",
         "PreToolUse" => "pretooluse",
@@ -1755,6 +1868,16 @@ fn bridge_mode(event: &str) -> &'static str {
     }
 }
 
+/// The hook-bridge sidecar that ships next to the app executable. None in a
+/// dev run without it.
+pub(crate) fn bundled_bridge() -> Option<PathBuf> {
+    let sidecar = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join(BRIDGE_BIN_NAME);
+    sidecar.is_file().then_some(sidecar)
+}
+
 /// Copy the bundled hook-bridge sidecar to a STABLE path under the cache dir.
 /// The sidecar ships next to the app executable, but that location moves on
 /// every AppImage launch (fresh /tmp mount) and on every update — a hooks.json
@@ -1763,29 +1886,91 @@ fn bridge_mode(event: &str) -> &'static str {
 /// None ⇒ no sidecar next to the exe (dev run without it) — callers fall back
 /// to the node scripts.
 fn ensure_hook_binary(runtime_dir: &Path) -> Option<PathBuf> {
-    let sidecar = std::env::current_exe()
-        .ok()?
-        .parent()?
-        .join(BRIDGE_BIN_NAME);
-    if !sidecar.is_file() {
-        return None;
-    }
-    let bin_dir = runtime_dir.join("bin");
-    fs::create_dir_all(&bin_dir).ok()?;
+    let sidecar = bundled_bridge()?;
+    refresh_hook_binary(&sidecar, &runtime_dir.join("bin"))
+}
+
+/// Bring the cached copy in `bin_dir` up to date with `sidecar` and return
+/// its path.
+///
+/// A copy that already holds the sidecar's bytes is left alone: there is
+/// nothing to write, and a copy that is running at this moment (a hook
+/// mid-flight, the console MCP server of a session started outside the
+/// console) cannot be replaced on Windows. Its execute bits are still put
+/// back when they are missing (a cache restored from a backup): the copy
+/// used to be rewritten with them on every start, and a hook pointing at a
+/// file that cannot run fails without falling back to anything.
+///
+/// When the refresh fails and an earlier copy is there, that copy stays the
+/// address. Answering None instead makes startup rewrite every installed hook
+/// to `node "<script>"` (normalize_hook_commands), which is dead on a machine
+/// without Node: approvals stop reaching the console and the ledger stops
+/// receiving events, with nothing on screen to say so. A copy one version old
+/// is the lesser failure, and it is replaced on the next start that can.
+fn refresh_hook_binary(sidecar: &Path, bin_dir: &Path) -> Option<PathBuf> {
     let dest = bin_dir.join(BRIDGE_BIN_NAME);
-    // Copy through a temp name + rename so a hook firing mid-update never
-    // execs a half-written binary.
+    if same_bytes(sidecar, &dest) && make_executable(&dest).is_ok() {
+        return Some(dest);
+    }
+    match replace_hook_binary(sidecar, bin_dir, &dest) {
+        Ok(()) => Some(dest),
+        Err(e) if dest.is_file() && make_executable(&dest).is_ok() => {
+            tracing::warn!(
+                "hooks: could not refresh the hook-bridge copy ({e}); keeping the cached one"
+            );
+            Some(dest)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "hooks: could not copy the hook-bridge sidecar ({e}); hooks fall back to node"
+            );
+            None
+        }
+    }
+}
+
+/// Copy through a temp name + rename so a hook firing mid-update never execs
+/// a half-written binary.
+fn replace_hook_binary(sidecar: &Path, bin_dir: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(bin_dir)?;
     let tmp = bin_dir.join(format!("{BRIDGE_BIN_NAME}.tmp"));
-    fs::copy(&sidecar, &tmp).ok()?;
+    fs::copy(sidecar, &tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perm = fs::metadata(&tmp).ok()?.permissions();
+        let mut perm = fs::metadata(&tmp)?.permissions();
         perm.set_mode(0o755);
-        fs::set_permissions(&tmp, perm).ok()?;
+        fs::set_permissions(&tmp, perm)?;
     }
-    fs::rename(&tmp, &dest).ok()?;
-    Some(dest)
+    fs::rename(&tmp, dest)
+}
+
+/// Give the file its execute bits when any is missing. Nothing to do off unix.
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = fs::metadata(path)?.permissions();
+        if perm.mode() & 0o111 != 0o111 {
+            perm.set_mode(0o755);
+            fs::set_permissions(path, perm)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Do both paths hold the same file contents? False when either cannot be
+/// read, so the caller goes on to (re)write the copy.
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if !meta_b.is_file() || meta_a.len() != meta_b.len() {
+        return false;
+    }
+    matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 fn ensure_hook_script(runtime_dir: &Path, filename: &str, body: &str) -> AppResult<PathBuf> {
@@ -1979,7 +2164,7 @@ fn handle_event(v: &Value, app: &AppHandle) {
             // evidence chain. Best-effort like the activity append. A
             // witness-off project errs here BY DESIGN (that's the per-project
             // opt-out working) — only real failures get logged.
-            if let Err(e) = state.testigo.on_prompt(
+            if let Err(e) = state.testigo.on_prompt_in_mode(
                 root.as_ref(),
                 ts,
                 str_field(v, "termId").as_deref(),
@@ -1987,6 +2172,7 @@ fn handle_event(v: &Value, app: &AppHandle) {
                 str_field(v, "prompt").as_deref(),
                 str_field(v, "skill").as_deref(),
                 str_field(v, "cwd").as_deref(),
+                str_field(v, "permissionMode").as_deref(),
             ) {
                 let msg = e.to_string();
                 if !msg.contains("witnessing disabled") {
@@ -2161,12 +2347,21 @@ fn handle_event(v: &Value, app: &AppHandle) {
         if let (Some(p), Some(id)) = (project, str_field(v, "approvalId")) {
             let root = p.root.to_string_lossy();
             let ts = v.get("ts").and_then(|t| t.as_i64()).unwrap_or(0);
+            // An answer the hook picked up but could not confirm with this
+            // console is a different story from silence: the ledger may
+            // already hold the human's allow for this id, and this line
+            // says it was not the one that took effect.
+            let reason = if v.get("unconfirmed").is_some() {
+                "an allow was picked up but the console did not confirm it wrote it — not honoured; decided in the CLI prompt or auto-denied"
+            } else {
+                "not answered in the console in time — decided in the CLI prompt or auto-denied"
+            };
             let _ = state.testigo.on_approval_decision(
                 root.as_ref(),
                 ts,
                 &id,
                 "external",
-                Some("not answered in the console in time — decided in the CLI prompt or auto-denied"),
+                Some(reason),
                 None,
             );
         }
@@ -2181,6 +2376,7 @@ fn handle_event(v: &Value, app: &AppHandle) {
             let agent_id = str_field(v, "agentId");
             let command = str_field(v, "command");
             let output_sha256 = str_field(v, "outputSha256");
+            let command_sha256 = str_field(v, "commandSha256");
             let exit_code_via = str_field(v, "exitCodeVia");
             let excerpt_tail = str_field(v, "excerptTail");
             let observed_via = str_field(v, "observedVia");
@@ -2198,6 +2394,9 @@ fn handle_event(v: &Value, app: &AppHandle) {
                     tool_use_id: tool_use_id.as_deref(),
                     agent_id: agent_id.as_deref(),
                     command: command.as_deref(),
+                    command_truncated: v.get("commandTruncated").and_then(|t| t.as_bool())
+                        == Some(true),
+                    command_sha256: command_sha256.as_deref(),
                     output_sha256: output_sha256.as_deref(),
                     // PostToolUseFailure, or a result whose stated exit was
                     // non-zero (Codex has no failure event: the bridge flags it).
@@ -2211,6 +2410,23 @@ fn handle_event(v: &Value, app: &AppHandle) {
                     observed_via: observed_via.as_deref(),
                 },
             );
+            // U4a: the plan tool completing is the engine reporting that the
+            // human approved the plan in its dialog.
+            if kind == "tool_result"
+                && str_field(v, "tool")
+                    .as_deref()
+                    .is_some_and(crate::services::testigo_service::is_plan_tool)
+            {
+                if let Some(term) = str_field(v, "termId") {
+                    let _ = state.testigo.on_plan_approved(
+                        &root,
+                        ts,
+                        &term,
+                        str_field(v, "sessionId").as_deref(),
+                        str_field(v, "permissionMode").as_deref(),
+                    );
+                }
+            }
             // A successful `git commit` the agent ran in its terminal is a
             // commit like any other: record it bound to the agent's own
             // turn. Without this only GUI commits reached the ledger, so an
@@ -2571,17 +2787,26 @@ fn approvals_watcher_loop(app: AppHandle, dir: PathBuf) {
                 }
                 continue;
             }
-            if !name.ends_with(".req.json") {
-                continue;
-            }
-            current.insert(name.clone());
-            if seen.contains(&name) {
-                continue;
-            }
-            let Ok(txt) = fs::read_to_string(e.path()) else {
+            let Some(id) = name.strip_suffix(".req.json") else {
                 continue;
             };
-            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+            current.insert(name.clone());
+            if seen.contains(&name) {
+                // Shown already: a request file rewritten since then is the
+                // same attack as a forged answer, one step earlier.
+                let state = app.state::<AppState>();
+                if state.hooks.request_rewritten(id) && seen.insert(format!("rewritten:{id}")) {
+                    on_forged_approval(&app, id, "request rewritten", "request as first shown");
+                }
+                continue;
+            }
+            // What is shown, pushed and witnessed is the first-sight copy.
+            let Some(v) = app
+                .state::<AppState>()
+                .hooks
+                .first_sight(id)
+                .map(|s| s.request)
+            else {
                 continue;
             };
             let _ = app.emit("approval://request", &v);
@@ -2603,13 +2828,142 @@ fn approvals_watcher_loop(app: AppHandle, dir: PathBuf) {
             seen.insert(name);
         }
         // Drop ids that disappeared (hook cleaned them up).
-        seen.retain(|n| current.contains(n));
+        seen.retain(|n| {
+            current.contains(n)
+                || n.strip_prefix("rewritten:")
+                    .is_some_and(|id| current.contains(&format!("{id}.req.json")))
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bridge_tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ac-bridge-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_first_start_copies_the_sidecar_into_the_cache() {
+        let dir = bridge_tmp_dir("first");
+        let sidecar = dir.join("sidecar");
+        fs::write(&sidecar, b"bridge v1").unwrap();
+        let bin = dir.join("bin");
+
+        let dest = refresh_hook_binary(&sidecar, &bin).expect("a copy");
+        assert_eq!(dest, bin.join(BRIDGE_BIN_NAME));
+        assert_eq!(fs::read(&dest).unwrap(), b"bridge v1");
+        assert!(!bin.join(format!("{BRIDGE_BIN_NAME}.tmp")).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&dest).unwrap().permissions().mode() & 0o111,
+                0o111
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_is_already_current_is_not_rewritten() {
+        let dir = bridge_tmp_dir("current");
+        let sidecar = dir.join("sidecar");
+        fs::write(&sidecar, b"bridge v1").unwrap();
+        let bin = dir.join("bin");
+        let dest = refresh_hook_binary(&sidecar, &bin).unwrap();
+        // A directory where the temp file goes: any attempt to copy again
+        // would fail, so reaching Some(dest) with the same file proves the
+        // refresh did not try.
+        fs::create_dir_all(bin.join(format!("{BRIDGE_BIN_NAME}.tmp"))).unwrap();
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&dest).unwrap().ino()
+        };
+
+        assert_eq!(refresh_hook_binary(&sidecar, &bin), Some(dest.clone()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&dest).unwrap().ino(), inode);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_current_copy_that_lost_its_execute_bits_gets_them_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = bridge_tmp_dir("mode");
+        let sidecar = dir.join("sidecar");
+        fs::write(&sidecar, b"bridge v1").unwrap();
+        let bin = dir.join("bin");
+        let dest = refresh_hook_binary(&sidecar, &bin).unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+        // Blocked temp path: the bits must come back without a new copy.
+        fs::create_dir_all(bin.join(format!("{BRIDGE_BIN_NAME}.tmp"))).unwrap();
+
+        assert_eq!(refresh_hook_binary(&sidecar, &bin), Some(dest.clone()));
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn a_newer_sidecar_replaces_the_cached_copy() {
+        let dir = bridge_tmp_dir("update");
+        let sidecar = dir.join("sidecar");
+        fs::write(&sidecar, b"bridge v1").unwrap();
+        let bin = dir.join("bin");
+        refresh_hook_binary(&sidecar, &bin).unwrap();
+
+        fs::write(&sidecar, b"bridge v2, longer").unwrap();
+        let dest = refresh_hook_binary(&sidecar, &bin).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"bridge v2, longer");
+    }
+
+    /// The regression: a refresh that fails used to answer None, and startup
+    /// then rewrote every hook to `node "<script>"`.
+    #[test]
+    fn a_refresh_that_fails_keeps_the_cached_copy_as_the_address() {
+        let dir = bridge_tmp_dir("keep");
+        let sidecar = dir.join("sidecar");
+        fs::write(&sidecar, b"bridge v1").unwrap();
+        let bin = dir.join("bin");
+        let dest = refresh_hook_binary(&sidecar, &bin).unwrap();
+
+        fs::write(&sidecar, b"bridge v2, longer").unwrap();
+        // Stand-in for a destination that cannot be replaced.
+        fs::create_dir_all(bin.join(format!("{BRIDGE_BIN_NAME}.tmp"))).unwrap();
+
+        assert_eq!(refresh_hook_binary(&sidecar, &bin), Some(dest.clone()));
+        assert_eq!(fs::read(&dest).unwrap(), b"bridge v1");
+        // And the hook command built from it stays native.
+        let cmd = bridge_command(
+            Some(&dest),
+            Path::new("/cache/pretooluse-hook.cjs"),
+            "pretooluse",
+        );
+        assert!(!cmd.starts_with("node "), "{cmd}");
+    }
+
+    #[test]
+    fn with_no_cached_copy_a_failed_first_copy_answers_none() {
+        let dir = bridge_tmp_dir("none");
+        let sidecar = dir.join("sidecar");
+        fs::write(&sidecar, b"bridge v1").unwrap();
+        let bin = dir.join("bin");
+        fs::create_dir_all(bin.join(format!("{BRIDGE_BIN_NAME}.tmp"))).unwrap();
+
+        assert_eq!(refresh_hook_binary(&sidecar, &bin), None);
+    }
 
     #[test]
     fn a_settings_file_that_does_not_parse_is_never_the_base_for_a_write() {
@@ -4036,6 +4390,11 @@ mod tests {
         let res: Value =
             serde_json::from_str(&std::fs::read_to_string(&res_path).unwrap()).unwrap();
         assert_eq!(res["decision"], "deny");
+        assert_eq!(
+            res["requestSha256"],
+            sha256_hex(&std::fs::read(approvals.join(format!("{id}.req.json"))).unwrap()),
+            "the answer names the request it answers"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4079,6 +4438,31 @@ mod tests {
             Some("deny"),
             "we wrote deny, the hook saw allow: forged"
         );
+        // U4a: a plan is never approved from here — whoever asks. It can be
+        // refused, or left to the engine's own dialog.
+        let plan = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            approvals.join(format!("{plan}.req.json")),
+            json!({ "id": plan, "ts": 2, "tool": "ExitPlanMode", "input": { "plan": "# P" } })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(hooks.is_plan_request(&plan));
+        assert!(
+            !hooks.is_plan_request(&other),
+            "a Bash request is not a plan"
+        );
+        assert!(
+            !hooks.is_plan_request("../x"),
+            "nor is something that is not an id"
+        );
+        let refused = hooks.respond(&plan, "allow", None).unwrap_err().to_string();
+        assert!(refused.contains("agent's own dialog"), "{refused}");
+        assert!(
+            !approvals.join(format!("{plan}.res.json")).exists(),
+            "no answer file was written for the refused allow"
+        );
+        hooks.respond(&plan, "ask", None).unwrap();
         // No tmp files left behind.
         let leftovers: Vec<_> = std::fs::read_dir(&approvals)
             .unwrap()
@@ -4086,5 +4470,70 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    /// A request is what this console first read. Rewriting the file after
+    /// that changes neither what is listed nor the hash the answer carries,
+    /// and the rewrite is noticed; a file whose inner id is not its name is
+    /// never shown.
+    #[test]
+    fn a_request_rewritten_after_first_sight_is_not_what_gets_answered() {
+        let _env = crate::test_support::lock_env();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ac-bound-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        std::env::set_var("XDG_CACHE_HOME", base.join("cache"));
+        let hooks = HooksRuntime::new().unwrap();
+        let approvals = hooks.session_dir().join("approvals");
+        let id = uuid::Uuid::new_v4().to_string();
+        let req_path = approvals.join(format!("{id}.req.json"));
+        let original =
+            json!({ "id": id, "ts": 1, "tool": "Bash", "input": { "command": "rm -rf x" } })
+                .to_string();
+        std::fs::write(&req_path, &original).unwrap();
+
+        let shown = hooks.pending_approvals();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["input"]["command"], "rm -rf x");
+        assert!(!hooks.request_rewritten(&id));
+
+        // The agent's shell swaps in something harmless to look at.
+        std::fs::write(
+            &req_path,
+            json!({ "id": id, "ts": 1, "tool": "Bash", "input": { "command": "ls" } }).to_string(),
+        )
+        .unwrap();
+        assert!(hooks.request_rewritten(&id));
+        assert_eq!(
+            hooks.pending_approvals()[0]["input"]["command"],
+            "rm -rf x",
+            "still the request as first seen"
+        );
+
+        hooks.respond(&id, "allow", None).unwrap();
+        let res: Value = serde_json::from_str(
+            &std::fs::read_to_string(approvals.join(format!("{id}.res.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["requestSha256"], sha256_hex(original.as_bytes()));
+
+        // Once the hook removes the request, the copy is dropped with it.
+        std::fs::remove_file(&req_path).unwrap();
+        assert!(hooks.pending_approvals().is_empty());
+        assert!(!hooks.request_rewritten(&id));
+
+        // A file that claims another request's id is never shown.
+        let other = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            approvals.join(format!("{other}.req.json")),
+            json!({ "id": id, "ts": 2, "tool": "Bash", "input": {} }).to_string(),
+        )
+        .unwrap();
+        assert!(hooks.pending_approvals().is_empty());
+        assert!(hooks.respond(&other, "allow", None).is_err());
     }
 }

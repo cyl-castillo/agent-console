@@ -67,7 +67,9 @@ test("an agent drives the console by roles, names and the bridge", async ({ page
 
   // Start a session from the Inbox header.
   const before = (await state(page)).sessions.length;
+  // "New session" asks which agent, model and folder; Enter takes the last used.
   await page.getByRole("button", { name: "New session" }).click();
+  await page.keyboard.press("Enter");
   await expect.poll(async () => (await state(page)).sessions.length).toBe(before + 1);
 
   // Go to Proof through the contract, not the mouse; export the case's packet.
@@ -263,14 +265,14 @@ test("the sponsor policy decides low-risk requests alone; the human sees the res
         ).__fixtures.emit("approval://request", payload),
       p,
     );
-  // Low tier (npm test): taken by the policy, witnessed with the policy name.
+  // Low tier (git status; a runner like npm test is medium): taken by the policy, witnessed with the policy name.
   await emit({
     id: "apr-9001",
     ts: Date.now(),
     sessionDir: "/home/demo/.claude",
     cwd: "/home/demo/code/demo-playground",
     tool: "Bash",
-    input: { command: "npm test -- --run" },
+    input: { command: "git status" },
     termId: "sess-auth",
   });
   await expect
@@ -320,7 +322,8 @@ test("closing a session can ask the agent for a handoff note saved as memory", a
   );
   const row = page.getByTestId("session-sess-auth");
   await row.hover();
-  await row.getByRole("button", { name: /handoff note/ }).click();
+  await row.getByTestId("session-menu").click();
+  await page.getByRole("menuitem", { name: /handoff note/ }).click();
   expect(await typed).toContain("handoff note");
 
   // The agent's next turn_end for that session carries the note; the console
@@ -940,4 +943,181 @@ test("F11: the compliance pack is one click from the ledger — the result names
       ).__fixtures.invokeLog.find((l) => l.cmd === "testigo_compliance_pack")?.args ?? null,
   );
   expect(call).toMatchObject({ projectRoot: "/home/demo/code/demo-playground", caseId: null });
+});
+
+// U4a: the plan is a decision. Roles and names only, like the rest of this file.
+const invokeLog = (page: Page) =>
+  page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog,
+  );
+
+test("a plan is a card with no approve button: reject, request changes, or go to the terminal", async ({
+  page,
+}) => {
+  await open(page, "app-v2--inbox-plan");
+  const card = page.locator("[data-testid='decision-apr-0050']");
+  await expect(card).toBeVisible();
+  // The plan itself, rendered — not a JSON blob of the tool input.
+  await expect(
+    card.getByRole("heading", { name: "Plan: rate-limit the login endpoint" }),
+  ).toBeVisible();
+  await expect(card).toContainText("Add a per-IP counter");
+  // The console does not approve a plan: there is no such button.
+  await expect(card.getByRole("button", { name: /^approve( once)?$/i })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Always…" })).toHaveCount(0);
+  await expect(card.getByRole("button", { name: "Reject" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "Approve in terminal" })).toBeVisible();
+  await expect(page.getByTestId("plan-approve-note")).toContainText("only in its own dialog");
+
+  // Request changes: nothing is sent until there is something to send.
+  await card.getByRole("button", { name: "Request changes…" }).click();
+  const send = page.getByRole("button", { name: "Send changes" });
+  await expect(send).toBeDisabled();
+  await page
+    .getByRole("textbox", { name: "What to change in the plan" })
+    .fill("Use 3 failures, not 5");
+  await send.click();
+  await expect
+    .poll(async () => (await invokeLog(page)).find((l) => l.cmd === "plan_respond")?.args)
+    .toMatchObject({ id: "apr-0050", decision: "request_changes" });
+  await expect(card).toHaveCount(0);
+  // Never an approval, by any command.
+  const log = await invokeLog(page);
+  expect(log.filter((l) => l.cmd === "approval_respond")).toHaveLength(0);
+});
+
+test("approve in terminal leaves the plan to the agent's own dialog and opens the session", async ({
+  page,
+}) => {
+  await open(page, "app-v2--inbox-plan");
+  await page
+    .locator("[data-testid='decision-apr-0050']")
+    .getByRole("button", { name: "Approve in terminal" })
+    .click();
+  await expect
+    .poll(async () => (await invokeLog(page)).find((l) => l.cmd === "plan_respond")?.args)
+    .toMatchObject({ id: "apr-0050", decision: "terminal" });
+  await expect.poll(async () => (await state(page)).destination).toBe("sessions");
+});
+
+test("outside the Inbox a plan still gets the plan card: the modal offers no approve and no rule", async ({
+  page,
+}) => {
+  await open(page, "app-v2--proof-plan-modal");
+  const modal = page.getByTestId("plan-modal");
+  await expect(modal).toBeVisible();
+  await expect(
+    modal.getByRole("heading", { name: "Plan: rate-limit the login endpoint" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Approve once" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Always…" })).toHaveCount(0);
+  await modal.getByRole("button", { name: "Reject" }).click();
+  await expect
+    .poll(async () => (await invokeLog(page)).find((l) => l.cmd === "plan_respond")?.args)
+    .toMatchObject({ id: "apr-0050", decision: "reject" });
+  const log = await invokeLog(page);
+  expect(log.filter((l) => l.cmd === "approval_respond")).toHaveLength(0);
+  expect(log.filter((l) => /permission/.test(l.cmd) && /add|save|set/.test(l.cmd))).toHaveLength(0);
+});
+
+test("U6b: two sessions with two pull requests show each its own", async ({ page }) => {
+  await open(page, "app-v2--sessions-two-prs");
+  // The session in the project's checkout: the PR its commits are on.
+  const auth = page.getByTestId("session-sess-auth").getByTestId("session-pr");
+  await expect(auth).toHaveText("#41 · CI running", { timeout: 5000 });
+  // The session in its own worktree: its branch's PR, with its own CI —
+  // although it is not the session on stage.
+  const retry = page.getByTestId("session-sess-retry").getByTestId("session-pr");
+  await expect(retry).toHaveText("#52 · CI green");
+  // Putting the other session on stage changes neither row's pull request —
+  // although the stage's overview is now the worktree's PR, on which the
+  // first session has no commit.
+  await page.evaluate(() => {
+    const fx = (
+      window as unknown as {
+        __fixtures: {
+          getFixture: (c: string) => Record<string, unknown>;
+          setFixture: (c: string, v: unknown) => void;
+        };
+      }
+    ).__fixtures;
+    const root = fx.getFixture("pr_status") as {
+      pr: Record<string, unknown>;
+      evidence: Record<string, unknown>;
+    };
+    fx.setFixture("pr_status", {
+      ...root,
+      branch: "ac/retry-path",
+      pr: { ...root.pr, number: 52, url: "https://github.com/demo/demo-playground/pull/52" },
+      evidence: { ...root.evidence, commits: [] },
+    });
+    // #41 is still open, on the project's own checkout.
+    const list = fx.getFixture("pr_checkouts") as {
+      checkouts: { path: string; branch: string; pr?: unknown }[];
+    };
+    fx.setFixture("pr_checkouts", {
+      ...list,
+      checkouts: list.checkouts.map((c, i) =>
+        i === 0 ? { ...c, pr: { ...(root.pr as object), number: 41, ci: "pending" } } : c,
+      ),
+    });
+  });
+  await page.getByTestId("session-sess-retry").click();
+  await expect
+    .poll(async () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+          ).__fixtures.invokeLog.filter((l) => l.cmd === "pr_status").length,
+      ),
+    )
+    .toBeGreaterThan(1);
+  await expect(retry).toHaveText("#52 · CI green");
+  await expect(auth).toHaveText("#41 · CI running");
+});
+
+test("U6b: a merged pull request offers to archive the session and clean up, and does it only when confirmed", async ({
+  page,
+}) => {
+  await open(page, "app-v2--sessions-pr-merged");
+  const row = page.getByTestId("session-sess-retry");
+  await expect(row.getByTestId("session-pr")).toHaveText("#52 · merged", { timeout: 5000 });
+  await expect(page.getByTestId("worktree-merged")).toHaveText("PR #52 merged");
+  const discards = () =>
+    page.evaluate(() =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog
+        .filter((e) => e.cmd === "worktree_discard_merged" || e.cmd === "worktree_discard")
+        .map((e) => e.args),
+    );
+  // Offered: nothing has been removed by the merge itself.
+  expect(await discards()).toEqual([]);
+  await page.getByRole("button", { name: "Archive and clean up…" }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("moves to History");
+  // Cancel leaves everything as it was.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(await discards()).toEqual([]);
+  await expect(row).toBeVisible();
+
+  await page.getByRole("button", { name: "Archive and clean up…" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Archive and clean up" }).click();
+  await expect(row).toHaveCount(0);
+  // The backend is given the merged commit to check the worktree against,
+  // and is not told to lose files the dialog did not name.
+  expect(await discards()).toMatchObject([
+    { branch: "ac/retry-path", expectedHead: "5e1f9d2c".repeat(5), acceptDirty: false },
+  ]);
+  // The session is in History, not gone.
+  await page.getByRole("button", { name: /History/ }).click();
+  await expect(page.getByTestId("session-sess-retry")).toBeVisible();
 });

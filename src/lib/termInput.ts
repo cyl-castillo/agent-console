@@ -62,3 +62,27 @@ export async function typeIntoActiveSession(
   }
   return true;
 }
+
+/// Type text into one session's agent input, whichever session is on screen:
+/// the queue's drain serves them all. No tab switch and no clipboard
+/// fallback — false when that session is not live, and the caller keeps the
+/// text. Same delivery path and the same text-then-Enter rhythm as above.
+export async function typeIntoSession(
+  sessionId: string,
+  text: string,
+  opts: { submit?: boolean } = {},
+): Promise<boolean> {
+  const trimmed = text.replace(/\s+$/, "");
+  if (!trimmed) return false;
+  const live = () =>
+    useTerminalsStore.getState().sessions.some((s) => s.id === sessionId && s.status === "live");
+  if (!live()) return false;
+  const detail: TermInputDetail = { sessionId, data: trimmed };
+  window.dispatchEvent(new CustomEvent("ac:term-input", { detail }));
+  if (opts.submit) {
+    await new Promise<void>((r) => setTimeout(r, SUBMIT_DELAY_MS));
+    const enter: TermInputDetail = { sessionId, data: "\r" };
+    window.dispatchEvent(new CustomEvent("ac:term-input", { detail: enter }));
+  }
+  return true;
+}

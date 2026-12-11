@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Archive,
   ChevronRight,
@@ -7,14 +7,16 @@ import {
   FileText,
   MoreHorizontal,
   Pencil,
+  Play,
   Plus,
   RotateCcw,
+  Search,
   TerminalSquare,
   Trash2,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
-import { AgentModelChooser } from "../../components/SessionList";
+import { AgentModelChooser } from "../../components/AgentModelChooser";
 import { createSession } from "../../lib/createSession";
 import { copyText } from "../../lib/clipboard";
 import { useToastStore } from "../../stores/toastStore";
@@ -23,13 +25,19 @@ import { confirmDialog } from "../../stores/confirmStore";
 import { useLiveStatusStore } from "../../stores/liveStatusStore";
 import { useHandoffStore } from "../../stores/handoffStore";
 import { useModelStore } from "../../stores/modelStore";
-import { DEFAULT_AGENT } from "../../agents/profiles";
-import { useProofStore } from "../../stores/proofStore";
+import { pickInitialAgent } from "../../lib/initialAgent";
+import { sessionMatches } from "../../lib/sessionFilter";
+import { sessionLine, type SessionLine } from "../../lib/sessionLine";
+import { profileFor } from "../../agents/profiles";
+import { useAgentStatusStore } from "../../stores/agentStatusStore";
+import { usePreflightStore } from "../../stores/preflightStore";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
+import { Button } from "../../ui/Button";
 import { Badge, Chip } from "../../ui/Chip";
-import { ciLabel, ciTone, prTermIds } from "../../lib/prInbox";
+import { Input } from "../../ui/Field";
+import { ciLabel, ciTone, sessionPr } from "../../lib/prInbox";
 import { usePrStore } from "../../stores/prStore";
 import { IconButton } from "../../ui/IconButton";
 import { SectionHeader } from "../../ui/SectionHeader";
@@ -38,16 +46,22 @@ import { Tooltip } from "../../ui/Tooltip";
 import { useInbox } from "./useInbox";
 
 /// The vocabulary of a session's state, in the order a glance should read
-/// it: ● needs you · ✻ working · ∙ idle · ○ stopped. Each group header
-/// carries its glyph, so the legend is the list itself.
+/// it: ● needs you · ✻ working · ✓ ready (its turn closed) · ∙ idle (nothing
+/// asked yet) · ○ stopped. Each group header carries its glyph, so the legend
+/// is the list itself.
 const GROUPS: { state: AgentState; title: string }[] = [
   { state: "needs-you", title: "Needs you" },
   { state: "working", title: "Working" },
+  { state: "done", title: "Ready" },
   { state: "idle", title: "Idle" },
   { state: "stopped", title: "Stopped" },
 ];
 /// Live sessions beyond which attention measurably degrades (2–4 in focus).
 const WIP_SOFT_LIMIT = 4;
+/// Stopped sessions up to which the group stays open on its own: folding two
+/// rows behind a header saves nothing. Past it, the group folds while
+/// something is live, so finished work does not push the running work away.
+const STOPPED_INLINE_LIMIT = 5;
 /// How long "Remove" can be undone before the session is really gone.
 export const REMOVE_UNDO_MS = 5000;
 
@@ -62,38 +76,16 @@ function relative(ms: number, now: number): string {
 const absolute = (ms: number) =>
   new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-/// One line that says what the session is about: the last turn's summary,
-/// else its prompt, else where it runs.
-function useSummaries(): Map<string, string> {
-  const events = useProofStore((s) => s.events);
-  return useMemo(() => {
-    const out = new Map<string, string>();
-    for (const e of events) {
-      if (!e.termId) continue;
-      const p = e.payload as Record<string, unknown>;
-      if (e.kind === "turn_end" && typeof p.summary === "string" && p.summary)
-        out.set(e.termId, p.summary);
-      else if (e.kind === "prompt" && typeof p.prompt === "string" && p.prompt)
-        out.set(e.termId, p.prompt);
-    }
-    return out;
-  }, [events]);
-}
-
 function SessionRow({
   session,
   state,
-  summary,
+  line,
   cost,
   pr,
   lastActive,
   now,
   active,
   onActivate,
-  onArchive,
-  onRestore,
-  onClose,
-  onHandoff,
   renaming,
   onRenameStart,
   onRenameCommit,
@@ -102,7 +94,8 @@ function SessionRow({
 }: {
   session: TerminalSession;
   state: AgentState;
-  summary?: string;
+  /// Why it needs you, what it is doing, or what its last turn left.
+  line: SessionLine | null;
   cost?: number;
   /// F7: the PR this session's commits are on, with its CI word.
   pr?: { number: number; ci: string };
@@ -110,20 +103,18 @@ function SessionRow({
   now: number;
   active: boolean;
   onActivate: () => void;
-  onArchive?: () => void;
-  onRestore?: () => void;
-  onClose: () => void;
-  onHandoff?: () => void;
   /// F6: the name is an input (double-click or F2 on the row).
   renaming: boolean;
   onRenameStart: () => void;
   onRenameCommit: (name: string | null) => void;
-  /// F6: the row's actions, in the "…" button and on right-click.
+  /// Every action of the row, in the one "…" button and on right-click. The
+  /// button has its own slot at the end of the row: it never covers the name.
   menu: MenuItemDef[];
   /// Roving: one row is the tab stop, ↑/↓ move between rows.
   tabIndex: 0 | -1;
 }) {
   const [draft, setDraft] = useState(session.name);
+  const engine = profileFor(session.agent).label;
   useEffect(() => {
     if (renaming) setDraft(session.name);
   }, [renaming, session.name]);
@@ -131,7 +122,7 @@ function SessionRow({
     <ContextMenu
       items={menu}
       className={cn(
-        "group relative block transition-colors dur-1 hover:bg-[var(--hover)]",
+        "group flex items-stretch transition-colors dur-1 hover:bg-[var(--hover)]",
         active && "bg-[var(--accent-12)]",
       )}
       data-testid={`session-${session.id}`}
@@ -153,7 +144,7 @@ function SessionRow({
         aria-current={active ? "true" : undefined}
         tabIndex={tabIndex}
         data-session-row
-        className="unbutton flex min-h-9 w-full items-center gap-2 px-3 py-1 text-left font-sans text-body text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        className="unbutton flex min-h-9 min-w-0 flex-1 items-center gap-2 py-1 pl-3 pr-1 text-left font-sans text-body text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
         <StatusGlyph state={state} />
         <span className="min-w-0 flex-1">
@@ -184,37 +175,56 @@ function SessionRow({
               {session.name}
             </span>
           )}
-          {(session.worktree || summary || pr) && (
-            <span className="block truncate text-small text-muted-foreground">
-              {pr && (
-                // Neutral text, coloured dot: a tinted chip over the active
-                // row's wash fails contrast in the light theme (axe).
-                <Chip
-                  mono
-                  className="mr-1 inline-flex items-center gap-1 align-middle"
-                  data-testid="session-pr"
-                  title={`PR #${pr.number} · ${ciLabel(pr.ci)}`}
-                >
-                  <span
-                    aria-hidden
-                    className={cn(
-                      "inline-block size-1.5 rounded-full",
-                      ciTone(pr.ci) === "ok" && "bg-ok",
-                      ciTone(pr.ci) === "warn" && "bg-warn",
-                      ciTone(pr.ci) === "danger" && "bg-danger",
-                      ciTone(pr.ci) === "neutral" && "bg-muted-foreground",
-                    )}
-                  />
-                  #{pr.number} · {ciLabel(pr.ci)}
-                </Chip>
-              )}
+          {/* Who runs it and where: the engine by name, the branch when the
+              session has its own, the PR its commits are on. The branch gives
+              way first: the chip keeps its width. */}
+          <span className="flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground">
+            <span
+              className="min-w-0 truncate"
+              title={session.model ? `${engine} · ${session.model}` : undefined}
+              data-testid="session-where"
+            >
+              {engine}
               {session.worktree && (
-                <span className="font-code text-caption text-faint-foreground">
-                  {session.worktree.branch}
-                </span>
+                <>
+                  {" · "}
+                  <span className="font-code">{session.worktree.branch}</span>
+                </>
               )}
-              {session.worktree && summary && " · "}
-              {summary}
+            </span>
+            {pr && (
+              // Neutral text, coloured dot: a tinted chip over the active
+              // row's wash fails contrast in the light theme (axe).
+              <Chip
+                mono
+                className="inline-flex shrink-0 items-center gap-1"
+                data-testid="session-pr"
+                title={`PR #${pr.number} · ${ciLabel(pr.ci)}`}
+              >
+                <span
+                  aria-hidden
+                  className={cn(
+                    "inline-block size-1.5 rounded-full",
+                    ciTone(pr.ci) === "ok" && "bg-ok",
+                    ciTone(pr.ci) === "warn" && "bg-warn",
+                    ciTone(pr.ci) === "danger" && "bg-danger",
+                    ciTone(pr.ci) === "neutral" && "bg-muted-foreground",
+                  )}
+                />
+                #{pr.number} · {ciLabel(pr.ci)}
+              </Chip>
+            )}
+          </span>
+          {line && (
+            <span
+              className={cn(
+                "block truncate text-small",
+                // Foreground, not a tint, for the same reason as the chip.
+                line.tone === "strong" ? "text-foreground" : "text-muted-foreground",
+              )}
+              data-testid="session-line"
+            >
+              {line.text}
             </span>
           )}
         </span>
@@ -226,60 +236,21 @@ function SessionRow({
           <span className="block">{relative(lastActive, now)}</span>
         </span>
       </button>
-      {/* Out of the row's flow: the name keeps the whole width, and the
-          actions appear over the age on hover or keyboard focus. */}
+      {/* Its own slot: shown on hover, on keyboard focus, on the active row
+          and while its menu is open — the name and the age stay readable. */}
       <span
-        className="absolute inset-y-0 right-1 flex items-center gap-0.5 rounded-1 bg-[var(--hover)] opacity-0 transition-opacity dur-1 focus-within:opacity-100 group-hover:opacity-100"
+        className={cn(
+          "flex shrink-0 items-center pr-1 opacity-0 transition-opacity dur-1 focus-within:opacity-100 group-hover:opacity-100 has-[[data-popup-open]]:opacity-100",
+          active && "opacity-100",
+        )}
         data-testid="session-actions"
       >
-        {onHandoff && (
-          <Tooltip content="Ask the agent for a handoff note — saved as a memory when its turn ends">
-            <IconButton
-              size="sm"
-              label={`Ask ${session.name} for a handoff note`}
-              icon={<FileText size={14} />}
-              onClick={onHandoff}
-            />
-          </Tooltip>
-        )}
-        {onArchive && (
-          <Tooltip content="Archive — hide in History, resumable anytime">
-            <IconButton
-              size="sm"
-              label={`Archive ${session.name}`}
-              icon={<Archive size={14} />}
-              onClick={onArchive}
-            />
-          </Tooltip>
-        )}
-        {onRestore && (
-          <Tooltip content="Restore — back to the list, resumed">
-            <IconButton
-              size="sm"
-              label={`Restore ${session.name}`}
-              icon={<RotateCcw size={14} />}
-              onClick={onRestore}
-            />
-          </Tooltip>
-        )}
-        <Tooltip
-          content={
-            session.status === "live" ? "Close — kills the process" : "Remove (undo for 5 s)"
-          }
-        >
-          <IconButton
-            size="sm"
-            label={`Close ${session.name}`}
-            icon={<X size={14} />}
-            onClick={onClose}
-          />
-        </Tooltip>
         <Menu
           items={menu}
           trigger={
             <IconButton
               size="sm"
-              label={`More actions for ${session.name}`}
+              label={`Actions for ${session.name}`}
               icon={<MoreHorizontal size={14} />}
               data-testid="session-menu"
             />
@@ -290,35 +261,93 @@ function SessionRow({
   );
 }
 
-/// The Sessions list of the v2 shell: grouped by attention state, one line of
-/// meaning per row, cost and age, a visible WIP count, History for archived
-/// sessions. Rename in place, a menu per row, ↑/↓ between rows. The project
-/// files live under Preview.
+/// The header of a group that folds (Stopped, History): a real button, so
+/// Enter and Space fold it and a screen reader hears the state.
+function FoldHeader({
+  title,
+  count,
+  open,
+  onToggle,
+  leading,
+  hint,
+  testId,
+}: {
+  title: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  leading?: React.ReactNode;
+  /// Said at the right while folded (how recent what is inside is).
+  hint?: string;
+  testId: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={open}
+      data-testid={testId}
+      className="unbutton flex h-7 w-full items-center gap-2 px-3 text-left font-sans text-caption font-semibold uppercase tracking-wide text-faint-foreground hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+    >
+      <ChevronRight
+        size={12}
+        className={cn("shrink-0 transition-transform dur-1", open && "rotate-90")}
+        aria-hidden
+      />
+      {leading}
+      {title}
+      <span className="font-code font-normal tabular-nums">{count}</span>
+      {hint && !open && (
+        <span className="ml-auto font-normal normal-case tracking-normal">{hint}</span>
+      )}
+    </button>
+  );
+}
+
+/// The Sessions list of the v2 shell: grouped by attention state; each row
+/// names its engine and branch and says why it needs you, what it is doing
+/// or what its last turn left; cost and age, a visible WIP count. Stopped folds once it
+/// is long, History holds the archived ones. A click selects — a stopped
+/// session opens to be read, and only Resume starts its process. Rename in
+/// place, one menu per row, ↑/↓ between rows. The project files live under
+/// Preview.
 export function SessionsList() {
   const project = useSessionStore((s) => s.project);
-  const { byState, lastActive, now, activeId } = useInbox();
-  const summaries = useSummaries();
+  const { byState, lastActive, lastTurn, approvals, now, activeId } = useInbox();
+  const waiting = useAgentStatusStore((s) => s.waiting);
+  const lineFor = (id: string, state: AgentState) =>
+    sessionLine({
+      state,
+      approvalTools: approvals.filter((r) => r.termId === id).map((r) => r.tool),
+      waitingKind: waiting?.termId === id ? waiting.kind : undefined,
+      turn: lastTurn.get(id),
+    });
   const byTerm = useLiveStatusStore((s) => s.byTerm);
   const prOverview = usePrStore((s) => s.overview);
-  // F7: the sessions whose commits are on the branch's PR carry its CI.
-  const prTerms = useMemo(() => prTermIds(prOverview), [prOverview]);
-  const prChip = (id: string) =>
-    prOverview?.pr && prTerms.has(id)
-      ? { number: prOverview.pr.number, ci: prOverview.pr.ci }
-      : undefined;
+  const prCheckouts = usePrStore((s) => s.checkouts);
+  // F7 + U6b: each row carries its own pull request — a worktree session
+  // its branch's, a session in the project's checkout the one its commits
+  // are on.
+  const prEvidence = usePrStore((s) => s.evidenceTerms);
+  const prChip = (session: TerminalSession) =>
+    sessionPr(session, project?.root ?? null, prOverview, prCheckouts, prEvidence);
   const sessions = useTerminalsStore((s) => s.sessions);
   const setActive = useTerminalsStore((s) => s.setActive);
   const archive = useTerminalsStore((s) => s.archive);
+  const restore = useTerminalsStore((s) => s.restore);
   const resume = useTerminalsStore((s) => s.resume);
   const close = useTerminalsStore((s) => s.close);
   const requestHandoff = useHandoffStore((s) => s.request);
   const defaultAgentFor = useModelStore((s) => s.defaultAgentFor);
   const defaultFor = useModelStore((s) => s.defaultFor);
+  const preflight = usePreflightStore((s) => s.result);
   const choosing = useShellStore((s) => s.chooserOpen);
   const setChoosing = useShellStore((s) => s.setChooserOpen);
   const rename = useTerminalsStore((s) => s.rename);
   const goTo = useShellStore((s) => s.goTo);
   const showToast = useToastStore((s) => s.show);
+  const stoppedChoice = useShellStore((s) => s.stoppedOpen);
+  const setStoppedOpen = useShellStore((s) => s.setStoppedOpen);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   // F6: "Remove" hides the row at once and really closes after the undo
@@ -330,16 +359,56 @@ export function SessionsList() {
     return () => t.forEach((id) => window.clearTimeout(id));
   }, []);
   const listRef = useRef<HTMLDivElement>(null);
+  // The filter: by name, branch, engine or model. While it holds text, the
+  // folds do not apply — a match in Stopped or History shows where it is.
+  const [query, setQuery] = useState("");
+  const filtering = query.trim() !== "";
+  const filterRef = useRef<HTMLInputElement>(null);
+  const matches = (s: TerminalSession) =>
+    sessionMatches(query, {
+      name: s.name,
+      engine: profileFor(s.agent).label,
+      branch: s.worktree?.branch,
+      model: s.model,
+    });
+  // The palette (or an agent) asked for the filter: focus it once the list
+  // is on screen and whatever asked has given the focus back.
+  const filterAsked = useShellStore((s) => s.sessionFilterAsked);
+  useEffect(() => {
+    if (!filterAsked) return;
+    // The ask is cleared when it is served, not before: clearing it re-runs
+    // this effect, and its cleanup would cancel the focus.
+    const t = window.setTimeout(() => {
+      filterRef.current?.focus();
+      useShellStore.getState().clearSessionFilterAsk();
+    }, 50);
+    return () => window.clearTimeout(t);
+  }, [filterAsked]);
+  const focusRow = (which: "first" | "stop") => {
+    const rows = listRef.current?.querySelectorAll<HTMLButtonElement>("[data-session-row]");
+    if (!rows || rows.length === 0) return;
+    const stop = Array.from(rows).find((r) => r.tabIndex === 0);
+    (which === "stop" && stop ? stop : rows[0]).focus();
+  };
 
   const live = sessions.filter((s) => s.status === "live" && !s.archived).length;
-  const archived = sessions.filter((s) => s.archived && !removing.has(s.id));
+  const archived = sessions.filter((s) => s.archived && !removing.has(s.id) && matches(s));
+  // Stopped folds on its own once it is long and something is live; the
+  // human's own fold or unfold wins from then on. Folded, it still shows the
+  // selected session: what is open in the centre never leaves the list.
+  const stoppedCount = (byState.get("stopped") ?? []).filter((s) => !removing.has(s.id)).length;
+  const stoppedOpen = stoppedChoice ?? (live === 0 || stoppedCount <= STOPPED_INLINE_LIMIT);
+  const groupOf = (state: AgentState) =>
+    (byState.get(state) ?? []).filter((s) => !removing.has(s.id) && matches(s));
+  const rowsOf = (state: AgentState) => {
+    const list = groupOf(state);
+    return state === "stopped" && !stoppedOpen && !filtering
+      ? list.filter((s) => s.id === activeId)
+      : list;
+  };
   // The row that holds the tab stop: the active one, else the first shown.
-  const stopId = useMemo(() => {
-    const shown = GROUPS.flatMap(({ state }) => byState.get(state) ?? []).filter(
-      (s) => !removing.has(s.id),
-    );
-    return shown.some((s) => s.id === activeId) ? activeId : (shown[0]?.id ?? null);
-  }, [byState, activeId, removing]);
+  const shown = GROUPS.flatMap(({ state }) => rowsOf(state));
+  const stopId = shown.some((s) => s.id === activeId) ? activeId : (shown[0]?.id ?? null);
 
   const commitRename = (id: string, name: string | null) => {
     setRenaming(null);
@@ -392,7 +461,20 @@ export function SessionsList() {
   };
   const menuFor = (s: TerminalSession): MenuItemDef[] => [
     { label: "Rename", icon: <Pencil />, hint: "F2", onSelect: () => setRenaming(s.id) },
+    ...(s.status === "stopped" && !s.archived
+      ? [{ label: "Resume", icon: <Play />, onSelect: () => resume(s.id) }]
+      : []),
     { label: "Open in terminal", icon: <TerminalSquare />, onSelect: () => openInTerminal(s) },
+    ...(s.status === "live" && s.agent
+      ? [
+          {
+            label: "Ask for a handoff note",
+            icon: <FileText />,
+            title: "Saved as a memory when the agent's turn ends",
+            onSelect: () => requestHandoff(s.id),
+          },
+        ]
+      : []),
     { label: "Duplicate", icon: <CopyPlus />, onSelect: () => duplicate(s) },
     {
       label: "Copy id",
@@ -404,7 +486,12 @@ export function SessionsList() {
         ),
     },
     s.archived
-      ? { label: "Restore", icon: <RotateCcw />, onSelect: () => resume(s.id) }
+      ? {
+          label: "Restore",
+          icon: <RotateCcw />,
+          title: "Back to the list, stopped — Resume starts it",
+          onSelect: () => restore(s.id),
+        }
       : {
           label: "Archive",
           icon: <Archive />,
@@ -429,10 +516,16 @@ export function SessionsList() {
           onSelect: () => removeSession(s),
         },
   ];
-  // ↑/↓ move between rows (roving tab stop); Home/End jump.
+  // ↑/↓ move between rows (roving tab stop); Home/End jump; "/" goes to the
+  // filter.
   const onListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
     if ((e.target as HTMLElement).tagName === "INPUT") return;
+    if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      filterRef.current?.focus();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
     const rows = Array.from(
       listRef.current?.querySelectorAll<HTMLButtonElement>("[data-session-row]") ?? [],
     );
@@ -449,7 +542,6 @@ export function SessionsList() {
     e.preventDefault();
     rows[next]?.focus();
   };
-  const needsYou = byState.get("needs-you")?.length ?? 0;
   const overWip = live > WIP_SOFT_LIMIT;
 
   const closeSession = async (s: TerminalSession) => {
@@ -486,17 +578,18 @@ export function SessionsList() {
             />
           </span>
         </Tooltip>
-        {needsYou > 0 && <span className="text-caption text-warn">{needsYou} need you</span>}
         <span className="ml-auto" />
         <Tooltip content="New session · Ctrl+T — Enter starts with the last agent and model">
-          <IconButton
+          <Button
             size="sm"
-            label="New session"
+            aria-label="New session"
+            aria-pressed={choosing}
             icon={<Plus size={14} />}
-            active={choosing}
             onClick={() => setChoosing(!choosing)}
             data-testid="sessions-new"
-          />
+          >
+            New
+          </Button>
         </Tooltip>
       </div>
       {choosing && project && (
@@ -509,7 +602,7 @@ export function SessionsList() {
             // One path, one key: Enter starts with what you used last.
             if (e.key === "Enter" && e.target === e.currentTarget) {
               e.preventDefault();
-              const agent = defaultAgentFor(project.root) ?? DEFAULT_AGENT;
+              const agent = pickInitialAgent(defaultAgentFor(project.root), preflight);
               void createSession(agent, defaultFor(project.root, agent)).then(
                 (ok) => ok && setChoosing(false),
               );
@@ -519,7 +612,7 @@ export function SessionsList() {
         >
           <AgentModelChooser
             projectRoot={project.root}
-            lastAgent={defaultAgentFor(project.root) ?? DEFAULT_AGENT}
+            lastAgent={pickInitialAgent(defaultAgentFor(project.root), preflight)}
             onPick={(agent, model, wt, folder) => {
               void createSession(agent, model, wt, folder).then((ok) => ok && setChoosing(false));
             }}
@@ -527,36 +620,99 @@ export function SessionsList() {
           />
         </div>
       )}
+      {sessions.length > 0 && (
+        <div className="relative shrink-0 px-3 pb-2">
+          <Search
+            size={14}
+            aria-hidden
+            className="pointer-events-none absolute left-5 top-1.5 text-muted-foreground"
+          />
+          <Input
+            ref={filterRef}
+            type="text"
+            aria-label="Filter sessions"
+            placeholder="Filter by name, branch or engine"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                // First Escape empties it; the next one goes back to the list.
+                e.preventDefault();
+                if (query) setQuery("");
+                else focusRow("stop");
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                focusRow("first");
+              } else if (e.key === "Enter" && filtering) {
+                // Enter opens the first match — selected, never started. A
+                // match that is only in History comes back to the list.
+                e.preventDefault();
+                if (shown.length > 0) setActive(shown[0].id);
+                else if (archived.length > 0) restore(archived[0].id);
+              }
+            }}
+            className="pl-7 text-small"
+            data-testid="sessions-filter"
+          />
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-auto" ref={listRef} onKeyDown={onListKeyDown}>
+        {filtering && shown.length === 0 && archived.length === 0 && (
+          <div
+            className="flex flex-col items-start gap-2 px-3 py-2 font-sans text-small text-muted-foreground"
+            role="status"
+            data-testid="sessions-no-match"
+          >
+            <span>No session matches “{query.trim()}”.</span>
+            <Button
+              size="sm"
+              onClick={() => {
+                setQuery("");
+                filterRef.current?.focus();
+              }}
+            >
+              Clear filter
+            </Button>
+          </div>
+        )}
         {GROUPS.map(({ state, title }) => {
-          const list = (byState.get(state) ?? []).filter((s) => !removing.has(s.id));
-          if (list.length === 0) return null;
+          const all = groupOf(state);
+          if (all.length === 0) return null;
+          const list = rowsOf(state);
           return (
             <section key={state} data-testid={`sessions-${state}`}>
-              <SectionHeader
-                title={title}
-                count={list.length}
-                leading={<StatusGlyph state={state} />}
-              />
+              {state === "stopped" && !filtering ? (
+                <FoldHeader
+                  title={title}
+                  count={all.length}
+                  open={stoppedOpen}
+                  onToggle={() => setStoppedOpen(!stoppedOpen)}
+                  leading={<StatusGlyph state={state} />}
+                  hint={`last ${relative(lastActive.get(all[0].id) ?? all[0].createdAtMs, now)}`}
+                  testId="sessions-stopped-toggle"
+                />
+              ) : (
+                <SectionHeader
+                  title={title}
+                  count={all.length}
+                  leading={<StatusGlyph state={state} />}
+                />
+              )}
               {list.map((s) => (
                 <SessionRow
                   key={s.id}
                   session={s}
                   state={state}
-                  summary={summaries.get(s.id)}
+                  line={lineFor(s.id, state)}
                   cost={byTerm[s.id]?.costUsd}
-                  pr={prChip(s.id)}
+                  pr={prChip(s)}
                   lastActive={lastActive.get(s.id) ?? s.createdAtMs}
                   now={now}
                   active={s.id === activeId}
-                  onActivate={() => (s.status === "stopped" ? resume(s.id) : setActive(s.id))}
-                  // A live session is closed, not archived: archiving hides
-                  // a process still running.
-                  onArchive={s.status === "live" ? undefined : () => archive(s.id)}
-                  onClose={() => (s.status === "live" ? void closeSession(s) : removeSession(s))}
-                  onHandoff={
-                    s.status === "live" && s.agent ? () => requestHandoff(s.id) : undefined
-                  }
+                  // A click selects. A stopped session opens to be read: its
+                  // process starts only on Resume (the conversation's banner,
+                  // the composer, the row's menu).
+                  onActivate={() => setActive(s.id)}
                   renaming={renaming === s.id}
                   onRenameStart={() => setRenaming(s.id)}
                   onRenameCommit={(name) => commitRename(s.id, name)}
@@ -569,33 +725,31 @@ export function SessionsList() {
         })}
         {archived.length > 0 && (
           <section>
-            <button
-              type="button"
-              onClick={() => setHistoryOpen((v) => !v)}
-              aria-expanded={historyOpen}
-              className="unbutton flex h-7 w-full items-center gap-1 px-3 text-left font-sans text-caption font-semibold uppercase tracking-wide text-faint-foreground hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-            >
-              <ChevronRight
-                size={12}
-                className={cn("transition-transform dur-1", historyOpen && "rotate-90")}
-                aria-hidden
+            {filtering ? (
+              <SectionHeader title="History" count={archived.length} />
+            ) : (
+              <FoldHeader
+                title="History"
+                count={archived.length}
+                open={historyOpen}
+                onToggle={() => setHistoryOpen((v) => !v)}
+                testId="sessions-history-toggle"
               />
-              History
-              <span className="font-code tabular-nums">{archived.length}</span>
-            </button>
-            {historyOpen &&
+            )}
+            {(historyOpen || filtering) &&
               archived.map((s) => (
                 <SessionRow
                   key={s.id}
                   session={s}
                   state="stopped"
-                  summary={summaries.get(s.id)}
+                  line={null}
                   lastActive={lastActive.get(s.id) ?? s.createdAtMs}
                   now={now}
                   active={false}
-                  onActivate={() => resume(s.id)}
-                  onRestore={() => resume(s.id)}
-                  onClose={() => removeSession(s)}
+                  // An archived session is not in the list to be selected:
+                  // a click brings it back, stopped and selected, as the
+                  // menu's Restore. Nothing is started.
+                  onActivate={() => restore(s.id)}
                   renaming={renaming === s.id}
                   onRenameStart={() => setRenaming(s.id)}
                   onRenameCommit={(name) => commitRename(s.id, name)}
@@ -606,6 +760,15 @@ export function SessionsList() {
           </section>
         )}
       </div>
+      {sessions.length > 0 && (
+        // The keys of the list, where they are used: nothing to discover.
+        <div
+          className="flex h-7 shrink-0 items-center truncate border-t border-border px-3 font-sans text-caption text-muted-foreground"
+          data-testid="sessions-keys"
+        >
+          ↑↓ move · Enter open · F2 rename · / filter
+        </div>
+      )}
     </div>
   );
 }

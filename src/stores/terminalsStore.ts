@@ -4,6 +4,7 @@ import { ipc } from "../ipc/tauri";
 import { useToastStore } from "./toastStore";
 import type { PersistedSession, WorktreeRef, RunsIn } from "../types/domain";
 import { asAgentKind, type AgentKind } from "../agents/profiles";
+import { tailWellFormed } from "../lib/wellFormed";
 
 const MAX_SCROLLBACK = 50_000;
 
@@ -17,6 +18,14 @@ const AUTO_ARCHIVE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 let persistFailures = 0;
 let persistInFlight: Promise<void> | null = null;
 let persistDirty = false;
+
+/// The model, mode and effort a live session's process is running with, as
+/// far as the console knows (what it put on the launch command or sent live).
+export interface LaunchedWith {
+  model?: string;
+  mode?: string;
+  effort?: string;
+}
 
 export interface TerminalSession {
   id: string;
@@ -43,6 +52,19 @@ export interface TerminalSession {
   /// Model alias or full id chosen for this session. Passed as
   /// `claude --model <model>` on launch; undefined = account default.
   model?: string;
+  /// Mode chosen in the composer (a value of the agent profile's `modes`).
+  /// Undefined = the engine decides. Becomes launch flags; never typed raw.
+  mode?: string;
+  /// Effort chosen in the composer (a value of the profile's `efforts`).
+  effort?: string;
+  /// What the running process was started with (or told live, for the
+  /// choices an engine takes live). A choice that differs from it is waiting
+  /// for the next launch — the composer says so. Never persisted.
+  launchedWith?: LaunchedWith;
+  /// When the mode was last set from here (picked, sent live, or put on a
+  /// launch). An engine's report of its mode only counts if it is newer.
+  /// Never persisted.
+  modeSetAtMs?: number;
   /// Isolated worktree this session runs in (cwd === worktree.path).
   /// Undefined = the session runs directly in the project checkout.
   worktree?: WorktreeRef;
@@ -111,6 +133,12 @@ interface TerminalsState {
   setAgentSessionId: (id: string, agentSessionId: string) => void;
   /// Set (or clear, with undefined) the model for a session and persist it.
   setModel: (id: string, model: string | undefined) => void;
+  /// Set (or clear) the composer's mode / effort for a session and persist it.
+  setMode: (id: string, mode: string | undefined) => void;
+  setEffort: (id: string, effort: string | undefined) => void;
+  /// Record what the session's process is running with (see `launchedWith`).
+  /// Merges; not persisted.
+  noteLaunched: (id: string, patch: LaunchedWith) => void;
   /// D14: declare (or clear) the session's network perimeter and persist it.
   setAllowedHosts: (id: string, hosts: string[]) => void;
   /// Silently rename a session that still wears its default "shell N" name —
@@ -119,6 +147,9 @@ interface TerminalsState {
   autoName: (id: string, name: string) => void;
   /// Hide a stopped session in the History section (nothing is deleted).
   archive: (id: string) => void;
+  /// Bring an archived session back to the list, stopped and selected:
+  /// nothing is started (that is `resume`).
+  restore: (id: string) => void;
   /// Buffer output bytes into the live scrollback (called frequently — does not notify subscribers).
   appendOutput: (id: string, chunk: string) => void;
   /// Remove session entirely (kill+delete).
@@ -205,6 +236,8 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
         agent: asAgentKind(p.agent),
         agentSessionId: p.agentSessionId,
         model: p.model,
+        mode: p.mode,
+        effort: p.effort,
         worktree: p.worktree,
         lastActiveMs,
         // Auto-archive: stopped and untouched for 7 days -> History. Hidden,
@@ -315,6 +348,22 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
     get().persist();
   },
 
+  restore: (id) => {
+    const { sessions } = get();
+    const target = sessions.find((s) => s.id === id);
+    if (!target || !target.archived) return;
+    set({
+      // Coming back is a use: without the stamp, a session archived for its
+      // age would be archived again on the next hydrate.
+      sessions: sessions.map((s) =>
+        s.id === id ? { ...s, archived: false, lastActiveMs: Date.now() } : s,
+      ),
+      activeId: id,
+    });
+    saveActive(get().projectRoot, id);
+    get().persist();
+  },
+
   markLive: (id) => {
     const { sessions } = get();
     set({
@@ -338,11 +387,9 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
           ? {
               ...s,
               status: "stopped" as const,
-              initialScrollback:
-                merged.length > MAX_SCROLLBACK
-                  ? merged.slice(merged.length - MAX_SCROLLBACK)
-                  : merged,
+              initialScrollback: tailWellFormed(merged, MAX_SCROLLBACK),
               liveScrollback: "",
+              launchedWith: undefined,
               lastActiveMs: Date.now(),
             }
           : s,
@@ -374,6 +421,40 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
     get().persist();
   },
 
+  setMode: (id, mode) => {
+    const { sessions } = get();
+    const target = sessions.find((s) => s.id === id);
+    if (!target || target.mode === mode) return;
+    set({
+      sessions: sessions.map((s) => (s.id === id ? { ...s, mode, modeSetAtMs: Date.now() } : s)),
+    });
+    get().persist();
+  },
+
+  setEffort: (id, effort) => {
+    const { sessions } = get();
+    const target = sessions.find((s) => s.id === id);
+    if (!target || target.effort === effort) return;
+    set({ sessions: sessions.map((s) => (s.id === id ? { ...s, effort } : s)) });
+    get().persist();
+  },
+
+  noteLaunched: (id, patch) => {
+    const { sessions } = get();
+    if (!sessions.some((s) => s.id === id)) return;
+    set({
+      sessions: sessions.map((s) =>
+        s.id === id
+          ? {
+              ...s,
+              launchedWith: { ...s.launchedWith, ...patch },
+              modeSetAtMs: "mode" in patch ? Date.now() : s.modeSetAtMs,
+            }
+          : s,
+      ),
+    });
+  },
+
   // Mutates in place — frequent calls (output streaming) should not trigger React re-renders.
   // We never depend on liveScrollback in selectors; it's only read at persist() time.
   appendOutput: (id, chunk) => {
@@ -382,8 +463,10 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
     if (idx < 0) return;
     const target = sessions[idx];
     const next = target.liveScrollback + chunk;
+    // Cut on a code point boundary: a slice by code unit can leave half an
+    // emoji at the head, and serde_json then refuses the whole save (#138).
     target.liveScrollback =
-      next.length > MAX_SCROLLBACK ? next.slice(next.length - MAX_SCROLLBACK) : next;
+      next.length > MAX_SCROLLBACK ? tailWellFormed(next, MAX_SCROLLBACK) : next;
   },
 
   close: async (id) => {
@@ -424,10 +507,9 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
     if (!projectRoot || !ready) return;
     const payload: PersistedSession[] = sessions.map((s) => {
       const scrollback = s.status === "live" ? s.liveScrollback : s.initialScrollback;
-      const trimmed =
-        scrollback.length > MAX_SCROLLBACK
-          ? scrollback.slice(scrollback.length - MAX_SCROLLBACK)
-          : scrollback;
+      // Also repairs a scrollback that was cut badly before this fix, so a
+      // session already stuck on a lone surrogate saves again.
+      const trimmed = tailWellFormed(scrollback, MAX_SCROLLBACK);
       return {
         id: s.id,
         name: s.name,
@@ -438,6 +520,8 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
         agentSessionId: s.agentSessionId,
         nameSuggested: s.nameSuggested,
         model: s.model,
+        mode: s.mode,
+        effort: s.effort,
         worktree: s.worktree,
         agentId: s.agentId,
         runsIn: s.runsIn,

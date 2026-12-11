@@ -91,6 +91,16 @@ export function ShellV2({
       }),
     [toggleList, narrow],
   );
+  // The chooser lives in the list pane: while it is open in Sessions the
+  // pane shows, whatever the narrow window or an earlier toggle left it at.
+  // Derived, not synced: no order of clicks can leave it open off screen.
+  const chooserOpen = useShellStore((s) => s.chooserOpen);
+  // The same holds for the filter when it is asked for on a narrow window:
+  // the pane opens so there is a field to focus.
+  const filterAsked = useShellStore((s) => s.sessionFilterAsked);
+  useEffect(() => {
+    if (filterAsked && narrow) setNarrowListOpen(true);
+  }, [filterAsked, narrow]);
   // The inbox counts jobs that need a human; fetch the board once per project.
   useEffect(() => {
     void initJobListeners();
@@ -103,7 +113,10 @@ export function ShellV2({
     inbox: decisions,
     sessions: byState.get("needs-you")?.length ?? 0,
   };
-  const hasList = !focus && destination !== "inbox" && (narrow ? narrowListOpen : listOpen);
+  const hasList =
+    !focus &&
+    destination !== "inbox" &&
+    ((narrow ? narrowListOpen : listOpen) || (chooserOpen && destination === "sessions"));
   // On a narrow window the list pane is hidden by default and nothing on
   // screen says how to get it: a rail click opens it for that destination
   // (a Windows laptop at 150 % scaling with the window snapped to half the

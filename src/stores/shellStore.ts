@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { isTabEnabled } from "./modulesStore";
+import { isTabEnabled, useModulesStore } from "./modulesStore";
 import { useWorkbenchStore } from "./workbenchStore";
 import {
   destinationForTab,
@@ -31,6 +31,11 @@ interface ShellState {
   listWidth: number;
   inspectorWidth: number;
   setWidth: (col: "list" | "inspector", px: number | null) => void;
+  /// The Stopped group of the session list: true/false once the human has
+  /// folded or unfolded it, null while the list decides (folded when it is
+  /// long and something is live). Persisted.
+  stoppedOpen: boolean | null;
+  setStoppedOpen: (open: boolean) => void;
   /// Focus mode: the terminal alone — rail, list, inspector, top bar and
   /// chat out of the way. Session-only: the app always starts in full view.
   focus: boolean;
@@ -38,6 +43,16 @@ interface ShellState {
   /// The new-session chooser (the "+" and Ctrl+T open the same one); not persisted.
   chooserOpen: boolean;
   setChooserOpen: (v: boolean) => void;
+  /// Every "new session" entry (the "+", Ctrl+T, the palette, the Inbox and
+  /// the empty states) lands here: Sessions up, the list pane showing, the
+  /// chooser open. Enter in it starts with the agent and model used last.
+  openChooser: () => void;
+  /// Someone asked for the session list's filter (the palette, an agent):
+  /// the list focuses it and clears the flag. Not persisted.
+  sessionFilterAsked: boolean;
+  /// Sessions up, the list pane showing, the filter asked for.
+  askSessionFilter: () => void;
+  clearSessionFilterAsk: () => void;
   /// Turn selected in the ledger minimap (Proof destination); not persisted.
   selectedTurnId: string | null;
   selectTurn: (id: string | null) => void;
@@ -46,7 +61,7 @@ interface ShellState {
   toggleDrawer: () => void;
 }
 
-export const COLUMN_DEFAULTS = { list: 240, inspector: 360 } as const;
+export const COLUMN_DEFAULTS = { list: 288, inspector: 360 } as const;
 export const DRAWER_DEFAULT_PCT = 60;
 export const DRAWER_LIMITS = [25, 90] as const;
 export const COLUMN_LIMITS = { list: [200, 420], inspector: [280, 560] } as const;
@@ -61,6 +76,7 @@ type Persisted = Pick<
   | "chatCollapsed"
   | "listWidth"
   | "inspectorWidth"
+  | "stoppedOpen"
 >;
 
 function load(): Persisted {
@@ -77,6 +93,7 @@ function load(): Persisted {
         chatCollapsed: p.chatCollapsed ?? false,
         listWidth: p.listWidth ?? COLUMN_DEFAULTS.list,
         inspectorWidth: p.inspectorWidth ?? COLUMN_DEFAULTS.inspector,
+        stoppedOpen: typeof p.stoppedOpen === "boolean" ? p.stoppedOpen : null,
       };
     }
   } catch {
@@ -91,6 +108,7 @@ function load(): Persisted {
     chatCollapsed: false,
     listWidth: COLUMN_DEFAULTS.list,
     inspectorWidth: COLUMN_DEFAULTS.inspector,
+    stoppedOpen: null,
   };
 }
 
@@ -111,6 +129,19 @@ export const useShellStore = create<ShellState>((set, get) => ({
   selectTurn: (selectedTurnId) => set({ selectedTurnId }),
   chooserOpen: false,
   setChooserOpen: (chooserOpen) => set({ chooserOpen }),
+  openChooser: () => {
+    // The chooser lives in the list pane: a closed pane or focus mode would
+    // open it where nobody can see it.
+    set({ destination: "sessions", listOpen: true, focus: false, chooserOpen: true });
+    save(get());
+  },
+  sessionFilterAsked: false,
+  askSessionFilter: () => {
+    // Like the chooser, the filter lives in the list pane.
+    set({ destination: "sessions", listOpen: true, focus: false, sessionFilterAsked: true });
+    save(get());
+  },
+  clearSessionFilterAsk: () => set({ sessionFilterAsked: false }),
   focus: false,
   toggleFocus: () => {
     const entering = !get().focus;
@@ -157,6 +188,10 @@ export const useShellStore = create<ShellState>((set, get) => ({
     }));
     save(get());
   },
+  setStoppedOpen: (stoppedOpen) => {
+    set({ stoppedOpen });
+    save(get());
+  },
   setWidth: (col, px) => {
     const [min, max] = COLUMN_LIMITS[col];
     const w = px === null ? COLUMN_DEFAULTS[col] : Math.max(min, Math.min(max, Math.round(px)));
@@ -164,6 +199,13 @@ export const useShellStore = create<ShellState>((set, get) => ({
     save(get());
   },
 }));
+
+/// A destination whose panels are all switched off has nothing to show: the
+/// rail leaves it out (Work, on a new install) and the shell never rests there.
+export function destinationVisible(d: Destination): boolean {
+  const { sections } = destinationDef(d);
+  return sections.length === 0 || sections.some((s) => s.tabs.some(isTabEnabled));
+}
 
 /// Keep destination ↔ tab coherent when the tab changes from outside (palette,
 /// Getting Started deep links, onOpenRoom).
@@ -185,8 +227,17 @@ export function attachShellListeners(): () => void {
     if (tab && isTabEnabled(tab)) follow(tab);
   };
   window.addEventListener("ac:open-workbench-tab", onOpen);
+  // The last module of the destination on screen was switched off (or it was
+  // remembered from before): fall back to the Inbox instead of an empty pane.
+  const leaveEmpty = () => {
+    if (!destinationVisible(useShellStore.getState().destination))
+      useShellStore.getState().goTo("inbox");
+  };
+  leaveEmpty();
+  const unsubModules = useModulesStore.subscribe(leaveEmpty);
   return () => {
     unsub();
+    unsubModules();
     window.removeEventListener("ac:open-workbench-tab", onOpen);
   };
 }

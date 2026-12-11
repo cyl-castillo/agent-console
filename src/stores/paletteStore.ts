@@ -4,6 +4,7 @@ import { ipc } from "../ipc/tauri";
 import { useChangesStore } from "./changesStore";
 import { usePreviewStore } from "./previewStore";
 import { useSessionStore } from "./sessionStore";
+import { useShellStore } from "./shellStore";
 import { useSkillsStore } from "./skillsStore";
 import { useTerminalsStore } from "./terminalsStore";
 import { useThemeStore } from "./themeStore";
@@ -15,6 +16,7 @@ import { isTabEnabled } from "./modulesStore";
 import { typeIntoActiveSession } from "../lib/termInput";
 import { startLoginSession } from "../lib/loginSession";
 import { confirmDialog } from "./confirmStore";
+import { fuzzyScore, scoreFile } from "../lib/fuzzy";
 
 export type PaletteItemKind = "file" | "action" | "session" | "branch";
 
@@ -61,109 +63,144 @@ interface PaletteState {
 
 const ACTIONS: PaletteAction[] = [
   {
+    id: "nav.inbox",
+    label: "Open Inbox",
+    hint: "What is waiting on you: approvals, questions, finished work",
+    keywords: ["decisions", "approvals", "pending", "attention"],
+    run: () => useShellStore.getState().goTo("inbox"),
+  },
+  {
+    id: "nav.sessions",
+    label: "Open Sessions",
+    hint: "The session list and the active conversation",
+    keywords: ["agents", "conversation", "chat", "list"],
+    run: () => useShellStore.getState().goTo("sessions"),
+  },
+  {
+    id: "nav.turns",
+    label: "Open Turns",
+    hint: "Proof → Turns (what each turn did, with its evidence)",
+    keywords: ["history", "timeline", "receipt", "evidence"],
+    run: () => emit("ac:open-workbench-tab", "turns"),
+  },
+  {
     id: "nav.terminal",
     label: "Open Terminal",
-    hint: "Switch to the Terminal tab",
+    hint: "Sessions → the conversation and its terminal",
     keywords: ["shell", "console", "bash"],
     run: () => emit("ac:open-tab", "terminal"),
   },
   {
     id: "nav.changes",
     label: "Open Changes",
-    hint: "Switch to the Changes tab",
+    hint: "Sessions → Changes",
     keywords: ["git", "diff"],
     run: () => emit("ac:open-tab", "changes"),
   },
   {
     id: "nav.preview",
     label: "Open Preview",
-    hint: "Switch to the Preview tab",
+    hint: "Sessions → Preview",
     keywords: ["file"],
     run: () => emit("ac:open-tab", "preview"),
   },
   {
+    id: "nav.agent_tasks",
+    label: "Open Agent Tasks",
+    hint: "Sessions → Agent tasks",
+    keywords: ["subagent", "background", "command", "running"],
+    run: () => emit("ac:open-tab", "agentTasks"),
+  },
+  {
     id: "nav.skills",
     label: "Open Skills",
-    hint: "Workbench → Skills",
+    hint: "Settings → Skills",
     keywords: ["skills", "prompts"],
     run: () => emit("ac:open-workbench-tab", "skills"),
   },
   {
     id: "nav.permissions",
     label: "Open Permissions",
-    hint: "Workbench → Permissions",
+    hint: "Settings → Permissions",
     keywords: ["perms", "rules", "allow", "deny"],
     run: () => emit("ac:open-workbench-tab", "permissions"),
   },
   {
     id: "nav.advisor",
     label: "Open Advisor",
-    hint: "Workbench → Advisor",
+    hint: "Settings → Advisor",
     keywords: ["recommend", "analyze"],
     run: () => emit("ac:open-workbench-tab", "advisor"),
   },
   {
     id: "nav.vault",
     label: "Open Vault",
-    hint: "Workbench → Vault",
+    hint: "Settings → Vault",
     keywords: ["secrets", "private"],
     run: () => emit("ac:open-workbench-tab", "vault"),
   },
   {
     id: "nav.context",
     label: "Open Context (CLAUDE.md & memories)",
-    hint: "Workbench → Context",
+    hint: "Settings → Context",
     keywords: ["claude", "md", "memory"],
     run: () => emit("ac:open-workbench-tab", "context"),
   },
   {
     id: "nav.plugins",
     label: "Open Plugins",
-    hint: "Workbench → Plugins",
+    hint: "Settings → Plugins",
     keywords: ["plugin", "marketplace"],
     run: () => emit("ac:open-workbench-tab", "plugins"),
   },
   {
     id: "nav.mcp",
     label: "Open MCP Servers",
-    hint: "Workbench → MCP",
+    hint: "Settings → MCP",
     keywords: ["server", "connector", "tools"],
     run: () => emit("ac:open-workbench-tab", "mcp"),
   },
   {
     id: "nav.feedback",
     label: "Open Feedback",
-    hint: "Workbench → Feedback",
+    hint: "Settings → Feedback",
     keywords: ["dev", "report"],
     run: () => emit("ac:open-workbench-tab", "feedback"),
   },
   {
     id: "nav.tasks",
     label: "Open Tasks",
-    hint: "Workbench → Tasks (your assigned Jira issues)",
+    hint: "Work → Tasks (your assigned Jira issues)",
     keywords: ["jira", "issues", "tickets", "queue"],
     run: () => emit("ac:open-workbench-tab", "jira"),
   },
   {
     id: "nav.teams",
     label: "Open Teams",
-    hint: "Workbench → Teams (read your Microsoft Teams messages)",
+    hint: "Work → Teams (read your Microsoft Teams messages)",
     keywords: ["microsoft", "chat", "messages"],
     run: () => emit("ac:open-workbench-tab", "teams"),
   },
   {
     id: "nav.agenda",
     label: "Open Agenda",
-    hint: "Workbench → Agenda (due dates + scheduled jobs)",
+    hint: "Work → Agenda (due dates + scheduled jobs)",
     keywords: ["calendar", "due", "upcoming"],
     run: () => emit("ac:open-workbench-tab", "agenda"),
   },
   {
     id: "nav.watch",
     label: "Open Watch",
-    hint: "Workbench → Watch (experimental: follow a goal, one alert per failed run)",
+    hint: "Work → Watch (experimental: follow a goal, one alert per failed run)",
     keywords: ["goal", "follow", "alert", "objetivo", "seguimiento"],
     run: () => emit("ac:open-workbench-tab", "watch"),
+  },
+  {
+    id: "nav.worktrees",
+    label: "Open Worktrees",
+    hint: "Work → Worktrees (every worktree of the project: merge or discard)",
+    keywords: ["branch", "merge", "discard", "clean", "checkout", "rama"],
+    run: () => emit("ac:open-workbench-tab", "worktrees"),
   },
   {
     id: "nav.assistant",
@@ -175,56 +212,56 @@ const ACTIONS: PaletteAction[] = [
   {
     id: "nav.notes",
     label: "Open Notes",
-    hint: "Workbench → Notes (per-project scratchpad)",
+    hint: "Work → Notes (per-project scratchpad)",
     keywords: ["sticky", "scratchpad", "todo"],
     run: () => emit("ac:open-workbench-tab", "notes"),
   },
   {
     id: "nav.proof",
     label: "Open Proof",
-    hint: "Workbench → Proof (evidence ledger, signed packets)",
+    hint: "Proof → Proof (evidence ledger, signed packets)",
     keywords: ["testigo", "evidence", "ledger", "packet", "audit", "witness"],
     run: () => emit("ac:open-workbench-tab", "proof"),
   },
   {
     id: "nav.learning",
     label: "Open Learning",
-    hint: "Workbench → Learning (reflect on your activity)",
+    hint: "Settings → Learning (reflect on your activity)",
     keywords: ["reflect", "curator", "improve"],
     run: () => emit("ac:open-workbench-tab", "learning"),
   },
   {
     id: "nav.roundtable",
     label: "Open Room",
-    hint: "Workbench → Room (you + N agents on one problem)",
+    hint: "Work → Room (you + N agents on one problem)",
     keywords: ["roundtable", "agents", "debate", "cowork"],
     run: () => emit("ac:open-workbench-tab", "roundtable"),
   },
   {
     id: "nav.jobs",
     label: "Open Jobs",
-    hint: "Workbench → Jobs (the project's job board: queue, running, needs attention)",
+    hint: "Work → Jobs (the project's job board: queue, running, needs attention)",
     keywords: ["kanban", "board", "queue", "connector", "landing"],
     run: () => emit("ac:open-workbench-tab", "jobs"),
   },
   {
     id: "nav.schedule",
     label: "Open Schedule",
-    hint: "Workbench → Schedule (suggest-only agentic jobs)",
+    hint: "Work → Schedule (suggest-only agentic jobs)",
     keywords: ["scheduler", "jobs", "cron", "recurring"],
     run: () => emit("ac:open-workbench-tab", "schedule"),
   },
   {
     id: "nav.transfer",
     label: "Open Transfer",
-    hint: "Workbench → Transfer (export / import your work)",
+    hint: "Settings → Transfer (export / import your work)",
     keywords: ["export", "import", "backup", "migrate"],
     run: () => emit("ac:open-workbench-tab", "transfer"),
   },
   {
     id: "modules.configure",
     label: "Configure Modules",
-    hint: "Switch workbench modules on or off",
+    hint: "Settings → Modules: switch parts of the console on or off",
     keywords: ["modules", "enable", "disable", "hide", "toggle", "features"],
     run: () => emit("ac:open-modules", null),
   },
@@ -266,9 +303,16 @@ const ACTIONS: PaletteAction[] = [
     },
   },
   {
+    id: "session.filter",
+    label: "Filter Sessions",
+    hint: "Find a session by name, branch or engine",
+    keywords: ["search", "find", "list", "buscar", "filtrar"],
+    run: () => useShellStore.getState().askSessionFilter(),
+  },
+  {
     id: "session.new",
     label: "New Session",
-    hint: "Start a new live agent terminal",
+    hint: "Choose agent, model and folder — Enter starts with what you used last",
     keywords: ["terminal", "shell", "agent"],
     run: () => emit("ac:new-session", null),
   },
@@ -449,55 +493,6 @@ const ACTIONS: PaletteAction[] = [
 
 function emit(name: string, detail: unknown) {
   window.dispatchEvent(new CustomEvent(name, { detail }));
-}
-
-/** Subsequence fuzzy score. Higher is better. Returns -1 if not a match. */
-function fuzzyScore(query: string, target: string): number {
-  if (!query) return 1;
-  const q = query.toLowerCase();
-  const t = target.toLowerCase();
-  if (q === t) return 1_000_000;
-  const direct = t.indexOf(q);
-  if (direct !== -1) return 100_000 - direct;
-  // subsequence
-  let ti = 0;
-  let score = 0;
-  let lastMatch = -2;
-  let streak = 0;
-  for (let qi = 0; qi < q.length; qi++) {
-    const ch = q[qi];
-    let found = -1;
-    while (ti < t.length) {
-      if (t[ti] === ch) {
-        found = ti;
-        ti++;
-        break;
-      }
-      ti++;
-    }
-    if (found === -1) return -1;
-    if (found === lastMatch + 1) {
-      streak++;
-      score += 5 + streak * 2;
-    } else {
-      streak = 0;
-      score += 1;
-    }
-    // boost on word boundaries
-    if (found === 0 || /[/_\-. ]/.test(t[found - 1])) score += 8;
-    lastMatch = found;
-  }
-  // shorter targets win ties
-  score += Math.max(0, 40 - t.length);
-  return score;
-}
-
-function scoreFile(query: string, path: string): number {
-  const base = path.split("/").pop() ?? path;
-  const baseScore = fuzzyScore(query, base);
-  const pathScore = fuzzyScore(query, path);
-  if (baseScore === -1 && pathScore === -1) return -1;
-  return Math.max(baseScore * 2, pathScore);
 }
 
 export const usePaletteStore = create<PaletteState>((set, get) => ({

@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { ipc } from "../ipc/tauri";
-import type { BranchInfo, GitStatus, PushResult } from "../types/domain";
+import type { PrText, BranchInfo, GitStatus, PushResult } from "../types/domain";
 import { useToastStore } from "./toastStore";
 import { fireSchedulerEvent } from "./schedulerStore";
 
@@ -23,7 +23,8 @@ interface ChangesState {
   stageMany: (files: string[]) => Promise<void>;
   unstageMany: (files: string[]) => Promise<void>;
   revert: (file: string) => Promise<void>;
-  revertAll: () => Promise<void>;
+  /// Discard exactly these paths: the set the human was shown and confirmed.
+  revertAll: (paths: string[]) => Promise<void>;
   commit: (opts?: { amend?: boolean }) => Promise<string | null>;
   /// Push the current branch (sets the upstream on first push) and remember
   /// the PR link it came back with. Null on failure (error toast shown).
@@ -34,6 +35,23 @@ interface ChangesState {
   /// packet under `.testigo/proofs/` and pushes, so the PR carries its own
   /// evidence (P2) — and degrades to a plain open when there is no case.
   openPr: () => Promise<void>;
+  /// U6a: create the pull request from here, with the title and
+  /// description the human approved, through their own `gh`.
+  ///
+  /// Nothing leaves the machine unredacted: the text is checked first, and
+  /// when something in it looks like a credential nothing is pushed or
+  /// created — `redacted` carries the masked text for the human to read and
+  /// send. Otherwise the branch is published (with the proof packet when
+  /// `attachProof` is on: gh cannot create a PR for a branch the remote
+  /// does not have) and the PR is created: `url`. Null when it was not
+  /// created (the reason was toasted).
+  createPr: (pr: {
+    title: string;
+    body: string;
+    base: string;
+    draft: boolean;
+  }) => Promise<{ url: string } | { redacted: PrText } | null>;
+  creatingPr: boolean;
   /// P2 proof-on-PR toggle, persisted. The packet is an upgrade, not a
   /// gate: attach failures never block opening the PR.
   attachProof: boolean;
@@ -196,17 +214,27 @@ export const useChangesStore = create<ChangesState>((set, get) => ({
     }
   },
 
-  revertAll: async () => {
-    const status = get().status;
-    if (!status) return;
-    for (const change of status.changes) {
+  revertAll: async (paths) => {
+    if (paths.length === 0) return;
+    // Only what was confirmed. The status can be refreshed by the git watcher
+    // while the dialog is open (an agent is still writing), and reading it
+    // again here would discard files nobody was asked about.
+    const failed: string[] = [];
+    for (const path of paths) {
       try {
-        await ipc.gitRevertFile(change.path);
+        await ipc.gitRevertFile(path);
       } catch {
-        /* keep going */
+        // Keep going: one locked file must not strand the rest.
+        failed.push(path);
       }
     }
     await get().refresh();
+    if (failed.length > 0) {
+      const names = failed.slice(0, 3).join(", ") + (failed.length > 3 ? ", …" : "");
+      useToastStore
+        .getState()
+        .show(`${failed.length} of ${paths.length} could not be discarded: ${names}`, "error");
+    }
   },
 
   commit: async (opts) => {
@@ -256,6 +284,43 @@ export const useChangesStore = create<ChangesState>((set, get) => ({
       // storage unavailable: the toggle still works for this session
     }
     set({ attachProof: v });
+  },
+
+  creatingPr: false,
+  createPr: async ({ title, body, base, draft }) => {
+    if (get().creatingPr) return null;
+    set({ creatingPr: true });
+    try {
+      const text = await ipc.prRedact(title, body);
+      if (text.changed) return { redacted: text };
+      if (get().attachProof) {
+        try {
+          const a = await ipc.gitAttachProof();
+          useToastStore
+            .getState()
+            .show(`Proof packet attached: ${a.eventCount} events (${a.caseId})`, "success");
+        } catch (e) {
+          // The packet is an upgrade, not a gate (same rule as Open PR).
+          useToastStore
+            .getState()
+            .show(`No proof packet attached: ${String(e).slice(0, 180)}`, "info");
+        }
+      }
+      // A failed push already said why.
+      if (!(await get().push())) return null;
+      const url = await ipc.prCreate(title, body, base, draft);
+      set({ lastPrUrl: url });
+      useToastStore.getState().show(`Pull request created: ${url}`, "success");
+      await get().refresh();
+      return { url };
+    } catch (e) {
+      useToastStore
+        .getState()
+        .show(`The pull request was not created: ${String(e).slice(0, 220)}`, "error");
+      return null;
+    } finally {
+      set({ creatingPr: false });
+    }
   },
 
   openPr: async () => {

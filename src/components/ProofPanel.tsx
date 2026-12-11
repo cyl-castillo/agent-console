@@ -3,10 +3,12 @@ import { useEffect, useState } from "react";
 import { profileFor } from "../agents/profiles";
 import { useProofStore, summarizeCases, buildTimeline } from "../stores/proofStore";
 import { samePath } from "../lib/sessionCheckout";
+import { unreadableNewerFormatSeq } from "../lib/chainStatus";
 import type { TimelineTurn } from "../stores/proofStore";
 import { useSessionStore } from "../stores/sessionStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
 import type { TestigoPreviewEntry } from "../types/domain";
+import { checkGlyph, checkNote, checkTitle } from "../app/v2/conversation/checkStatus";
 import { Modal } from "./Modal";
 
 /// Public TSA used when the trusted-timestamp toggle is switched on. One
@@ -62,6 +64,7 @@ export function ProofPanel() {
   const project = useSessionStore((s) => s.project);
   const events = useProofStore((s) => s.events);
   const report = useProofStore((s) => s.report);
+  const newerAt = unreadableNewerFormatSeq(report);
   const exporting = useProofStore((s) => s.exporting);
   const lastExport = useProofStore((s) => s.lastExport);
   const lastAat = useProofStore((s) => s.lastAat);
@@ -80,6 +83,9 @@ export function ProofPanel() {
   const cancelExport = useProofStore((s) => s.cancelExport);
   const selectCase = useProofStore((s) => s.selectCase);
   const rewindToTurn = useProofStore((s) => s.rewindToTurn);
+  const signingKey = useProofStore((s) => s.signingKey);
+  const replaceSigningKey = useProofStore((s) => s.replaceSigningKey);
+  const [confirmNewKey, setConfirmNewKey] = useState(false);
   const sessions = useTerminalsStore((s) => s.sessions);
   // Turn awaiting rewind confirmation. Our own Modal, NOT window.confirm():
   // WebKitGTK can skip the native dialog and return without ever asking —
@@ -139,11 +145,19 @@ export function ProofPanel() {
             className={`wb-status ${report.ok ? "ok" : "off"}`}
             title={
               report.ok
-                ? `Hash chain verified: ${report.total} events`
-                : `Chain broken at seq ${report.brokenAtSeq}`
+                ? report.newerSchemaAtSeq != null
+                  ? `Hash chain verified: ${report.total} events. From seq ${report.newerSchemaAtSeq} on, a newer Agent Console wrote this ledger; update to read those events and keep recording`
+                  : `Hash chain verified: ${report.total} events`
+                : newerAt != null
+                  ? `Not verified: from seq ${newerAt} on, a newer Agent Console wrote this ledger in a format this build cannot read. Update the app to verify and export it`
+                  : `Chain broken at seq ${report.brokenAtSeq}`
             }
           >
-            {report.ok ? `chain ✓ ${report.total}` : "chain broken"}
+            {report.ok
+              ? `chain ✓ ${report.total}`
+              : newerAt != null
+                ? `newer format at seq ${newerAt} — update to verify`
+                : "chain broken"}
           </span>
         )}
         <span className="spacer" />
@@ -170,6 +184,57 @@ export function ProofPanel() {
 
       <div className="workbench-body">
         {error && <p className="wb-hint wb-error">{error}</p>}
+
+        {signingKey?.state === "missing" && (
+          <section className="wb-section" role="alert">
+            <p className="wb-hint wb-error">
+              The key this install signs packets with is no longer in the system keychain
+              {signingKey.recordedKeyId && (
+                <>
+                  {" "}
+                  (key id{" "}
+                  <code title={signingKey.recordedKeyId}>
+                    {signingKey.recordedKeyId.slice(0, 16)}…
+                  </code>
+                  )
+                </>
+              )}
+              . Nothing can be signed until it is back. If the keychain is locked or was replaced,
+              unlock or restore it and re-verify.
+            </p>
+            <p>
+              <button className="wb-link" onClick={() => setConfirmNewKey(true)}>
+                create a new signing key…
+              </button>
+            </p>
+          </section>
+        )}
+
+        {signingKey?.state === "mismatch" && (
+          <section className="wb-section" role="alert">
+            <p className="wb-hint wb-error">
+              The key in the system keychain is not the one this install signed with
+              {signingKey.keyId && signingKey.recordedKeyId && (
+                <>
+                  {" "}
+                  (keychain <code title={signingKey.keyId}>{signingKey.keyId.slice(0, 16)}…</code>,
+                  packets so far{" "}
+                  <code title={signingKey.recordedKeyId}>
+                    {signingKey.recordedKeyId.slice(0, 16)}…
+                  </code>
+                  )
+                </>
+              )}
+              . Nothing is signed until you say which one stands. If the keychain was restored or
+              synced by mistake, put the earlier key back and re-verify.
+            </p>
+            <p>
+              <button className="wb-link" onClick={() => setConfirmNewKey(true)}>
+                sign with the key in the keychain…
+              </button>
+            </p>
+          </section>
+        )}
 
         {review && (
           <section className="wb-section">
@@ -469,16 +534,14 @@ export function ProofPanel() {
                         <span
                           key={i}
                           className={`proof-check proof-check-${c.status}`}
-                          title={`${c.command}${c.exitCode !== undefined ? ` — exit ${c.exitCode}` : ""}${c.durationMs !== undefined ? ` — ${Math.round(c.durationMs / 1000)}s` : ""}`}
+                          title={`${c.command}${c.exitCode !== undefined ? ` — exit ${c.exitCode}` : ""}${c.durationMs !== undefined ? ` — ${Math.round(c.durationMs / 1000)}s` : ""}${checkTitle(c.status, c.exitCodeOf) ? ` — ${checkTitle(c.status, c.exitCodeOf)}` : ""}`}
                         >
                           {i > 0 && " · "}
-                          {c.status === "passed" ? "✓" : c.status === "failed" ? "✗" : "⏸"}{" "}
+                          {checkGlyph(c.status)}{" "}
                           <code>
                             {c.command.length > 48 ? `${c.command.slice(0, 48)}…` : c.command}
                           </code>
-                          {c.status === "failed" &&
-                            c.exitCode !== undefined &&
-                            ` exit ${c.exitCode}`}
+                          {checkNote(c)}
                         </span>
                       ))}
                     </p>
@@ -594,6 +657,48 @@ export function ProofPanel() {
               receiver verifies in a browser, no install.
             </p>
           </section>
+        )}
+
+        {confirmNewKey && (
+          <Modal
+            onClose={() => setConfirmNewKey(false)}
+            className="wt-modal"
+            ariaLabel={
+              signingKey?.state === "mismatch"
+                ? "Sign with the key in the keychain"
+                : "Create a new signing key"
+            }
+          >
+            <h3>
+              {signingKey?.state === "mismatch"
+                ? "Sign with the key in the keychain?"
+                : "Create a new signing key?"}
+            </h3>
+            <p className="wt-modal-line">
+              Packets you already handed out stay valid, but they carry the old key id. New packets
+              will carry a different one, so whoever verifies them needs the new id from you.
+            </p>
+            <p className="wt-modal-line">
+              The change is recorded in this project's ledger with both ids. It cannot be undone
+              from here: if the old key comes back later, the new one stays in use. Witnessing must
+              be on for this project, or the change is refused.
+            </p>
+            <div className="wt-modal-actions">
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  setConfirmNewKey(false);
+                  void replaceSigningKey();
+                }}
+              >
+                {signingKey?.state === "mismatch" ? "Use this key" : "Create new key"}
+              </button>
+              <span className="spacer" />
+              <button className="btn btn-ghost" onClick={() => setConfirmNewKey(false)}>
+                Cancel
+              </button>
+            </div>
+          </Modal>
         )}
 
         {rewindTarget && (

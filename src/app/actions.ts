@@ -2,20 +2,16 @@
 // events and voice commands. They read the stores at call time so a listener
 // registered once stays correct across project switches.
 import { useSessionStore } from "../stores/sessionStore";
-import { useTerminalsStore } from "../stores/terminalsStore";
 import { useToastStore } from "../stores/toastStore";
-import { useUIStore } from "../stores/uiStore";
 import { useShellStore } from "../stores/shellStore";
 import { copyText } from "../lib/clipboard";
 
+/// "New session" from anywhere that is not the "+" itself: the same chooser,
+/// so the agent, model, folder and worktree are always a choice and Enter is
+/// "what I used last". Starts nothing by itself.
 export function newSession(): void {
-  const project = useSessionStore.getState().project;
-  if (!project) return;
-  const t = useTerminalsStore.getState();
-  t.add(project.root);
-  useUIStore.getState().setTab("terminal");
-  useShellStore.getState().goTo("sessions");
-  void t.persist();
+  if (!useSessionStore.getState().project) return;
+  useShellStore.getState().openChooser();
 }
 
 export function copyProjectPath(): void {

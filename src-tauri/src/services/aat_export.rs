@@ -140,6 +140,16 @@ fn map_kind(e: &ProofEvent) -> Mapped {
                 phase: "pre_execution",
             }
         }
+        // U4a: the human's answer to a plan. Approved in the engine's own
+        // dialog (observed through its report), or refused in the console.
+        "plan_decision" => {
+            let approved = p.get("decision").and_then(Value::as_str) == Some("approved");
+            Mapped {
+                action_type: "decision",
+                outcome: if approved { "success" } else { "denied" },
+                phase: "pre_execution",
+            }
+        }
         "tool_result" | "check_run" => {
             let status = p.get("status").and_then(Value::as_str);
             let bad = failed
@@ -202,6 +212,12 @@ fn map_kind(e: &ProofEvent) -> Mapped {
             outcome: "escalated",
             phase: "concurrent",
         },
+        // U5a: the human's review of the diff, sent back to the agent.
+        "review_comment" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "post_execution",
+        },
         "budget_decision" => {
             let stop = p.get("decision").and_then(Value::as_str) == Some("stop");
             Mapped {
@@ -228,6 +244,17 @@ fn map_kind(e: &ProofEvent) -> Mapped {
             outcome: "success",
             phase: "pre_execution",
         },
+        // The signing identity: a first key is the console's doing, a
+        // replacement for a lost one is the human's word.
+        "signing_key_created" => Mapped {
+            action_type: if e.actor == "human" {
+                "decision"
+            } else {
+                "lifecycle"
+            },
+            outcome: "success",
+            phase: "pre_execution",
+        },
         // F7: the PR link is an observation; the auto-fix hand-off and the
         // merge word are decisions (a human override is escalated, not
         // success — the packet shows the gate was not met by evidence).
@@ -244,10 +271,44 @@ fn map_kind(e: &ProofEvent) -> Mapped {
             outcome: "success",
             phase: "post_execution",
         },
+        // Rooms: opening one with its team and limits is the human's act
+        // before any agent runs; so is answering an agent's question. The
+        // end is an observation unless the human ended it.
+        "room_started" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "pre_execution",
+        },
+        // The console added an agent the organizer asked for, under the
+        // ceiling the human set: a decision taken on the human's policy.
+        "agent_spawned" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "pre_execution",
+        },
+        "room_answer" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "post_execution",
+        },
+        "room_closed" => {
+            let by_human = e.actor == "human";
+            Mapped {
+                action_type: if by_human { "decision" } else { "lifecycle" },
+                outcome: "success",
+                phase: "post_execution",
+            }
+        }
         "remote_device" | "remote_listener" => Mapped {
             action_type: "decision",
             outcome: "success",
             phase: "pre_execution",
+        },
+        // U6a: the human opened the pull request from the console.
+        "pr_created" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "post_execution",
         },
         "pr_link" => Mapped {
             action_type: "lifecycle",
@@ -336,6 +397,17 @@ fn principal_for(actor: &str) -> Value {
 pub fn refuse_broken_ledger(testigo: &TestigoService, project_root: &str) -> AppResult<()> {
     let report = testigo.verify(project_root)?;
     if !report.ok {
+        // Not tampering: a line this build cannot read, so cannot check.
+        if let Some(seq) = report
+            .newer_schema_at_seq
+            .filter(|s| report.broken_at_seq == Some(*s))
+        {
+            return Err(AppError::Other(format!(
+                "This ledger was written by a newer Agent Console from seq {seq} on, in a line \
+                 format this build cannot read — refusing to export it as an audit trail. Update \
+                 the app to export it."
+            )));
+        }
         return Err(AppError::Other(format!(
             "The ledger's own hash chain is broken at seq {:?} — refusing to export it as an audit trail",
             report.broken_at_seq
@@ -397,10 +469,14 @@ fn build_session(term: &str, events: &[&ProofEvent], app_version: &str) -> AppRe
             }
             genesis_detail["testigo_seq"] = json!(e.seq);
             genesis_detail["testigo_hash"] = json!(e.hash);
-            if let Some(obj) = e.payload.as_object() {
+            let (payload, redacted) = payload_for_export(&e.payload);
+            if let Some(obj) = payload.as_object() {
                 for (k, v) in obj {
                     genesis_detail[k] = v.clone();
                 }
+            }
+            if redacted {
+                genesis_detail["redacted"] = json!(true);
             }
         }
     }
@@ -442,12 +518,16 @@ fn build_session(term: &str, events: &[&ProofEvent], app_version: &str) -> AppRe
         if let Some(t) = &e.turn_id {
             detail.insert("turn_id".into(), json!(t));
         }
-        if let Some(obj) = e.payload.as_object() {
+        let (payload, redacted) = payload_for_export(&e.payload);
+        if let Some(obj) = payload.as_object() {
             for (k, v) in obj {
                 detail.insert(k.clone(), v.clone());
             }
-        } else if !e.payload.is_null() {
-            detail.insert("payload".into(), e.payload.clone());
+        } else if !payload.is_null() {
+            detail.insert("payload".into(), payload);
+        }
+        if redacted {
+            detail.insert("redacted".into(), json!(true));
         }
         if clamped {
             detail.insert("timestamp_clamped".into(), json!(true));
@@ -515,6 +595,18 @@ pub(crate) fn safe_stem(s: &str) -> String {
     }
 }
 
+/// A ledger payload as it may leave the machine. The ledger keeps prompts,
+/// decline reasons and action summaries as they were written; an export an
+/// auditor takes away must not carry a token someone pasted into a prompt,
+/// nor the operator's account name in every `cwd`. The export's own hash
+/// chain is computed over the records built here, so redacting changes
+/// nothing about how it verifies. `true` when something was replaced.
+fn payload_for_export(payload: &Value) -> (Value, bool) {
+    let out = crate::services::redact::redact_strings_for_export(payload);
+    let changed = out != *payload;
+    (out, changed)
+}
+
 /// Export a case (or the full ledger) as one JSONL per session under
 /// `<dest_dir>/aat/<case or ledger>/`, with an index and a README that
 /// states the mapping and how to verify.
@@ -576,7 +668,7 @@ pub fn export(
             "format": "IETF Agent Audit Trail (JSONL)",
             "draft": AAT_DRAFT,
             "exported_by": format!("agent-console {app_version}"),
-            "project": project_root,
+            "project": crate::services::redact::redact_home_paths(project_root),
             "case_id": case_id,
             "trust_level": TRUST_LEVEL,
             "sessions": index,
@@ -742,15 +834,23 @@ Mapping from the Testigo ledger (the console's native chain):
 | prompt | decision | concurrent | success |
 | approval_request | escalation | pre_execution | escalated |
 | approval_decision | decision | pre_execution | success / denied |
+| review_comment | decision | post_execution | success (line comments on the diff the human sent to the agent as a prompt) |
+| plan_decision | decision | pre_execution | success (approved in the engine's own dialog; `observed: engine_report`) / denied (rejected or changes_requested in the console) |
 | tool_result, check_run | tool_response | post_execution | success / failure / partial (check `empty`, `unknown`, `interrupted`) |
 | verification | decision | post_execution | success (verified / checked / no_claim) / failure (claim_contradicted) / partial (unverified_claim, stale_check, unwitnessed) |
 | verification_decision | decision | post_execution | success (accept) / escalated (evidence_requested) |
 | trust_decision | decision | pre_execution | success (trusted) / denied (declined) |
 | history_adopted | decision | pre_execution | success (the ledger continues at another path: a moved repository followed by the console, or a history the human gave to this folder) |
 | policy_set | decision | pre_execution | success (the approval policy in force; its hash rides on later approval_decision lines) |
+| signing_key_created | lifecycle (first key) / decision (the human replaced a key the keychain lost, or accepted one the keychain holds that this install had not announced: `reason` says which) | pre_execution | success (key ids only; `previousKeyId` names the key earlier packets carry) |
+| pr_created | decision | post_execution | success (the human created the pull request from the console, through their own `gh`) |
 | pr_link | lifecycle | post_execution | success (the PR bound to the branch's commits, turns and verdicts) |
 | fanout_result | lifecycle | post_execution | success (N agents on the same prompt in twin worktrees: each one's diff, checks and verdict) |
 | fanout_decision | decision | post_execution | success (the human applied one candidate, or discarded all) |
+| room_started | decision | pre_execution | success (the human opened a room: its team, mode and limits) |
+| agent_spawned | decision | pre_execution | success (the console added an agent the organizer asked for, inside the human's `maxAgents`; a refusal is an `agent_action` with `ok: false`) |
+| room_answer | decision | post_execution | success (the human answered an agent's question) |
+| room_closed | decision (the human stopped, closed, discarded or landed it) / lifecycle (the job reached its end) | post_execution | success |
 | remote_device | decision | pre_execution | success (a device paired, re-scoped or revoked by the human) |
 | remote_listener | decision | pre_execution | success (the remote-decisions listener started or stopped, with its bind) |
 | pr_autofix | decision | post_execution | success (review comments handed to the agent as a prompt) |
@@ -772,7 +872,12 @@ week and a manifest with every file's SHA-256, in one reproducible zip
 (Proof → compliance pack). See `README.md` at the root of that archive.
 
 `action_detail` keeps the Testigo `event`, `testigo_seq`, `testigo_hash`,
-`testigo_case_id` and the original payload, so both chains cross-reference.
+`testigo_case_id` and the payload, so both chains cross-reference. The
+payload is redacted on the way out: secret-shaped values in any text (a
+token pasted into a prompt, a bearer header in a reason) are replaced, and
+home-directory paths lose the account name. A record where that happened
+carries `"redacted": true`; its `testigo_hash` still names the original
+ledger line, which stays on the machine that wrote it.
 `principal` is the human the agent acts for, or `agent:<name>` for calls the
 agent made through the console's MCP server. Trust level is L1 everywhere:
 identified, independently recorded, not cryptographically attested.
@@ -803,6 +908,7 @@ mod tests {
 
     fn ev(seq: u64, ts: i64, kind: &str, term: &str, actor: &str, payload: Value) -> ProofEvent {
         ProofEvent {
+            schema_version: 1,
             seq,
             ts,
             case_id: "case-1".into(),
@@ -815,6 +921,37 @@ mod tests {
             prev_hash: "0".repeat(64),
             hash: format!("{seq:064x}"),
         }
+    }
+
+    #[test]
+    fn a_room_is_a_human_decision_to_open_and_an_observation_when_it_ends_alone() {
+        let m = |kind: &str, actor: &str| map_kind(&ev(1, 1, kind, "t", actor, json!({})));
+        let started = m("room_started", "human");
+        assert_eq!(
+            (started.action_type, started.phase),
+            ("decision", "pre_execution")
+        );
+        assert_eq!(m("room_answer", "human").action_type, "decision");
+        let spawned = m("agent_spawned", "console");
+        assert_eq!(
+            (spawned.action_type, spawned.phase),
+            ("decision", "pre_execution")
+        );
+        assert_eq!(m("room_closed", "human").action_type, "decision");
+        assert_eq!(m("room_closed", "console").action_type, "lifecycle");
+        // A connector call the room refused is a denied tool call.
+        let refused = map_kind(&ev(
+            2,
+            1,
+            "agent_action",
+            "t",
+            "agent:p2",
+            json!({ "tool": "delegate_task", "ok": false }),
+        ));
+        assert_eq!(
+            (refused.action_type, refused.outcome),
+            ("tool_call", "denied")
+        );
     }
 
     #[test]
@@ -860,6 +997,157 @@ mod tests {
         assert_eq!(v("stale_check").outcome, "partial");
         assert_eq!(v("unwitnessed").outcome, "partial");
         assert_eq!(v("verified").action_type, "decision");
+    }
+
+    /// U4a: a plan approved in the engine's dialog is a decision that
+    /// succeeded; one refused in the console is a decision that denied.
+    #[test]
+    fn a_plan_decision_is_a_pre_execution_decision() {
+        let p = |decision: &str| {
+            map_kind(&ev(
+                1,
+                1,
+                "plan_decision",
+                "t",
+                "human",
+                json!({ "decision": decision }),
+            ))
+        };
+        assert_eq!(p("approved").action_type, "decision");
+        assert_eq!(p("approved").phase, "pre_execution");
+        assert_eq!(p("approved").outcome, "success");
+        assert_eq!(p("rejected").outcome, "denied");
+        assert_eq!(p("changes_requested").outcome, "denied");
+        // U6a: opening the pull request is the human's decision, after the work.
+        let created = map_kind(&ev(
+            1,
+            1,
+            "pr_created",
+            "t",
+            "human",
+            json!({ "number": 7 }),
+        ));
+        assert_eq!(
+            (created.action_type, created.phase, created.outcome),
+            ("decision", "post_execution", "success")
+        );
+        // U5a: a review sent back to the agent is a decision after the work.
+        let review = map_kind(&ev(
+            1,
+            1,
+            "review_comment",
+            "t",
+            "human",
+            json!({ "count": 2 }),
+        ));
+        assert_eq!(
+            (review.action_type, review.phase, review.outcome),
+            ("decision", "post_execution", "success")
+        );
+        // It sits in a session's chain like any other record.
+        let events = [
+            ev(
+                1,
+                1_000,
+                "prompt",
+                "s1",
+                "human",
+                json!({ "prompt": "plan it" }),
+            ),
+            ev(
+                2,
+                2_000,
+                "plan_decision",
+                "s1",
+                "human",
+                json!({ "decision": "approved" }),
+            ),
+        ];
+        let refs: Vec<&ProofEvent> = events.iter().collect();
+        let records = build_session("s1", &refs, "0.99.3").unwrap();
+        let plan = records
+            .iter()
+            .find(|r| r["action_detail"]["event"] == "plan_decision")
+            .expect("the plan decision is exported");
+        assert_eq!(plan["outcome"], "success");
+        assert_eq!(plan["principal"]["principal_type"], "human");
+        for i in 1..records.len() {
+            assert_eq!(
+                records[i]["prev_hash"],
+                record_hash(&records[i - 1]).unwrap()
+            );
+        }
+    }
+
+    /// What an auditor takes away carries no secret someone typed into a
+    /// prompt and no account name, and still verifies.
+    #[test]
+    fn an_exported_payload_is_redacted_and_the_chain_still_verifies() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let events = vec![
+            ev(
+                1,
+                1_000,
+                "session_start",
+                "s1",
+                "agent",
+                json!({ "model": "m", "cwd": "/home/ana/proj" }),
+            ),
+            ev(
+                2,
+                2_000,
+                "prompt",
+                "s1",
+                "human",
+                json!({ "prompt": format!("push with {token}"), "cwd": "/Users/ana/proj" }),
+            ),
+            ev(
+                3,
+                3_000,
+                "agent_declined",
+                "s1",
+                "agent:x",
+                json!({ "reason": "needs Authorization: Bearer abc.def-123456" }),
+            ),
+            ev(
+                4,
+                4_000,
+                "tool_result",
+                "s1",
+                "agent",
+                json!({ "tool": "Bash", "exitCode": 0, "inputTokens": 7 }),
+            ),
+        ];
+        let refs: Vec<&ProofEvent> = events.iter().collect();
+        let records = build_session("s1", &refs, "0.99.3").unwrap();
+        let mut body = String::new();
+        for r in &records {
+            body.push_str(&serde_json::to_string(r).unwrap());
+            body.push('\n');
+        }
+        assert!(!body.contains(token), "the token left the machine");
+        assert!(!body.contains("abc.def-123456"));
+        assert!(!body.contains("ana"), "the account name left the machine");
+        assert_eq!(records[0]["action_detail"]["redacted"], true);
+        assert_eq!(records[1]["action_detail"]["redacted"], true);
+        assert_eq!(records[2]["action_detail"]["redacted"], true);
+        // A clean record is copied as it was and says nothing.
+        assert!(records[3]["action_detail"].get("redacted").is_none());
+        assert_eq!(records[3]["action_detail"]["inputTokens"], 7);
+        // The ledger line it came from is still named.
+        assert_eq!(records[1]["action_detail"]["testigo_hash"], events[1].hash);
+
+        let dir = std::env::temp_dir().join(format!(
+            "ac-aat-redact-{}-{}",
+            std::process::id(),
+            records[0]["record_id"].as_str().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.jsonl");
+        fs::write(&path, &body).unwrap();
+        let report = verify_file(&path).unwrap();
+        assert!(report.ok, "{:?}", report.problems);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

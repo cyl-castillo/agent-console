@@ -109,6 +109,29 @@ pub fn testigo_budget_event(
     )
 }
 
+/// U5a: the human sent the agent a batch of line comments on the diff.
+/// Records one `review_comment` line; the comments themselves travel to the
+/// agent as a prompt, typed by the webview through the PTY.
+#[tauri::command(async)]
+pub fn testigo_review_comments(
+    project_root: String,
+    term_id: Option<String>,
+    session_id: Option<String>,
+    comments: Vec<crate::services::testigo_service::ReviewCommentIn>,
+    state: State<'_, AppState>,
+) -> AppResult<ProofEvent> {
+    state.testigo.on_review_comments(
+        &project_root,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+        term_id.as_deref(),
+        session_id.as_deref(),
+        &comments,
+    )
+}
+
 /// F10: the work moved to another engine/model because the budget or the
 /// quota ran out — `model_switch {reason, to, toEngine, toTermId, handoff}`.
 #[tauri::command(async)]
@@ -201,6 +224,26 @@ pub fn testigo_set_settings(
 #[tauri::command(async)]
 pub fn testigo_public_key() -> AppResult<serde_json::Value> {
     testigo_export::public_key_info()
+}
+
+/// Whether this install can sign packets. Creates nothing.
+#[tauri::command(async)]
+pub fn testigo_signing_key_status() -> AppResult<testigo_export::SigningKeyStatus> {
+    testigo_export::signing_key_status()
+}
+
+/// The human's answer to a signing identity that needs one, recorded in this
+/// project's ledger: a new key when the keychain lost it, or acceptance of
+/// the key the keychain holds when it is not the one this install announced.
+/// Refused while the recorded key is still there, and when the project
+/// cannot record the change.
+#[tauri::command(async)]
+pub fn testigo_signing_key_create(
+    project_root: String,
+    state: State<'_, AppState>,
+) -> AppResult<testigo_export::SigningKeyStatus> {
+    testigo_export::create_signing_key(&state.testigo, &project_root)?;
+    testigo_export::signing_key_status()
 }
 
 /// Bind a terminal session to a named case — called by the frontend when a

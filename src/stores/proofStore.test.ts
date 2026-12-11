@@ -8,6 +8,8 @@ vi.mock("../ipc/tauri", () => ({
     testigoList: vi.fn().mockResolvedValue([]),
     testigoVerify: vi.fn().mockResolvedValue(null),
     testigoGetSettings: vi.fn().mockResolvedValue(null),
+    testigoSigningKeyStatus: vi.fn().mockResolvedValue({ state: "ready", keyId: "k1" }),
+    testigoSigningKeyCreate: vi.fn(),
     testigoExportAat: vi.fn(),
     testigoVerifyAat: vi.fn(),
     ledgerRootFor: vi.fn(),
@@ -58,6 +60,43 @@ describe("summarizeCases", () => {
     expect(fixy.turns).toBe(1);
     expect(fixy.approvals).toBe(1);
     expect(fixy.lastTs).toBe(4);
+  });
+
+  it("a plan decision counts as a decision of the case and shows where it was taken", () => {
+    const events = [
+      ev({ seq: 1, ts: 2, caseId: "term:t1", kind: "prompt", turnId: "T1" }),
+      ev({
+        seq: 2,
+        ts: 3,
+        caseId: "term:t1",
+        kind: "plan_decision",
+        turnId: "T1",
+        payload: { decision: "changes_requested", where: "console" },
+      }),
+      ev({
+        seq: 3,
+        ts: 4,
+        caseId: "term:t1",
+        kind: "plan_decision",
+        turnId: "T1",
+        payload: {
+          decision: "approved",
+          where: "terminal",
+          observed: "engine_report",
+          permissionMode: "acceptEdits",
+        },
+      }),
+    ];
+    expect(summarizeCases(events)[0].approvals).toBe(2);
+    const turn = buildTimeline(events)[0];
+    expect(turn.approvals).toEqual([
+      { tool: "plan", decision: "changes_requested", reason: "in the console" },
+      {
+        tool: "plan",
+        decision: "approved",
+        reason: "in the terminal, continuing in acceptEdits (as the engine reported)",
+      },
+    ]);
   });
 
   it("empty ledger produces no cases", () => {
@@ -142,7 +181,7 @@ describe("buildTimeline", () => {
         ts: 10,
         kind: "prompt",
         turnId: "T1",
-        payload: { prompt: "do it", skill: "deploy" },
+        payload: { prompt: "do it", skill: "deploy", permissionMode: "plan" },
       }),
       ev({
         seq: 2,
@@ -165,6 +204,7 @@ describe("buildTimeline", () => {
     const t1 = turns[0];
     expect(t1.prompt).toBe("do it");
     expect(t1.skill).toBe("deploy");
+    expect(t1.permissionMode).toBe("plan");
     expect(t1.approvals).toEqual([{ tool: "Bash", decision: "allow", reason: "ok" }]);
     expect(t1.toolResults).toBe(1);
     expect(t1.files).toEqual([{ status: "M", path: "a.ts" }]);
@@ -349,6 +389,18 @@ describe("buildTimeline", () => {
         turnId: "T1",
         payload: { command: "cargo test", status: "passed" },
       }),
+      ev({
+        seq: 45,
+        ts: 12,
+        kind: "check_run",
+        turnId: "T1",
+        payload: {
+          command: "cargo test | tail -20",
+          status: "unknown",
+          exitCode: 0,
+          exitCodeOf: "line",
+        },
+      }),
       ev({ seq: 5, ts: 13, kind: "turn_end", turnId: "T1", payload: {} }),
       ev({
         seq: 6,
@@ -363,6 +415,7 @@ describe("buildTimeline", () => {
     expect(turns[0].checks).toEqual([
       { command: "cargo test", status: "failed", exitCode: 101, durationMs: 4200 },
       { command: "cargo test", status: "passed", exitCode: undefined, durationMs: undefined },
+      { command: "cargo test | tail -20", status: "unknown", exitCode: 0, exitCodeOf: "line" },
     ]);
     expect(turns[0].commits).toEqual([
       { sha: "deadbeef1234", subject: "Fix it", files: 2, amend: false },
@@ -848,5 +901,37 @@ describe("exportAat (D3: IETF audit trail)", () => {
     expect(s.error).toContain("Nothing to export");
     expect(s.exporting).toBeNull();
     expect(s.lastAat).toBeNull();
+  });
+});
+
+describe("a signing key the keychain lost", () => {
+  beforeEach(() => {
+    useProofStore.getState().clear();
+    vi.mocked(ipc.testigoList).mockReset().mockResolvedValue([]);
+    vi.mocked(ipc.testigoSigningKeyCreate).mockReset();
+  });
+
+  it("is shown after loading the ledger, and never replaced by loading", async () => {
+    vi.mocked(ipc.testigoSigningKeyStatus).mockResolvedValue({
+      state: "missing",
+      recordedKeyId: "old",
+    });
+    await useProofStore.getState().load("/work/central");
+    await vi.waitFor(() => expect(useProofStore.getState().signingKey?.state).toBe("missing"));
+    expect(ipc.testigoSigningKeyCreate).not.toHaveBeenCalled();
+  });
+
+  it("is replaced only when the human asks, in the ledger being shown", async () => {
+    await useProofStore.getState().load("/work/central");
+    vi.mocked(ipc.testigoSigningKeyCreate).mockResolvedValue({ state: "ready", keyId: "new" });
+    await useProofStore.getState().replaceSigningKey();
+    expect(ipc.testigoSigningKeyCreate).toHaveBeenCalledWith("/work/central");
+  });
+
+  it("a refused replacement is reported", async () => {
+    await useProofStore.getState().load("/work/central");
+    vi.mocked(ipc.testigoSigningKeyCreate).mockRejectedValue("the signing key is in the keychain");
+    await useProofStore.getState().replaceSigningKey();
+    expect(useProofStore.getState().error).toContain("in the keychain");
   });
 });

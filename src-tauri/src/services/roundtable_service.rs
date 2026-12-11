@@ -12,7 +12,7 @@
 //! own resumed session so it retains its private reasoning across turns.
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -163,6 +163,11 @@ pub struct RoundtableConfig {
     /// and reviews, then waits for the human to land; `Auto` lands by itself.
     #[serde(default)]
     pub closure: Closure,
+    /// Job mode: how many participants the room may hold once the organizer
+    /// adds agents with `spawn_agent`. The human sets it; 0 (the default)
+    /// keeps the team exactly as configured.
+    #[serde(default)]
+    pub max_agents: u32,
 }
 
 fn default_max_corrections() -> u32 {
@@ -220,6 +225,34 @@ impl JobStatus {
             Self::Closed => "closed",
         }
     }
+}
+
+/// What the ledger says when the human opens a room: who is in it, what
+/// they may do and the limits it runs under. The problem is the human's own
+/// prompt, cut short and passed through `redact_secrets`.
+pub fn started_payload(room_id: &str, config: &RoundtableConfig) -> serde_json::Value {
+    let mode = match config.effective_mode() {
+        RoomMode::Converse => "converse",
+        RoomMode::Act => "act",
+        RoomMode::Branch => "branch",
+    };
+    serde_json::json!({
+        "roomId": room_id,
+        "problem": crate::services::connector_service::excerpt(&config.problem),
+        "mode": mode,
+        "jobMode": config.job_mode,
+        "reviewRequired": config.review_required,
+        "maxCorrections": config.max_corrections,
+        "closure": config.closure,
+        "maxTurns": config.max_turns,
+        "tokenBudget": config.token_budget,
+        "maxAgents": config.max_agents,
+        "originRoomId": config.origin_room_id,
+        "participants": config.participants.iter().map(|p| serde_json::json!({
+            "id": p.id, "name": p.name, "engine": p.engine,
+            "model": p.model, "roles": p.roles,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// Live state of a room in job mode.
@@ -454,7 +487,10 @@ struct RunControl {
     resume: Mutex<HashMap<String, String>>,
     /// Per-participant transcript index already folded into its prompt.
     last_seen: Mutex<HashMap<String, usize>>,
-    participants: Vec<Participant>,
+    /// The team. Grows only through `spawn_agent`, never past `max_agents`.
+    participants: Mutex<Vec<Participant>>,
+    /// The human's ceiling on the team's size; 0 = the team is fixed.
+    max_agents: u32,
     problem: String,
     /// The open project root. Agents read it (conversation rooms) and it's the
     /// base a working room's worktree branches off.
@@ -502,6 +538,11 @@ impl RunControl {
     /// Snapshot the live room into its on-disk form. Each inner `Mutex` is held
     /// only long enough to clone, so the caller can write to disk without holding
     /// any of this room's locks (and never serializes while a turn is mutating).
+    /// The team as it stands now.
+    fn roster(&self) -> Vec<Participant> {
+        self.participants.lock().clone()
+    }
+
     fn snapshot(&self, id: &str) -> PersistedRoom {
         let transcript = self.transcript.lock().clone();
         let resume = self.resume.lock().clone();
@@ -510,7 +551,8 @@ impl RunControl {
             version: ROOM_SCHEMA_VERSION,
             id: id.to_string(),
             problem: self.problem.clone(),
-            participants: self.participants.clone(),
+            participants: self.participants.lock().clone(),
+            max_agents: self.max_agents,
             transcript,
             resume,
             last_seen,
@@ -594,6 +636,9 @@ pub struct PersistedRoom {
     /// Working room: the base branch its worktree branched off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
+    /// The human's ceiling on the team's size (`spawn_agent`); 0 = fixed team.
+    #[serde(default)]
+    pub max_agents: u32,
 }
 
 /// Lightweight sidebar entry — everything the room list shows without paying to
@@ -693,6 +738,9 @@ struct RoomsFile {
 /// across rooms autosaving concurrently.
 pub struct RoomsStore {
     lock: Mutex<()>,
+    /// Rooms that are loaded as a run right now. Their checkout is where the
+    /// next turn runs, so neither a delete nor retention may clean it up.
+    live: Mutex<HashSet<String>>,
 }
 
 impl Default for RoomsStore {
@@ -705,7 +753,26 @@ impl RoomsStore {
     pub fn new() -> Self {
         Self {
             lock: Mutex::new(()),
+            live: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn mark_live(&self, room_id: &str) {
+        self.live.lock().insert(room_id.to_string());
+    }
+
+    fn mark_gone(&self, room_id: &str) {
+        self.live.lock().remove(room_id);
+    }
+
+    fn is_live(&self, room_id: &str) -> bool {
+        self.live.lock().contains(room_id)
+    }
+
+    /// The rooms whose git leftovers may be cleaned up: never a loaded one.
+    fn without_live(&self, ids: Vec<String>) -> Vec<String> {
+        let live = self.live.lock();
+        ids.into_iter().filter(|id| !live.contains(id)).collect()
     }
 
     fn dir() -> AppResult<PathBuf> {
@@ -780,9 +847,11 @@ impl RoomsStore {
             evicted
         };
         // Retention used to evict the record but keep the branch forever —
-        // GC the merged ones now, outside the lock.
-        for id in &evicted_working {
-            gc_room_branch(project_root, id);
+        // GC the merged ones now, outside the lock. A room that is still
+        // loaded keeps its checkout: its next turn runs there, and its next
+        // autosave brings the record back.
+        for id in self.without_live(evicted_working) {
+            gc_room_branch(project_root, &id);
         }
         Ok(())
     }
@@ -861,8 +930,15 @@ impl RoomsStore {
             .find(|r| r.id == room_id))
     }
 
-    /// Drop one room from a project's history. Idempotent.
+    /// Drop one room from a project's history. Idempotent. Refuses a room
+    /// that is loaded as a run: deleting it would remove the checkout its
+    /// next turn runs in. Close the room first.
     pub fn delete_room(&self, project_root: &str, room_id: &str) -> AppResult<()> {
+        if self.is_live(room_id) {
+            return Err(AppError::InvalidArgument(
+                "This room is open. Close it before deleting it from the history.".into(),
+            ));
+        }
         let was_working = {
             let _g = self.lock.lock();
             let mut file = Self::load_file()?;
@@ -921,6 +997,9 @@ impl RoundtableService {
         if !repo.is_dir() {
             return Err(AppError::NotADirectory(repo.display().to_string()));
         }
+        // Asked here so an untrusted folder gets no room at all; each turn
+        // asks again, because a room outlives the moment it was opened.
+        crate::services::trust_service::launch_permit(&repo)?;
         if config.problem.trim().is_empty() {
             return Err(AppError::InvalidArgument("problem is empty".into()));
         }
@@ -942,6 +1021,11 @@ impl RoundtableService {
             config.job_mode,
             config.review_required,
         )?;
+        if config.max_agents > MAX_ROOM_AGENTS {
+            return Err(AppError::InvalidArgument(format!(
+                "a room holds at most {MAX_ROOM_AGENTS} agents"
+            )));
+        }
 
         // Stable room id: a millis timestamp (survives restarts and sorts the
         // sidebar chronologically) plus a uuid suffix for collision-freedom. The
@@ -996,7 +1080,7 @@ impl RoundtableService {
             }
             RoomMode::Act => {
                 notice = Some(
-                    "Acting in the folder: edits land directly (no branch, no diff review); the user's MCP servers are open; shell stays off. Every tool call is in the ledger."
+                    "Acting in the folder: edits land directly (no branch, no diff review); the user's MCP servers are open; shell stays off. Room turns are not recorded in the ledger."
                         .into(),
                 );
                 (repo.clone(), None, None, RoomMode::Act.policy().0)
@@ -1024,7 +1108,8 @@ impl RoundtableService {
             transcript: Mutex::new(Vec::new()),
             resume: Mutex::new(HashMap::new()),
             last_seen: Mutex::new(HashMap::new()),
-            participants: config.participants,
+            max_agents: config.max_agents,
+            participants: Mutex::new(config.participants),
             problem: config.problem,
             repo,
             workspace,
@@ -1064,6 +1149,7 @@ impl RoundtableService {
             origin_room_id: config.origin_room_id,
             base_branch: if has_branch { base_branch } else { None },
         });
+        self.rooms.mark_live(&id);
         self.runs.lock().insert(id.clone(), control.clone());
 
         if control.job.is_some() {
@@ -1173,7 +1259,8 @@ impl RoundtableService {
             transcript: Mutex::new(room.transcript),
             resume: Mutex::new(room.resume),
             last_seen: Mutex::new(room.last_seen),
-            participants: room.participants,
+            max_agents: room.max_agents,
+            participants: Mutex::new(room.participants),
             problem: room.problem,
             // Working room reattached above (or degraded to read-only): a reopened
             // room can now Sync + edit again when its branch remounts; Share works
@@ -1194,6 +1281,7 @@ impl RoundtableService {
             origin_room_id: room.origin_room_id,
             base_branch: room.base_branch,
         });
+        self.rooms.mark_live(&id);
         self.runs.lock().insert(id.clone(), control);
         Ok(id)
     }
@@ -1345,11 +1433,12 @@ impl RoundtableService {
     }
 
     /// Drop a finished room. Idempotent. A working room's worktree CHECKOUT is
-    /// torn down here (no orphaned dirs left in temp), but its `room/<id>` branch
+    /// torn down here (no orphaned dirs left behind), but its `room/<id>` branch
     /// — and so every per-turn commit — stays in the repo for the human to merge
     /// or delete later.
     pub fn discard(&self, id: &str) -> AppResult<()> {
         if let Some(c) = self.runs.lock().remove(id) {
+            self.rooms.mark_gone(id);
             c.stopped.store(true, Ordering::SeqCst);
             // Kill BEFORE tearing down the worktree: a live agent would keep
             // writing into a directory we're deleting.
@@ -1503,7 +1592,6 @@ enum DriveEnd {
 /// a token budget, or a stop. All state lives in `control`, so the loop can exit
 /// at the target and a later `continue_run` resumes exactly where it left off.
 async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
-    let n = control.participants.len();
     let mut total_tokens = control.total_tokens.load(Ordering::SeqCst);
     // The connector: the room's team is (re)registered on every driver start —
     // start, restore and continue all come through here — so the MCP server
@@ -1513,7 +1601,7 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
         let state = app.state::<AppState>();
         if let Err(e) = state
             .connector
-            .register_team(&project, team_for(&id, &control.participants))
+            .register_team(&project, team_for(&id, &control.roster()))
         {
             tracing::warn!("roundtable: connector team for {id} not registered: {e}");
         }
@@ -1543,6 +1631,9 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
     );
 
     let end = loop {
+        // Read each round: the organizer may have added an agent meanwhile.
+        let roster = control.roster();
+        let n = roster.len();
         let turn = control.turn_no.load(Ordering::SeqCst) + 1;
         if turn > control.target_turns.load(Ordering::SeqCst) {
             break DriveEnd::Awaiting;
@@ -1648,9 +1739,9 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
                                             "delegated" | "kickoff" | "correction" | "conflicts"
                                         )
                                     })
-                                    .filter_map(|m| by_id(&control.participants, &m.author_id))
+                                    .filter_map(|m| by_id(&roster, &m.author_id))
                                     .find(can_implement)
-                                    .or_else(|| organizer_of(&control.participants))
+                                    .or_else(|| organizer_of(&roster))
                                     .map(|p| p.id);
                                 let Some(implementer) = implementer else {
                                     *job.landing.lock() = Some(state.clone());
@@ -1691,14 +1782,7 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
                     }
                 }
                 if !matches!(plan, TurnPlan::ResolveConflicts { .. }) {
-                    match settle_job(
-                        job,
-                        &revision,
-                        &control.participants,
-                        &reviews,
-                        &tasks,
-                        &transcript,
-                    ) {
+                    match settle_job(job, &revision, &roster, &reviews, &tasks, &transcript) {
                         Settle::Done if lands => {
                             // Finalize: land now (auto / confirmed) or wait for the human.
                             let project_lock = landing::lock(&project);
@@ -1833,16 +1917,14 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
             *job.phase.lock() = phase.to_string();
         }
 
-        let round_robin = control.participants[((turn - 1) as usize) % n].clone();
+        let round_robin = roster[((turn - 1) as usize) % n].clone();
         let participant = match &plan {
-            TurnPlan::Answer(q) => by_id(&control.participants, &q.sender),
-            TurnPlan::Return(t) => by_id(&control.participants, &t.sender),
-            TurnPlan::Delegated(t) => by_id(&control.participants, &t.recipient),
-            TurnPlan::Kickoff => organizer_of(&control.participants),
-            TurnPlan::Review { reviewer, .. } => by_id(&control.participants, reviewer),
-            TurnPlan::ResolveConflicts { implementer, .. } => {
-                by_id(&control.participants, implementer)
-            }
+            TurnPlan::Answer(q) => by_id(&roster, &q.sender),
+            TurnPlan::Return(t) => by_id(&roster, &t.sender),
+            TurnPlan::Delegated(t) => by_id(&roster, &t.recipient),
+            TurnPlan::Kickoff => organizer_of(&roster),
+            TurnPlan::Review { reviewer, .. } => by_id(&roster, reviewer),
+            TurnPlan::ResolveConflicts { implementer, .. } => by_id(&roster, implementer),
             TurnPlan::RoundRobin => None,
         }
         .unwrap_or(round_robin);
@@ -1863,13 +1945,14 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
         let target = control.target_turns.load(Ordering::SeqCst);
         let brief = bridge.as_ref().map(|_| ConnectorBrief {
             me: &participant,
-            team: &control.participants,
+            team: &roster,
+            max_agents: control.max_agents,
         });
-        let mandate = plan.mandate(&control.participants);
+        let mandate = plan.mandate(&roster);
         let prompt = build_room_prompt(
             &control.problem,
             &participant,
-            &control.participants,
+            &roster,
             &delta,
             turn,
             target,
@@ -1949,7 +2032,11 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
                 caller: &caller_t,
                 server: engine_runner::McpServerKind::Connector,
             });
+            // The folder as it is now, not as it was when the room opened:
+            // a refusal ends the turn like any other failure, with its reason.
+            let permit = crate::services::trust_service::launch_permit(Path::new(&project_t))?;
             let ctx = RunCtx {
+                permit: &permit,
                 cwd: &cwd,
                 model: &model,
                 tools,
@@ -2258,7 +2345,7 @@ async fn drive(app: AppHandle, id: String, control: Arc<RunControl>) {
         }
         DriveEnd::WaitingUser(q) => {
             if !control.driving.load(Ordering::SeqCst) {
-                let asker = by_id(&control.participants, &q.sender)
+                let asker = by_id(&control.roster(), &q.sender)
                     .map(|p| p.name)
                     .unwrap_or_else(|| q.sender.clone());
                 emit_status(
@@ -2395,6 +2482,173 @@ fn validate_job_config(
         }
     }
     Ok(())
+}
+
+/// The most participants a room may ever hold, whatever ceiling is asked for.
+pub const MAX_ROOM_AGENTS: u32 = 8;
+/// Roles the organizer may give an agent it adds. Never a second organizer.
+const SPAWN_ROLES: &[&str] = &["implementer", "reviewer", "planner", "consultant"];
+/// Longest display name of an agent the organizer names.
+const SPAWN_NAME_MAX: usize = 24;
+
+/// A display name from a model's words: letters, digits, space, `-` and `_`
+/// only, cut short. It is shown and stored, never run.
+fn spawn_name(raw: &str) -> String {
+    let kept: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .collect();
+    kept.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(SPAWN_NAME_MAX)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The participant `spawn_agent` would add, or why it may not. Pure: the
+/// rules live here so they are tested without a live room.
+///
+/// - only in a job, only the organizer, only up to the human's `max_agents`;
+/// - the role comes from a closed list;
+/// - engine and model are copied from a participant the human configured
+///   (`like`, default the organizer): a model never names a model or a binary;
+/// - the team must still pass `validate_job_config` (a reviewer is never the
+///   same identity as a producer).
+fn plan_spawn(
+    roster: &[Participant],
+    max_agents: u32,
+    job: Option<bool>,
+    caller: &str,
+    args: &serde_json::Value,
+) -> Result<Participant, String> {
+    let Some(review_required) = job else {
+        return Err("spawn_agent is only available in a job".into());
+    };
+    let Some(me) = roster.iter().find(|p| p.id == caller) else {
+        return Err("The AI does not participate in this job".into());
+    };
+    if !connector_roles(me).iter().any(|r| r == "organizer") {
+        return Err("Only the organizer may add an agent".into());
+    }
+    if max_agents == 0 {
+        return Err("This job has a fixed team: the user did not allow new agents. Delegate to an existing participant, or use ask_user if the work needs one more.".into());
+    }
+    if roster.len() >= max_agents as usize {
+        return Err(format!(
+            "Agent limit reached ({} of {max_agents}). Delegate to an existing participant, or use ask_user to tell the user why one more is needed.",
+            roster.len()
+        ));
+    }
+    if !args.is_object() {
+        return Err("Invalid arguments".into());
+    }
+    let text = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
+    let role = text("role").unwrap_or("");
+    if !SPAWN_ROLES.contains(&role) {
+        return Err(format!(
+            "Invalid role: use one of {}",
+            SPAWN_ROLES.join(", ")
+        ));
+    }
+    let model_of = match text("like") {
+        None | Some("") => me,
+        Some(id) => roster.iter().find(|p| p.id == id).ok_or_else(|| {
+            "Unknown participant in `like`: use an ID returned by list_participants".to_string()
+        })?,
+    };
+    let next = roster
+        .iter()
+        .filter_map(|p| p.id.strip_prefix('p')?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let wanted = spawn_name(text("name").unwrap_or(""));
+    let base = if wanted.is_empty() {
+        let mut c = role.chars();
+        c.next()
+            .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+            .unwrap_or_default()
+    } else {
+        wanted
+    };
+    let name = if roster.iter().any(|p| p.name.eq_ignore_ascii_case(&base)) {
+        format!("{base} {next}")
+    } else {
+        base
+    };
+    let agent = Participant {
+        id: format!("p{next}"),
+        name,
+        engine: model_of.engine,
+        model: model_of.model.clone(),
+        role: String::new(),
+        roles: vec![role.to_string()],
+    };
+    let mut grown = roster.to_vec();
+    grown.push(agent.clone());
+    validate_job_config(&grown, true, review_required).map_err(|e| e.to_string())?;
+    Ok(agent)
+}
+
+/// Emitted over `roundtable://roster` when the organizer adds an agent.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RosterChanged {
+    id: String,
+    participants: Vec<Participant>,
+}
+
+impl RoundtableService {
+    /// `spawn_agent`: the organizer of a live job adds one agent to its team,
+    /// inside the ceiling the human set when opening the room. Returns the
+    /// new participant and the team's size; the caller witnesses it.
+    pub fn spawn_agent(
+        &self,
+        app: &AppHandle,
+        project: &str,
+        id: &str,
+        caller: &str,
+        args: &serde_json::Value,
+    ) -> Result<(Participant, usize, u32), String> {
+        let control = self
+            .runs
+            .lock()
+            .get(id)
+            .cloned()
+            .filter(|c| c.repo.display().to_string() == project)
+            .ok_or_else(|| "Unknown job".to_string())?;
+        let job = control.job.as_ref().map(|j| j.review_required);
+        // One lock for check and insert: two calls cannot both take the last seat.
+        let (agent, size, roster) = {
+            let mut team = control.participants.lock();
+            let agent = plan_spawn(&team, control.max_agents, job, caller, args)?;
+            team.push(agent.clone());
+            (agent, team.len(), team.clone())
+        };
+        let state = app.state::<AppState>();
+        if let Err(e) = state
+            .connector
+            .register_team(project, team_for(id, &roster))
+        {
+            // The connector would refuse a delegation to an id it does not
+            // know: take the agent back rather than leave it half-added.
+            control.participants.lock().retain(|p| p.id != agent.id);
+            return Err(format!("Connector unavailable: {e}"));
+        }
+        autosave(&control, id);
+        let _ = app.emit(
+            "roundtable://roster",
+            RosterChanged {
+                id: id.to_string(),
+                participants: roster,
+            },
+        );
+        emit_jobs_changed(app, project);
+        Ok((agent, size, control.max_agents))
+    }
 }
 
 /// Permissions for one turn (port of the `readonly` rule): a working room's
@@ -2654,6 +2908,8 @@ impl TurnPlan {
 struct ConnectorBrief<'a> {
     me: &'a Participant,
     team: &'a [Participant],
+    /// The human's ceiling on the team's size; 0 = the team is fixed.
+    max_agents: u32,
 }
 
 impl ConnectorBrief<'_> {
@@ -2674,12 +2930,23 @@ impl ConnectorBrief<'_> {
         } else {
             ""
         };
+        let spawn = if self.max_agents as usize > self.team.len()
+            && connector_roles(self.me).iter().any(|r| r == "organizer")
+        {
+            format!(
+                "\n- The user lets this job grow to {max} participants (now {now}). When the work needs a role nobody holds, or a second pair of hands, call `spawn_agent` (role = implementer | reviewer | planner | consultant, optional name, optional `like` = the id of a participant whose engine and model to copy), then delegate to the id it returns. Add only what the work needs.",
+                max = self.max_agents,
+                now = self.team.len(),
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"
 Connector (MCP server `agent_console`, tools `list_participants`, `delegate_task`, `task_status`, `ask_user`, `submit_review`):
 - Your participant id is `{me}`; your roles: {my_roles}. Team: {team}.
 - Work in a role you do not hold goes to a member who holds it: call `delegate_task` (recipient = that id, instructions, a stable request_key) and END your turn — the result comes back to you in a later turn. Reuse a request_key only to repeat an identical request.
-- When you need the human to decide, call `ask_user` (question, optional `options` list) and end the turn; the room waits for their answer.{reviewer}
+- When you need the human to decide, call `ask_user` (question, optional `options` list) and end the turn; the room waits for their answer.{reviewer}{spawn}
 "#,
             me = self.me.id,
         )
@@ -2746,7 +3013,7 @@ impl RoundtableService {
         let (repo, participants, allow_edits, job, max_turns, token_budget) = match live {
             Some(c) => (
                 c.repo.clone(),
-                c.participants.clone(),
+                c.roster(),
                 c.allow_edits,
                 c.job
                     .as_ref()
@@ -2813,6 +3080,9 @@ impl RoundtableService {
             max_corrections,
             origin_room_id: Some(source_id.to_string()),
             closure,
+            // A follow-up keeps the team its parent ended with and may not
+            // grow it: the ceiling was the human's word for that room only.
+            max_agents: 0,
         };
         let new_id = self.start(app.clone(), repo, config)?;
         app.state::<AppState>()
@@ -2852,7 +3122,20 @@ fn set_job_status(
         *current_reason = reason;
     }
     autosave(control, id);
-    emit_jobs_changed(app, &control.repo.display().to_string());
+    let project = control.repo.display().to_string();
+    // The job reached its approved end by itself: the console's own
+    // observation. An end the human chose is witnessed where they chose it.
+    if status == JobStatus::Completed {
+        let _ = app.state::<AppState>().testigo.on_room(
+            &project,
+            now_ms() as i64,
+            id,
+            "room_closed",
+            "console",
+            serde_json::json!({ "roomId": id, "how": "completed" }),
+        );
+    }
+    emit_jobs_changed(app, &project);
 }
 
 // ---------------------------------------------------------------------------
@@ -3426,11 +3709,97 @@ pub(crate) fn is_safe_model(model: &str) -> bool {
 
 // ----- Working-room worktrees (collaborative: one shared, isolated checkout) -----
 
-/// Where a working room's isolated checkout lives. The commits land on the
-/// `room/<id>` branch (in the repo's object store), so the work survives even if
-/// this temp dir is cleared.
+/// Where working-room checkouts lived up to v0.98: the OS temp dir, which a
+/// reboot (or a tmp cleaner) empties under a room that is still open.
+fn legacy_rooms_root() -> PathBuf {
+    std::env::temp_dir().join("agent-console-rooms")
+}
+
+/// Where working-room checkouts live: next to the rest of the app's state,
+/// which nothing but the app clears. Falls back to the temp dir only when the
+/// platform reports no data dir.
+fn rooms_root() -> PathBuf {
+    match dirs::data_local_dir() {
+        Some(d) => d.join("agent-console").join("rooms-wt"),
+        None => legacy_rooms_root(),
+    }
+}
+
+/// The room id as one safe path component. Ids are minted by the console
+/// (`r-<millis>-<hex>`), but a reopened room's id is read back from disk.
+fn room_dir_name(id: &str) -> String {
+    let slug = crate::services::fs_names::sanitize_slug(id);
+    if slug.is_empty() {
+        "room".to_string()
+    } else {
+        slug
+    }
+}
+
+fn room_worktree_path_in(root: &Path, id: &str) -> PathBuf {
+    root.join(room_dir_name(id))
+}
+
+/// Where a working room's isolated checkout lives. Every turn is committed on
+/// `room/<id>`, so the commits survive without it; what the checkout holds is
+/// whatever the turn in progress has not committed yet.
 fn room_worktree_path(id: &str) -> PathBuf {
-    std::env::temp_dir().join("agent-console-rooms").join(id)
+    room_worktree_path_in(&rooms_root(), id)
+}
+
+/// Create the folder that holds the checkouts, readable by the user only: a
+/// checkout is a full copy of the repo's working tree.
+fn ensure_rooms_root(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+}
+
+fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+    proc::command("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn git_line(cwd: &Path, args: &[&str]) -> Option<String> {
+    let out = proc::command("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The repo's shared `.git` dir as seen from `cwd`, canonical. Equal for a
+/// repo and for every worktree that belongs to it.
+fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
+    let raw = PathBuf::from(git_line(cwd, &["rev-parse", "--git-common-dir"])?);
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    fs::canonicalize(abs).ok()
+}
+
+/// True when `wt` is a working checkout of `repo` sitting on `branch`.
+fn is_live_worktree(repo: &Path, wt: &Path, branch: &str) -> bool {
+    if !wt.join(".git").exists() {
+        return false;
+    }
+    let same_repo = match (git_common_dir(repo), git_common_dir(wt)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    same_repo && git_line(wt, &["rev-parse", "--abbrev-ref", "HEAD"]).as_deref() == Some(branch)
 }
 
 /// Create the working room's worktree on a fresh `room/<id>` branch off HEAD.
@@ -3441,7 +3810,20 @@ fn room_worktree_path(id: &str) -> PathBuf {
 /// worktree registrations. Rooms accumulated branches forever before this
 /// (the W3 gap): 50-room retention evicted the record but kept the branch.
 pub(crate) fn gc_room_branch(repo: &Path, room_id: &str) {
+    gc_room_branch_at(repo, room_id, &room_worktree_path(room_id));
+}
+
+fn gc_room_branch_at(repo: &Path, room_id: &str, wt: &Path) {
     let branch = format!("room/{room_id}");
+    // The checkout goes first (a branch checked out somewhere cannot be
+    // deleted) and WITHOUT `--force`: git refuses when it holds changes no
+    // turn committed, and then it stays on disk with its branch.
+    if wt.exists() {
+        let _ = proc::command("git")
+            .args(["worktree", "remove", &wt.to_string_lossy()])
+            .current_dir(repo)
+            .output();
+    }
     let _ = proc::command("git")
         .args(["branch", "-d", &branch])
         .current_dir(repo)
@@ -3454,7 +3836,7 @@ pub(crate) fn gc_room_branch(repo: &Path, room_id: &str) {
 
 fn add_room_worktree(repo: &Path, path: &Path, branch: &str) -> AppResult<()> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        ensure_rooms_root(parent);
     }
     let out = proc::command("git")
         .args([
@@ -3483,7 +3865,7 @@ fn add_room_worktree(repo: &Path, path: &Path, branch: &str) -> AppResult<()> {
 /// commits already live in the repo.
 fn add_existing_worktree(repo: &Path, path: &Path, branch: &str) -> AppResult<()> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        ensure_rooms_root(parent);
     }
     let out = proc::command("git")
         .args(["worktree", "add", &path.to_string_lossy(), branch])
@@ -3511,35 +3893,120 @@ fn reattach_room_worktree(
     id: &str,
     allow_edits: bool,
 ) -> (PathBuf, Option<PathBuf>, Option<String>, ToolPolicy) {
+    reattach_room_worktree_at(
+        repo,
+        id,
+        allow_edits,
+        &room_worktree_path(id),
+        &room_worktree_path_in(&legacy_rooms_root(), id),
+    )
+}
+
+/// `wt` is where the checkout belongs; `legacy` is where a build up to v0.98
+/// would have left it (the temp dir).
+fn reattach_room_worktree_at(
+    repo: &Path,
+    id: &str,
+    allow_edits: bool,
+    wt: &Path,
+    legacy: &Path,
+) -> (PathBuf, Option<PathBuf>, Option<String>, ToolPolicy) {
     let readonly = (repo.to_path_buf(), None, None, ToolPolicy::ReadOnly);
     let branch = format!("room/{id}");
     if !allow_edits || !branch_exists(repo, &branch) {
         return readonly;
     }
-    let wt = room_worktree_path(id);
-    // A prior session's temp checkout is usually gone after a reboot, but its
-    // `.git/worktrees` registration can linger and would make `worktree add`
-    // refuse. Prune it; then clear any leftover dir (safe — it's our own temp
-    // namespace under `agent-console-rooms/`).
+    let live = |path: &Path| {
+        (
+            path.to_path_buf(),
+            Some(path.to_path_buf()),
+            Some(branch.clone()),
+            ToolPolicy::AcceptEdits,
+        )
+    };
+    // A checkout left in the temp dir by an older build and still intact:
+    // move it, with whatever it holds, instead of checking out a fresh one.
+    if legacy != wt && !wt.exists() && is_live_worktree(repo, legacy, &branch) {
+        if let Some(parent) = wt.parent() {
+            ensure_rooms_root(parent);
+        }
+        let _ = proc::command("git")
+            .args([
+                "worktree",
+                "move",
+                &legacy.to_string_lossy(),
+                &wt.to_string_lossy(),
+            ])
+            .current_dir(repo)
+            .output();
+    }
+    // The checkout survived the last session (the app was closed or crashed
+    // with the room open): keep it. A turn cut short left edits no commit
+    // holds yet, and the next turn's checkpoint picks them up. A merge that
+    // was left half done is backed out — it is repeatable, the edits are not.
+    if is_live_worktree(repo, wt, &branch) {
+        if git_ok(wt, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
+            let _ = git_ok(wt, &["merge", "--abort"]);
+        }
+        return live(wt);
+    }
+    // No usable checkout. A registration whose folder is gone would make
+    // `worktree add` refuse, so prune; then clear a leftover that is not a
+    // checkout of this branch (our own namespace) and mount a fresh one.
     let _ = proc::command("git")
         .args(["worktree", "prune"])
         .current_dir(repo)
         .output();
     if wt.exists() {
-        let _ = proc::command("git")
-            .args(["worktree", "remove", "--force", &wt.to_string_lossy()])
-            .current_dir(repo)
-            .output();
-        let _ = fs::remove_dir_all(&wt);
+        // A checkout that left the room branch (an agent switched branch or
+        // detached HEAD) can hold what no commit on `room/<id>` has: edits of
+        // a turn cut short, or commits only its HEAD reaches. Those are not
+        // repeatable, so the folder stays and the room reopens read-only.
+        if wt.join(".git").exists() {
+            if strayed_checkout_holds_work(wt) {
+                return readonly;
+            }
+            // Clean and nothing only it reaches: git removes it (no
+            // `--force`; if git still refuses, the folder is kept).
+            let removed = proc::command("git")
+                .args(["worktree", "remove", &wt.to_string_lossy()])
+                .current_dir(repo)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !removed && wt.exists() {
+                return readonly;
+            }
+        } else {
+            // Not a checkout at all: a leftover in our own namespace.
+            let _ = fs::remove_dir_all(wt);
+        }
     }
-    match add_existing_worktree(repo, &wt, &branch) {
-        Ok(()) => (wt.clone(), Some(wt), Some(branch), ToolPolicy::AcceptEdits),
+    match add_existing_worktree(repo, wt, &branch) {
+        Ok(()) => live(wt),
         Err(_) => readonly,
     }
 }
 
+/// Would removing this checkout, which is not on its room branch, lose
+/// anything? Yes when it has uncommitted work (an unreadable status counts),
+/// or when HEAD is detached on a commit no branch holds.
+fn strayed_checkout_holds_work(wt: &Path) -> bool {
+    if crate::services::worktree_service::has_uncommitted_work(wt) {
+        return true;
+    }
+    // On a branch: the branch keeps its commits when the checkout goes.
+    if git_ok(wt, &["symbolic-ref", "--quiet", "HEAD"]) {
+        return false;
+    }
+    match git_line(wt, &["branch", "--contains", "HEAD", "--format=%(refname)"]) {
+        // The detached HEAD lists itself, not as a ref.
+        Some(holders) => !holders.lines().any(|l| l.trim().starts_with("refs/")),
+        None => true,
+    }
+}
+
 /// Tear down a working room's checkout. Keeps the `room/<id>` branch (and its
-/// commits) — only the temp checkout is removed.
+/// commits) — only the checkout is removed.
 fn remove_room_worktree(repo: &Path, path: &Path) {
     let _ = proc::command("git")
         .args(["worktree", "remove", "--force", &path.to_string_lossy()])
@@ -3901,6 +4368,12 @@ mod tests {
 
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A checkout path under the temp dir: these tests must never write into
+    /// the real data dir of whoever runs them.
+    fn scratch_wt(id: &str) -> PathBuf {
+        room_worktree_path_in(&std::env::temp_dir().join("agent-console-rooms-t"), id)
+    }
 
     /// Branch GC is deliberately conservative: merged room branches go, a
     /// branch with unreviewed commits survives (`-d`, never `-D`), and a
@@ -4268,6 +4741,149 @@ mod tests {
     }
 
     #[test]
+    fn started_payload_names_the_team_and_limits_and_hides_secrets() {
+        let config: RoundtableConfig = serde_json::from_value(serde_json::json!({
+            "problem": "ship it with ghp_0123456789abcdefghijklmnopqrstuvwxyz0123",
+            "participants": [
+                { "id": "p1", "name": "Opus", "engine": "claude", "model": "opus", "roles": ["organizer"] },
+                { "id": "p2", "name": "Codex", "engine": "codex", "model": "medium", "roles": ["implementer"] },
+            ],
+            "maxTurns": 12,
+            "tokenBudget": 500000,
+            "mode": "branch",
+            "jobMode": true,
+        }))
+        .unwrap();
+        let p = started_payload("room-1", &config);
+        assert_eq!(p["roomId"], "room-1");
+        assert_eq!(p["mode"], "branch");
+        assert_eq!(p["jobMode"], true);
+        assert_eq!(p["maxTurns"], 12);
+        assert_eq!(p["tokenBudget"], 500000);
+        assert_eq!(p["maxAgents"], 0);
+        assert_eq!(p["participants"][1]["engine"], "codex");
+        assert_eq!(p["participants"][0]["roles"][0], "organizer");
+        assert!(!p["problem"].as_str().unwrap().contains("ghp_0123456789"));
+    }
+
+    #[test]
+    fn spawn_is_the_organizers_inside_the_humans_ceiling() {
+        let org = with_roles("p1", &["organizer"]);
+        let mut imp = with_roles("p2", &["implementer"]);
+        imp.engine = Engine::Codex;
+        imp.model = "medium".into();
+        let team = vec![org, imp];
+        let ask = |role: &str| serde_json::json!({ "role": role });
+
+        // Not a job, a fixed team, a full team: refused, each with its reason.
+        assert!(plan_spawn(&team, 4, None, "p1", &ask("planner"))
+            .unwrap_err()
+            .contains("only available in a job"));
+        assert!(plan_spawn(&team, 0, Some(false), "p1", &ask("planner"))
+            .unwrap_err()
+            .contains("fixed team"));
+        assert!(plan_spawn(&team, 2, Some(false), "p1", &ask("planner"))
+            .unwrap_err()
+            .contains("Agent limit reached (2 of 2)"));
+        // Only the organizer, and only a member.
+        assert!(plan_spawn(&team, 4, Some(false), "p2", &ask("planner"))
+            .unwrap_err()
+            .contains("Only the organizer"));
+        assert!(plan_spawn(&team, 4, Some(false), "p9", &ask("planner")).is_err());
+        // The role is from the closed list: never a second organizer.
+        assert!(plan_spawn(&team, 4, Some(false), "p1", &ask("organizer"))
+            .unwrap_err()
+            .contains("Invalid role"));
+        assert!(plan_spawn(&team, 4, Some(false), "p1", &serde_json::json!({})).is_err());
+
+        // Default: the organizer's own engine and model, the next id, a name
+        // from the role.
+        let a = plan_spawn(&team, 4, Some(false), "p1", &ask("planner")).unwrap();
+        assert_eq!((a.id.as_str(), a.name.as_str()), ("p3", "Planner"));
+        assert_eq!((a.engine, a.model.as_str()), (Engine::Claude, "opus"));
+        assert_eq!(a.roles, vec!["planner".to_string()]);
+
+        // `like` copies another participant's engine and model; an unknown
+        // id is refused. A model string in the arguments is never read.
+        let b = plan_spawn(
+            &team,
+            4,
+            Some(false),
+            "p1",
+            &serde_json::json!({ "role": "implementer", "like": "p2", "model": "x; rm -rf /" }),
+        )
+        .unwrap();
+        assert_eq!((b.engine, b.model.as_str()), (Engine::Codex, "medium"));
+        assert!(plan_spawn(
+            &team,
+            4,
+            Some(false),
+            "p1",
+            &serde_json::json!({ "role": "planner", "like": "p7" })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_spawned_reviewer_is_never_the_producers_identity() {
+        let org = with_roles("p1", &["organizer"]);
+        let mut imp = with_roles("p2", &["implementer"]);
+        imp.engine = Engine::Codex;
+        imp.model = "medium".into();
+        let team = vec![org, imp];
+        // Reviewed job: a reviewer like the implementer would review its own
+        // work; one like the organizer (another engine) may.
+        let same = serde_json::json!({ "role": "reviewer", "like": "p2" });
+        assert!(plan_spawn(&team, 4, Some(true), "p1", &same)
+            .unwrap_err()
+            .contains("would review its own work"));
+        let other = serde_json::json!({ "role": "reviewer", "like": "p1" });
+        assert!(plan_spawn(&team, 4, Some(true), "p1", &other).is_ok());
+    }
+
+    #[test]
+    fn a_spawned_name_is_plain_short_and_unique() {
+        assert_eq!(spawn_name("  Test  writer "), "Test writer");
+        assert_eq!(spawn_name("<img src=x>`rm`"), "img srcxrm");
+        assert_eq!(spawn_name(&"a".repeat(80)).chars().count(), SPAWN_NAME_MAX);
+        let mut org = with_roles("p1", &["organizer"]);
+        org.name = "Planner".into();
+        let team = vec![org, with_roles("p2", &["implementer"])];
+        let a = plan_spawn(
+            &team,
+            4,
+            Some(false),
+            "p1",
+            &serde_json::json!({ "role": "planner", "name": "planner" }),
+        )
+        .unwrap();
+        assert_eq!(a.name, "planner 3");
+    }
+
+    #[test]
+    fn only_an_organizer_with_room_left_is_told_about_spawn_agent() {
+        let org = with_roles("p1", &["organizer"]);
+        let imp = with_roles("p2", &["implementer"]);
+        let all = vec![org.clone(), imp.clone()];
+        let line = |me: &Participant, max_agents: u32| {
+            ConnectorBrief {
+                me,
+                team: &all,
+                max_agents,
+            }
+            .render()
+            .contains("`spawn_agent`")
+        };
+        assert!(line(&org, 4));
+        assert!(
+            !line(&org, 2),
+            "a full team is not offered a tool it cannot use"
+        );
+        assert!(!line(&org, 0));
+        assert!(!line(&imp, 4));
+    }
+
+    #[test]
     fn job_config_needs_one_organizer_and_a_reviewer_when_reviewed() {
         let org = with_roles("p1", &["organizer"]);
         let imp = with_roles("p2", &["implementer"]);
@@ -4474,6 +5090,7 @@ mod tests {
         let brief = ConnectorBrief {
             me: &me,
             team: &all,
+            max_agents: 0,
         };
         let plan = TurnPlan::Delegated(task("t1", "p2", "p1", TaskStage::Executing));
         let prompt = build_room_prompt(
@@ -4549,6 +5166,7 @@ mod tests {
             job: None,
             origin_room_id: None,
             base_branch: None,
+            max_agents: 0,
         }
     }
 
@@ -4608,6 +5226,17 @@ mod tests {
             w.allow_edits,
             "a working room round-trips as allow_edits=true"
         );
+        // A room that is loaded as a run is not deleted, and retention leaves
+        // its checkout alone: the next turn runs there.
+        store.mark_live("w");
+        let refused = store.delete_room("/proj/one", "w").unwrap_err();
+        assert!(matches!(refused, AppError::InvalidArgument(_)), "{refused}");
+        assert!(store.get("/proj/one", "w").unwrap().is_some());
+        assert_eq!(
+            store.without_live(vec!["w".into(), "old".into()]),
+            vec!["old".to_string()]
+        );
+        store.mark_gone("w");
         store.delete_room("/proj/one", "w").unwrap();
         // Summary derives its fields from the room.
         let sum = store.summaries("/proj/one").unwrap();
@@ -4779,7 +5408,7 @@ mod tests {
         };
 
         // Create the working-room worktree on a fresh branch off HEAD.
-        let wt = room_worktree_path(&format!("wt-{nanos}"));
+        let wt = scratch_wt(&format!("wt-{nanos}"));
         add_room_worktree(&repo, &wt, "room/wt-test").unwrap();
         assert!(wt.join("seed.txt").exists(), "worktree checks out HEAD");
         assert_eq!(count("room/wt-test"), 1);
@@ -4833,7 +5462,7 @@ mod tests {
 
         let id = format!("reattach-{nanos}");
         let branch = format!("room/{id}");
-        let wt = room_worktree_path(&id);
+        let wt = scratch_wt(&id);
         // Stand up a working room, make a committed edit, then end the session
         // (checkout removed; branch + commit survive) — exactly a reopened room.
         add_room_worktree(&repo, &wt, &branch).unwrap();
@@ -4843,7 +5472,11 @@ mod tests {
         assert!(!wt.exists(), "session ended: no live checkout");
 
         // Reattach: the reopened working room gets its worktree back.
-        let (workspace, worktree, branch_out, tools) = reattach_room_worktree(&repo, &id, true);
+        let legacy = scratch_wt(&format!("legacy-{nanos}"));
+        let reattach = |id: &str, edits: bool, wt: &Path| {
+            reattach_room_worktree_at(&repo, id, edits, wt, &legacy)
+        };
+        let (workspace, worktree, branch_out, tools) = reattach(&id, true, &wt);
         assert_eq!(
             worktree.as_deref(),
             Some(wt.as_path()),
@@ -4861,14 +5494,76 @@ mod tests {
         );
 
         // A conversation room (allow_edits=false) stays read-only, untouched.
-        let (_, ro_wt, ro_branch, ro_tools) = reattach_room_worktree(&repo, &id, false);
+        let (_, ro_wt, ro_branch, ro_tools) = reattach(&id, false, &wt);
         assert!(ro_wt.is_none() && ro_branch.is_none());
         assert!(matches!(ro_tools, ToolPolicy::ReadOnly));
         // A working room whose branch is gone → no reattach, read-only fallback.
-        let (_, gone_wt, _, gone_tools) =
-            reattach_room_worktree(&repo, &format!("no-such-{nanos}"), true);
+        let gone = format!("no-such-{nanos}");
+        let (_, gone_wt, _, gone_tools) = reattach(&gone, true, &scratch_wt(&gone));
         assert!(gone_wt.is_none(), "no branch → read-only");
         assert!(matches!(gone_tools, ToolPolicy::ReadOnly));
+
+        // The app closed (or crashed) with the room open: the checkout is
+        // still there, holding an edit no turn committed. Reopening keeps it.
+        fs::write(wt.join("half.txt"), "a turn cut short").unwrap();
+        let (_, kept, _, _) = reattach(&id, true, &wt);
+        assert_eq!(kept.as_deref(), Some(wt.as_path()));
+        assert_eq!(
+            fs::read_to_string(wt.join("half.txt")).unwrap(),
+            "a turn cut short",
+            "an uncommitted edit survives a reopen"
+        );
+
+        // An agent left the room branch (a new branch, then a detached
+        // HEAD) with work no commit on `room/<id>` holds. Reopening must not
+        // clear the folder to mount a fresh checkout: it stays, read-only.
+        git(&["checkout", "-q", "-b", &format!("strayed-{nanos}")], &wt);
+        let (_, strayed, _, strayed_tools) = reattach(&id, true, &wt);
+        assert!(strayed.is_none(), "off its branch: not remounted");
+        assert!(matches!(strayed_tools, ToolPolicy::ReadOnly));
+        assert_eq!(
+            fs::read_to_string(wt.join("half.txt")).unwrap(),
+            "a turn cut short",
+            "the uncommitted edit of a strayed checkout survives a reopen"
+        );
+        git(&["checkout", "-q", "--detach"], &wt);
+        let (_, detached, _, _) = reattach(&id, true, &wt);
+        assert!(detached.is_none());
+        assert!(wt.join("half.txt").exists(), "detached and dirty: kept");
+        // Back on the room branch it is a live checkout again.
+        git(&["checkout", "-q", &branch], &wt);
+        let (_, back, _, _) = reattach(&id, true, &wt);
+        assert_eq!(back.as_deref(), Some(wt.as_path()));
+
+        // Deleting the room does not take that edit with it either: the
+        // checkout is only removed once it is clean.
+        gc_room_branch_at(&repo, &id, &wt);
+        assert!(wt.join("half.txt").exists(), "a dirty checkout is kept");
+        assert!(branch_exists(&repo, &branch), "and so is its branch");
+        commit_worktree(&wt, "the rest of the turn");
+        git(&["merge", "-q", &branch], &repo);
+        gc_room_branch_at(&repo, &id, &wt);
+        assert!(!wt.exists(), "a clean checkout goes");
+        assert!(!branch_exists(&repo, &branch), "with its merged branch");
+
+        // A room left open by a build up to v0.98 has its checkout in the
+        // temp dir. Reopening moves it to the data dir, uncommitted edit and
+        // all, instead of mounting a fresh one.
+        let old_id = format!("old-{nanos}");
+        let old_branch = format!("room/{old_id}");
+        let old_home = scratch_wt(&format!("tmp-{nanos}"));
+        let new_home = scratch_wt(&format!("data-{nanos}"));
+        add_room_worktree(&repo, &old_home, &old_branch).unwrap();
+        fs::write(old_home.join("wip.txt"), "not committed").unwrap();
+        let (_, moved, _, _) =
+            reattach_room_worktree_at(&repo, &old_id, true, &new_home, &old_home);
+        assert_eq!(moved.as_deref(), Some(new_home.as_path()));
+        assert!(!old_home.exists(), "nothing left in the temp dir");
+        assert_eq!(
+            fs::read_to_string(new_home.join("wip.txt")).unwrap(),
+            "not committed"
+        );
+        remove_room_worktree(&repo, &new_home);
 
         remove_room_worktree(&repo, &wt);
         let _ = fs::remove_dir_all(&repo);
@@ -4946,7 +5641,7 @@ mod tests {
 
         // The room's live worktree on a fresh branch, pushed to the remote.
         let branch = "room/sync-test";
-        let wt = room_worktree_path(&format!("sync-{nanos}"));
+        let wt = scratch_wt(&format!("sync-{nanos}"));
         add_room_worktree(&repo, &wt, branch).unwrap();
         git(&["push", "-q", "-u", "origin", branch], &repo);
 
@@ -5051,7 +5746,7 @@ mod tests {
 
         // The room's live worktree on a fresh branch.
         let branch = "room/share-test";
-        let wt = room_worktree_path(&format!("share-{nanos}"));
+        let wt = scratch_wt(&format!("share-{nanos}"));
         add_room_worktree(&repo, &wt, branch).unwrap();
 
         // Share pushes the branch to the remote.
@@ -5143,7 +5838,7 @@ mod tests {
         let plain = std::env::temp_dir().join(format!("ac-norepo-test-{nanos}"));
         fs::create_dir_all(&plain).unwrap();
 
-        let wt = room_worktree_path(&format!("norepo-{nanos}"));
+        let wt = scratch_wt(&format!("norepo-{nanos}"));
         let res = add_room_worktree(&plain, &wt, "room/norepo-test");
         assert!(
             res.is_err(),

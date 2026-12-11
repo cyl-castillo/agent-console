@@ -31,6 +31,7 @@ export const DESTINATIONS: DestinationDef[] = [
     icon: Briefcase,
     sections: [
       { label: "Agents", tabs: ["jobs", "roundtable", "schedule", "watch"] },
+      { label: "Code", tabs: ["worktrees"] },
       { label: "Queue", tabs: ["jira", "agenda", "teams"] },
       { label: "Notes", tabs: ["notes"] },
       { label: "Help", tabs: ["assistant"] },
@@ -77,6 +78,7 @@ export const TAB_LABELS: Record<WorkbenchTab, string> = {
   feedback: "Feedback",
   watch: "Watch",
   assistant: "Assistant",
+  worktrees: "Worktrees",
 };
 
 export function destinationForTab(tab: WorkbenchTab): Destination {

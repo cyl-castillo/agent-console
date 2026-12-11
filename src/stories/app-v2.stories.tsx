@@ -7,12 +7,18 @@ import {
   approvalEdit,
   approvalFetch,
   approvalHigh,
+  approvalPlan,
   pendingApproval,
   ROOT,
   prOpenRed,
   gitStatus,
   defaultFixtures,
   NOW,
+  sessions,
+  proofEvents,
+  prOverview,
+  teamDemo,
+  teamClosedDemo,
 } from "../dev/fixtures/defaults";
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
@@ -28,11 +34,12 @@ import { useSessionStore } from "../stores/sessionStore";
 import { useShellStore } from "../stores/shellStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
 import { useToastStore } from "../stores/toastStore";
-import { useUIStore } from "../stores/uiStore";
+import { useUIStore, type CenterTab } from "../stores/uiStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
-import { useModulesStore } from "../stores/modulesStore";
+import { defaultDisabled, useModulesStore } from "../stores/modulesStore";
 import { useWatchStore } from "../stores/watchStore";
 import { useAssistantStore } from "../stores/assistantStore";
+import { useRoundtableStore } from "../stores/roundtableStore";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../lib/workbenchTabs";
 import { destinationForTab } from "../app/v2/destinations";
 import type { Destination } from "../app/v2/destinations";
@@ -47,8 +54,11 @@ interface Opts {
   /// Let the shell land on its own (F4): no explicit goTo in play.
   landing?: boolean;
   tab?: WorkbenchTab;
-  centerTab?: "terminal" | "changes" | "preview";
+  centerTab?: CenterTab;
   liveTerminal?: boolean;
+  /// A new install (core profile). Every other story is an install that was
+  /// already in use: nothing switched off except the experimental modules.
+  newInstall?: boolean;
   after?: () => Promise<void> | void;
 }
 
@@ -64,6 +74,8 @@ function scenario(opts: Opts = {}): StoryObj {
         useApprovalStore.setState({ queue: [] });
         usePaletteStore.getState().close();
         useToastStore.setState({ toasts: [] });
+        const profile = opts.newInstall ? "core" : "full";
+        useModulesStore.setState({ profile, disabled: defaultDisabled(profile) });
         if (opts.tab) localStorage.setItem(`agent-console:workbench-tab:${ROOT}`, opts.tab);
         await useSessionStore.getState().openProject(ROOT);
         return {};
@@ -91,6 +103,18 @@ export default meta;
 export const Inbox = scenario({
   fixtures: { approvals_pending: [pendingApproval] },
   after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
+});
+/// U4a: a plan the agent presented, waiting for the human.
+export const InboxPlan = scenario({
+  fixtures: { approvals_pending: [approvalPlan] },
+  after: () => useApprovalStore.setState({ queue: [approvalPlan] }),
+});
+/// A plan that arrives while the human is elsewhere: the fallback modal
+/// shows the same plan card, never the tool-call buttons.
+export const ProofPlanModal = scenario({
+  destination: "proof",
+  fixtures: { approvals_pending: [approvalPlan] },
+  after: () => useApprovalStore.setState({ queue: [approvalPlan] }),
 });
 export const InboxDecisions = scenario({
   fixtures: { approvals_pending: [pendingApproval, approvalHigh, approvalEdit, approvalFetch] },
@@ -214,6 +238,15 @@ export const SessionsApprovalInline = scenario({
   fixtures: { approvals_pending: [pendingApproval] },
   after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
 });
+/// U4b: the session's subagents and background commands, read-only.
+export const SessionsAgentTasks = scenario({
+  destination: "sessions",
+  centerTab: "agentTasks",
+  // The demo session's agent process is alive: its open tasks are running.
+  fixtures: {
+    term_agent_sessions: [{ termKey: "sess-auth", sessionId: sessions[0].agentSessionId }],
+  },
+});
 export const SessionsBooting = scenario({
   destination: "sessions",
   // A fresh shell, no CLI banner yet: the launch was typed and nothing came
@@ -267,6 +300,83 @@ export const SessionsNoTurns = scenario({
   fixtures: { testigo_list: [] },
 });
 export const SessionsChanges = scenario({ destination: "sessions", centerTab: "changes" });
+/// U6b: two sessions, two branches, two pull requests — each row its own.
+export const SessionsTwoPrs = scenario({
+  destination: "sessions",
+  fixtures: {
+    pr_checkouts: {
+      gh: "ok",
+      checkouts: [
+        { path: ROOT, branch: "main" },
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          pr: {
+            number: 52,
+            url: "https://github.com/demo/demo-playground/pull/52",
+            title: "Retry path regression",
+            isDraft: false,
+            headSha: "c".repeat(40),
+            ci: "green",
+          },
+        },
+      ],
+    },
+  },
+});
+/// U6b: the worktree session's pull request was merged — putting it away
+/// is offered on its bar.
+export const SessionsPrMerged = scenario({
+  destination: "sessions",
+  fixtures: {
+    pr_checkouts: {
+      gh: "ok",
+      checkouts: [
+        { path: ROOT, branch: "main" },
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          merged: {
+            number: 52,
+            url: "https://github.com/demo/demo-playground/pull/52",
+            title: "Retry path regression",
+            mergedAt: "2026-12-04T02:24:10Z",
+            headSha: "5e1f9d2c".repeat(5),
+          },
+        },
+      ],
+    },
+  },
+  after: async () => {
+    useTerminalsStore.getState().setActive("sess-retry");
+    await sleep(200);
+  },
+});
+/// U6a: a pushed branch with no pull request yet — it can be created here.
+export const SessionsChangesNoPr = scenario({
+  destination: "sessions",
+  centerTab: "changes",
+  fixtures: { pr_status: { ...prOverview("pending", []), pr: undefined, gh: "no_pr" } },
+});
+/// U6a: the checked-out branch is the one that already has a pull request.
+export const SessionsChangesWithPr = scenario({
+  destination: "sessions",
+  centerTab: "changes",
+  fixtures: { pr_status: { ...prOverview("pending", []), branch: gitStatus.branch } },
+});
+/// U5b: the ledger holds both snapshots of each finished turn, so the diff
+/// can be scoped to the last one.
+export const SessionsChangesLastTurn = scenario({
+  destination: "sessions",
+  centerTab: "changes",
+  fixtures: {
+    testigo_list: proofEvents.map((e) =>
+      e.kind === "turn_end"
+        ? { ...e, payload: { ...e.payload, preSha: "a1".repeat(20), postSha: "b2".repeat(20) } }
+        : e,
+    ),
+  },
+});
 /// Two hundred turns in one live session: the thread at the scale a long day
 /// reaches (CHAT-2026-10 F6 gate: virtualised, no long tasks at rest).
 export const SessionsLongThread = scenario({
@@ -292,6 +402,55 @@ export const SessionsMany = scenario({
 });
 export const WorkJobs = scenario({ destination: "work", tab: "jobs" });
 export const WorkRoom = scenario({ destination: "work", tab: "roundtable" });
+/// A running job shown as a team: one card per agent with its state — who
+/// is working, who waits in the queue and who is waiting for the human.
+export const WorkRoomTeam = scenario({
+  destination: "work",
+  tab: "roundtable",
+  fixtures: { roundtable_connector_state: teamDemo.connector },
+  after: () =>
+    useRoundtableStore.setState({
+      runId: "room-job-429",
+      phase: "running",
+      readOnly: false,
+      problem: "Honour Retry-After on 429 responses",
+      jobMode: true,
+      turn: 2,
+      targetTurns: 12,
+      totalTokens: 27_900,
+      approxCostUsd: 0.25,
+      roster: teamDemo.roster,
+      connector: teamDemo.connector,
+      activities: teamDemo.activities,
+      turns: teamDemo.turns,
+      view: "team",
+    }),
+});
+/// A closed job where one delegation failed: the failed agent keeps its
+/// state and reason, the organizer's last word is the result, and the
+/// steps are listed in order.
+export const WorkRoomTeamClosed = scenario({
+  destination: "work",
+  tab: "roundtable",
+  fixtures: { roundtable_connector_state: teamClosedDemo.connector },
+  after: () =>
+    useRoundtableStore.setState({
+      runId: "room-job-ui",
+      phase: "done",
+      readOnly: false,
+      problem: "Find how to make the agents panel read as a professional tool",
+      jobMode: true,
+      turn: 4,
+      targetTurns: 6,
+      totalTokens: 62_400,
+      approxCostUsd: 0.57,
+      roster: teamClosedDemo.roster,
+      connector: teamClosedDemo.connector,
+      activities: teamClosedDemo.activities,
+      turns: teamClosedDemo.turns,
+      view: "team",
+    }),
+});
 /// SALAS-2026-11: the open folder is a workspace of repos, not a repo —
 /// "Act in the folder" works as is; "Edit code on a branch" asks which repo.
 export const WorkRoomWorkspace = scenario({
@@ -323,6 +482,9 @@ export const ProofTurnSelected = scenario({
   tab: "proof",
   after: () => useShellStore.getState().selectTurn("turn-001"),
 });
+/// U2: what a new install shows — four destinations, the core panels, and
+/// Modules as the way to the rest.
+export const NewInstall = scenario({ newInstall: true, destination: "settings" });
 export const SettingsPermissions = scenario({ destination: "settings", tab: "permissions" });
 export const SettingsSkills = scenario({ destination: "settings", tab: "skills" });
 export const SettingsMcp = scenario({ destination: "settings", tab: "mcp" });
@@ -367,6 +529,64 @@ export const PanelWatch = scenario({
     await useWatchStore.getState().openAlert("goal-1", "alert-1");
   },
 });
+/// U6b: every worktree of the project — a session's own with its pull
+/// request, one left with no session, and one the console did not make.
+export const PanelWorktrees = scenario({
+  destination: "work",
+  fixtures: {
+    worktree_overview: {
+      baseBranch: "main",
+      worktrees: [
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          managed: true,
+          dirtyFiles: 0,
+          ahead: 2,
+          behind: 0,
+        },
+        {
+          path: "/home/demo/.cache/agent-console/worktrees/demo-playground-1a2b3c4d/flaky-login",
+          branch: "agent/flaky-login",
+          managed: true,
+          dirtyFiles: 3,
+          ahead: 1,
+          behind: 4,
+        },
+        {
+          path: "/tmp/agent-console-fanouts/fo-demo-1/p1",
+          branch: "fanout/fo-demo-1/p1",
+          managed: false,
+          dirtyFiles: 0,
+          ahead: 0,
+          behind: 0,
+        },
+      ],
+    },
+    pr_checkouts: {
+      gh: "ok",
+      checkouts: [
+        { path: ROOT, branch: "main" },
+        {
+          path: sessions[1].worktree?.path ?? "",
+          branch: "ac/retry-path",
+          pr: {
+            number: 52,
+            url: "https://github.com/demo/demo-playground/pull/52",
+            title: "Retry path regression",
+            isDraft: false,
+            headSha: "5e1f9d2c",
+            ci: "green",
+          },
+        },
+      ],
+    },
+  },
+  after: async () => {
+    useWorkbenchStore.getState().setTab("worktrees");
+    await sleep(200);
+  },
+});
 /// The assistant is an experimental module (born off): the story switches it
 /// on and asks once, so a real exchange is on the visual and a11y contract.
 export const PanelAssistant = scenario({
@@ -376,5 +596,22 @@ export const PanelAssistant = scenario({
     useWorkbenchStore.getState().setTab("assistant");
     await sleep(200);
     await useAssistantStore.getState().ask("Where do I see what the agent did in the last turn?");
+  },
+});
+/// The learning log of the assistant: the opt-in, what it holds and the last
+/// proposals drawn from it.
+export const PanelAssistantLearning = scenario({
+  destination: "work",
+  after: async () => {
+    useModulesStore.getState().setEnabled("assistant", true);
+    useWorkbenchStore.getState().setTab("assistant");
+    useAssistantStore.getState().setRemember(true);
+    await sleep(200);
+    await useAssistantStore.getState().ask("Where do I see what the agent did in the last turn?");
+    const tab = Array.from(document.querySelectorAll<HTMLElement>('[role="tab"]')).find(
+      (t) => t.textContent === "Learning",
+    );
+    tab?.click();
+    await sleep(200);
   },
 });

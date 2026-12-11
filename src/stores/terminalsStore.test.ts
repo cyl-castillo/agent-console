@@ -146,6 +146,32 @@ describe("persist payload", () => {
     expect(sb.endsWith("END")).toBe(true);
   });
 
+  // Issue #138: the cap cut by UTF-16 code unit, so an emoji sitting on the
+  // boundary left half a surrogate pair at the head. serde_json refuses a
+  // lone surrogate, and with it the save of every session in the project.
+  const hasLoneSurrogate = (s: string) =>
+    /[\uD800-\uDFFF]/.test(s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ""));
+
+  it("the cap never leaves half an emoji in the saved scrollback (issue #138)", async () => {
+    const id = useTerminalsStore.getState().add("/repo");
+    // 49_999 code units after the rocket: the cap of 50_000 lands on its low half.
+    useTerminalsStore.getState().appendOutput(id, "y".repeat(20_000) + "🚀" + "x".repeat(49_999));
+    await useTerminalsStore.getState().persist();
+    const sb = world.saved[world.saved.length - 1].payload[0].scrollback;
+    expect(hasLoneSurrogate(sb)).toBe(false);
+    expect(sb).toBe("x".repeat(49_999));
+  });
+
+  it("a scrollback that already holds a lone surrogate saves repaired", async () => {
+    world.listResult = [{ ...persisted("stuck"), scrollback: "\uDE80 tail of an old cut" }];
+    await useTerminalsStore.getState().hydrate("/repo");
+    world.saved = [];
+    await useTerminalsStore.getState().persist();
+    const sb = world.saved[world.saved.length - 1].payload[0].scrollback;
+    expect(hasLoneSurrogate(sb)).toBe(false);
+    expect(sb.endsWith(" tail of an old cut")).toBe(true);
+  });
+
   it("save failures toast on the first and every 10th — never silently", async () => {
     useTerminalsStore.getState().add("/repo");
     world.saveError = "disk full";
@@ -242,6 +268,15 @@ describe("markStopped (PTY exited mid-run)", () => {
     expect(sb.endsWith("END")).toBe(true);
   });
 
+  it("the folded scrollback is cut on a character boundary too (issue #138)", () => {
+    const id = useTerminalsStore.getState().add("/repo");
+    useTerminalsStore.getState().appendOutput(id, "🚀" + "x".repeat(49_999));
+    useTerminalsStore.getState().markStopped(id);
+    const sb = useTerminalsStore.getState().sessions[0].initialScrollback;
+    expect(sb.charCodeAt(0)).toBe("x".charCodeAt(0));
+    expect(sb.length).toBe(49_999);
+  });
+
   it("is a no-op for stopped and unknown sessions (a closing session can't be resurrected)", async () => {
     world.listResult = [persisted("a")];
     await useTerminalsStore.getState().hydrate("/repo");
@@ -320,6 +355,31 @@ describe("archive / history", () => {
     expect(s.status).toBe("live");
   });
 
+  it("restore brings an archived session back stopped and selected; nothing is started", async () => {
+    const DAY = 86_400_000;
+    // Archived for its age: restoring must also restart the 7-day clock.
+    world.listResult = [persisted("a", { lastActiveMs: Date.now() - 30 * DAY })];
+    await useTerminalsStore.getState().hydrate("/repo");
+    expect(useTerminalsStore.getState().sessions[0].archived).toBe(true);
+    world.saved = [];
+
+    useTerminalsStore.getState().restore("a");
+    const s = useTerminalsStore.getState().sessions[0];
+    expect(s.archived).toBe(false);
+    expect(s.status).toBe("stopped");
+    expect(useTerminalsStore.getState().activeId).toBe("a");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(world.saved.length).toBe(1);
+    expect(world.saved[0].payload[0].archived).toBeUndefined();
+    expect(Date.now() - (world.saved[0].payload[0].lastActiveMs ?? 0)).toBeLessThan(DAY);
+
+    // A session that is not archived is left alone.
+    world.saved = [];
+    useTerminalsStore.getState().restore("a");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(world.saved.length).toBe(0);
+  });
+
   it("live sessions cannot be archived (close them first)", () => {
     const id = useTerminalsStore.getState().add("/repo");
     useTerminalsStore.getState().archive(id);
@@ -377,5 +437,36 @@ describe("login-only sessions", () => {
       unknown
     >;
     expect("loginOnly" in saved).toBe(false);
+  });
+});
+
+describe("U3c: mode, effort and what the process was launched with", () => {
+  it("mode and effort are persisted; launchedWith and modeSetAtMs never are", async () => {
+    await useTerminalsStore.getState().hydrate("/repo");
+    const id = useTerminalsStore.getState().add("/repo", "w");
+    const st = useTerminalsStore.getState();
+    st.noteLaunched(id, { model: undefined, mode: undefined, effort: undefined });
+    st.setMode(id, "plan");
+    st.setEffort(id, "high");
+    await useTerminalsStore.getState().persist();
+    const saved = world.saved[world.saved.length - 1].payload.find((p) => p.id === id)!;
+    expect(saved.mode).toBe("plan");
+    expect(saved.effort).toBe("high");
+    expect(Object.keys(saved)).not.toContain("launchedWith");
+    expect(Object.keys(saved)).not.toContain("modeSetAtMs");
+    const live = useTerminalsStore.getState().sessions.find((x) => x.id === id)!;
+    expect(live.launchedWith).toEqual({ model: undefined, mode: undefined, effort: undefined });
+    expect(live.modeSetAtMs).toBeGreaterThan(0);
+  });
+
+  it("a stopped session forgets what its process ran with; hydrate restores the choices", async () => {
+    world.listResult = [persisted("a", { mode: "read-only", effort: "low" })];
+    await useTerminalsStore.getState().hydrate("/repo");
+    const a = useTerminalsStore.getState().sessions[0];
+    expect([a.mode, a.effort, a.launchedWith]).toEqual(["read-only", "low", undefined]);
+    useTerminalsStore.getState().resume("a");
+    useTerminalsStore.getState().noteLaunched("a", { mode: "read-only" });
+    useTerminalsStore.getState().markStopped("a");
+    expect(useTerminalsStore.getState().sessions[0].launchedWith).toBeUndefined();
   });
 });

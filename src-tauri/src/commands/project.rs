@@ -75,7 +75,7 @@ fn now_unix() -> i64 {
 /// active session's checkout, the project's registered worktrees and the
 /// folders linked to it through the native picker. Nothing else — a path from
 /// the webview is data, not authority.
-fn readable_roots(state: &AppState) -> AppResult<Vec<PathBuf>> {
+pub(crate) fn readable_roots(state: &AppState) -> AppResult<Vec<PathBuf>> {
     let (root, active) = {
         let s = state.inner.lock();
         let root = s

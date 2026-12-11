@@ -334,6 +334,16 @@ test("v2 sessions list: grouped by attention, WIP visible, files under Preview",
   const list = page.getByTestId("sessions-list");
   await expect(list).toContainText("Stopped");
   await expect(page.getByTestId("session-sess-retry")).toContainText("ac/retry-path");
+  // Each row names its engine and branch, and says what the session is at:
+  // the count of tool calls and the last one — never a command line.
+  const auth = page.getByTestId("session-sess-auth");
+  await expect(auth.getByTestId("session-where")).toHaveText("Claude");
+  await expect(auth.getByTestId("session-line")).toHaveText("2 tool calls · last Edit");
+  await expect(page.getByTestId("session-sess-retry").getByTestId("session-where")).toHaveText(
+    "Codex · ac/retry-path",
+  );
+  // A stopped session has nothing to report on a third line.
+  await expect(page.getByTestId("session-sess-retry").getByTestId("session-line")).toHaveCount(0);
   // F6: the project files moved out of the list, under Preview.
   await expect(list).not.toContainText("package.json");
   await page.getByRole("tab", { name: "Preview" }).click();
@@ -473,6 +483,19 @@ const termOut = (page: Page, id: string, data: string) =>
     [id, data],
   );
 
+/// How many agent launches the terminal has typed so far.
+const launchesTyped = (page: Page) =>
+  page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog.filter(
+        (e) => e.cmd === "term_write" && /^(claude|codex|opencode)\b/.test(String(e.args.data)),
+      ).length,
+  );
+
 test("F4 gate in Sessions: the folder-trust card holds the launch in the conversation, answering it starts the agent", async ({
   page,
 }) => {
@@ -506,9 +529,71 @@ test("a session started from another destination lands on Sessions", async ({ pa
   await openV2(page, "app-v2--inbox");
   const shell = page.getByTestId("shell-v2");
   await expect(shell).toHaveAttribute("data-destination", "inbox");
+  // The same chooser the "+" opens, not a session nobody chose the agent,
+  // model or folder for; Enter is "what I used last".
+  const before = await page.evaluate(() => window.__agentConsole.state().sessions.length);
   await page.getByRole("button", { name: "New session" }).first().click();
   await expect(shell).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+  expect(await page.evaluate(() => window.__agentConsole.state().sessions.length)).toBe(before);
+  await page.keyboard.press("Enter");
+  await expect
+    .poll(async () => page.evaluate(() => window.__agentConsole.state().sessions.length))
+    .toBe(before + 1);
   await expect(page.getByTestId("conversation")).toBeVisible();
+});
+
+test("U1: Ctrl+1/2/3 and the palette's tabs bring Sessions up from another destination", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--inbox");
+  const shell = page.getByTestId("shell-v2");
+  await expect(shell).toHaveAttribute("data-destination", "inbox");
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+2");
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+  await page.getByTestId("rail-proof").click();
+  await expect(shell).toHaveAttribute("data-destination", "proof");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.terminal"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+  // The destinations themselves are actions now.
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.inbox"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "inbox");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.turns"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "proof");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("nav.sessions"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+});
+
+test("U1: on a narrow window the chooser is on screen however it was left", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await openV2(page, "app-v2--sessions");
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+t");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+  // Leave without cancelling it, then ask again from the Inbox.
+  await page.getByTestId("rail-inbox").click();
+  await page.getByRole("button", { name: "New session" }).first().click();
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByTestId("session-chooser")).toBeVisible();
+});
+
+test("U1: Ctrl+K puts the cursor in the prompt, from any destination", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await page.getByTestId("rail-inbox").click();
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+k");
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByLabel("Prompt for the agent")).toBeFocused();
+});
+
+test("U1: the shortcuts dialog says what Ctrl+Enter does in the prompt", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await page.locator("body").click({ position: { x: 5, y: 400 } });
+  await page.keyboard.press("Control+/");
+  const dialog = page.getByRole("dialog", { name: "Keyboard Shortcuts" });
+  await expect(dialog).toContainText("Queue the prompt for when the turn ends");
+  await expect(dialog).toContainText("Put the cursor in the prompt");
 });
 
 test("F3: the trust question, a login ask and a missing CLI surface as cards with a way in", async ({
@@ -521,6 +606,14 @@ test("F3: the trust question, a login ask and a missing CLI surface as cards wit
   await expect(page.getByTestId("terminal-drawer")).toContainText("Welcome back", {
     timeout: 10_000,
   });
+  // The banner is not the last thing the terminal does on its own: about
+  // 600 ms after the spawn it types the agent launch, and a launch starts a
+  // new boot, which resets the session's signals (markBooting). A question
+  // fed before that point raises its card and loses it when the launch
+  // lands, which is what failed on loaded runners: the trust card gone
+  // before its button was clicked, or the login card never found. Feed the
+  // terminal only once the launch is out.
+  await expect.poll(() => launchesTyped(page), { timeout: 10_000 }).toBeGreaterThan(0);
   // The story's drawer is open by default; hide it so the cards' CTA is tested.
   await page.keyboard.press("Control+`");
   await expect(page.getByTestId("terminal-drawer")).not.toHaveAttribute("data-open", "true");
@@ -532,12 +625,7 @@ test("F3: the trust question, a login ask and a missing CLI surface as cards wit
   );
   const trust = page.getByTestId("card-trust");
   await expect(trust).toContainText("trust this folder");
-  // The card mounts inside the virtualised thread while the terminal output
-  // is still streaming in: under CI load its box keeps moving past
-  // Playwright's stability window and the row can be re-measured (detached).
-  // A dispatched click asserts the button exists and acts on it without
-  // waiting for a layout that never settles in time.
-  await trust.getByRole("button", { name: "Answer in the terminal" }).dispatchEvent("click");
+  await trust.getByRole("button", { name: "Answer in the terminal" }).click();
   await expect(page.getByTestId("terminal-drawer")).toHaveAttribute("data-open", "true");
   // The CLI comes up: the question is behind us.
   await termOut(page, "term-sess-auth", "✻ Welcome to Claude Code\r\n❯ ");
@@ -551,10 +639,7 @@ test("F3: the trust question, a login ask and a missing CLI surface as cards wit
 
   await termOut(page, "term-sess-auth", "bash: claude: command not found\r\n");
   await expect(page.getByTestId("card-notfound")).toContainText("not installed");
-  await page
-    .getByTestId("card-notfound")
-    .getByRole("button", { name: "Open setup" })
-    .dispatchEvent("click");
+  await page.getByTestId("card-notfound").getByRole("button", { name: "Open setup" }).click();
   await expect(page.getByText("Welcome to Agent Console")).toBeVisible();
 });
 
@@ -646,9 +731,15 @@ test("F3: an approval of this session sits inline in its conversation and the tu
   await expect(card).toBeVisible();
   await expect(page.getByTestId("live-status")).toContainText("Waiting for your approval");
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  // The session's row says why it needs you: the tool, not its command line.
+  const row = page.getByTestId("session-sess-auth");
+  await expect(row).toHaveAttribute("data-state", "needs-you");
+  await expect(row.getByTestId("session-line")).toHaveText("Approve · Bash");
+  await expect(row).not.toContainText("npm test");
   await card.getByRole("button", { name: "Approve once" }).click();
   await expect(card).toHaveCount(0);
   await expect(page.getByTestId("live-status")).toContainText("Working…");
+  await expect(row.getByTestId("session-line")).toHaveText("2 tool calls · last Edit");
   const decided = await page.evaluate(() => {
     const log = (
       window as unknown as {
@@ -693,25 +784,34 @@ test("F3: while the CLI boots, the thread says so and the composer queues instea
     .toEqual(["Start by running the tests", "\r"]);
 });
 
-test("F4: coming back — the last session is selected, a click resumes it with its history", async ({
+test("F4: coming back — a click opens a stopped session to be read, Resume starts it", async ({
   page,
 }) => {
   await openV2(page, "app-v2--sessions-all-stopped");
   // Every session stopped; nothing remembered yet → nothing selected.
   await expect(page.getByTestId("resume-banner")).toHaveCount(0);
+  const spawns = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
+    );
+  // Nothing is live: the Stopped group is open without being asked.
+  await expect(page.getByTestId("sessions-stopped-toggle")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
   const stopped = page.getByTestId("sessions-list").getByText("fix auth test");
   await stopped.click();
-  // Resume: the PTY spawns and the history is there without any prompt.
-  await expect
-    .poll(() =>
-      page.evaluate(
-        () =>
-          (
-            window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
-          ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
-      ),
-    )
-    .toBeGreaterThan(0);
+  // Selected, not started: its history is there and no process was launched.
+  await expect(page.getByTestId("turn")).toHaveCount(3);
+  await expect(page.getByTestId("resume-banner")).toBeVisible();
+  await expect(page.getByTestId("session-sess-auth")).toHaveAttribute("data-state", "stopped");
+  expect(await spawns()).toBe(0);
+  // Resume is the one gesture that spawns the PTY.
+  await page.getByRole("button", { name: "Resume session" }).click();
+  await expect.poll(spawns).toBeGreaterThan(0);
   await expect(page.getByTestId("turn")).toHaveCount(3);
   await expect(page.getByTestId("resume-banner")).toHaveCount(0);
   // The choice is remembered for the next launch.
@@ -733,18 +833,25 @@ test("F4: the composer on a stopped session resumes it and the prompt goes out w
       w.__termInputs.push((e as CustomEvent<{ data: string }>).detail),
     );
   });
-  // Select without resuming: the Inbox's "Open session" of a stopped one resumes,
-  // so pick it through the bridge state instead — the row click would resume.
+  // A row click selects without resuming: the "stopped, selected" state the
+  // user comes back to.
   await page.getByTestId("sessions-list").getByText("retry path regression").click();
-  await expect(page.getByTestId("resume-banner")).toHaveCount(0);
-  await page.evaluate(() => {
-    // Stop it again to stand in the "stopped, selected" state the user comes back to.
-    const w = window as unknown as {
-      __fixtures: { emit: (n: string, p: unknown) => Promise<void> };
-    };
-    return w.__fixtures.emit("term://exit", { id: "term-sess-retry", code: 0 });
-  });
   await expect(page.getByTestId("resume-banner")).toBeVisible();
+  // One Resume on screen: the drawer keeps its own only while the
+  // conversation is hidden (chat collapsed, focus mode).
+  await expect(page.getByRole("button", { name: "Resume session" })).toHaveCount(1);
+  await page.getByTestId("toggle-focus").click();
+  await expect(
+    page.getByRole("button", { name: "Resume session" }).filter({ visible: true }),
+  ).toHaveCount(1);
+  await expect(page.getByTestId("drawer-resume")).toBeVisible();
+  await page.getByTestId("toggle-focus").click();
+  await expect(page.getByTestId("drawer-resume")).toHaveCount(0);
+  // On Changes the conversation's banner is not on screen: the drawer's is.
+  await page.getByRole("tab", { name: /Changes/ }).click();
+  await expect(page.getByTestId("drawer-resume")).toBeVisible();
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  await expect(page.getByTestId("drawer-resume")).toHaveCount(0);
   const prompt = page.getByLabel("Prompt for the agent");
   await expect(prompt).toHaveAttribute("placeholder", /resumes the session/);
   await prompt.fill("Pick up where we left off");
@@ -979,7 +1086,26 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
   await openV2(page, "app-v2--sessions-many");
   const list = page.getByTestId("sessions-list");
   const names = list.getByTestId("session-name");
+  // 22 stopped with 8 live: the group folds on its own, so what runs is not
+  // pushed off screen. The header still counts them and says how recent.
+  const fold = page.getByTestId("sessions-stopped-toggle");
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(fold).toContainText("Stopped22");
+  await expect(fold).toContainText("last ");
+  await expect(names).toHaveCount(8);
+  await fold.click();
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
   await expect(names).toHaveCount(30);
+  // The choice is the human's from here on, and it is remembered.
+  expect(
+    await page.evaluate(
+      () => JSON.parse(localStorage.getItem("agent-console:shell-v2") ?? "{}").stoppedOpen,
+    ),
+  ).toBe(true);
+  // One action per row, in its own slot beside the name.
+  await expect(
+    page.getByTestId("session-sess-m09").getByTestId("session-actions").getByRole("button"),
+  ).toHaveCount(1);
   for (const box of await names.evaluateAll((els) =>
     els.map((el) => el.getBoundingClientRect().width),
   )) {
@@ -989,7 +1115,8 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
   await expect(row).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(row).toHaveCSS("border-top-width", "0px");
 
-  // Groups: 1–3 working (open turn), 4–8 idle, the rest stopped — and each
+  // Groups: 1–3 working (open turn), 4–8 ready (their turn closed), the rest
+  // stopped; nothing is idle (every live one has a turn) — and each
   // group newest first, by (k · 7) mod 30 slots ago.
   const ids = (state: string) =>
     page
@@ -1002,8 +1129,13 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
   expect(await ids("working")).toEqual(order([1, 2, 3]));
   expect(await ids("stopped")).toEqual(order(Array.from({ length: 22 }, (_, i) => i + 9)));
   await expect(
-    page.locator("[data-testid='sessions-idle'] [data-testid^='session-sess-']"),
+    page.locator("[data-testid='sessions-done'] [data-testid^='session-sess-']"),
   ).toHaveCount(5);
+  await expect(page.getByTestId("sessions-idle")).toHaveCount(0);
+  // A ready row says what its turn left.
+  await expect(page.getByTestId("session-sess-m04").getByTestId("session-line")).toContainText(
+    "Done with",
+  );
 
   // The rail counts "needs you", not "live": eight live sessions, no badge.
   await expect(page.getByTestId("rail-sessions")).toHaveAttribute("aria-label", "Sessions");
@@ -1028,7 +1160,135 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
     "true",
   );
   await expect(page.getByTestId("session-sess-m05")).toHaveAttribute("data-state", "working");
-  await expect(page.getByTestId("session-sess-m06")).toHaveAttribute("data-state", "idle");
+  await expect(page.getByTestId("session-sess-m06")).toHaveAttribute("data-state", "done");
+});
+
+test("sidebar filter: name, branch or engine; / goes to it, folds give way, Enter opens without starting", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date(1792245600000));
+  await openV2(page, "app-v2--sessions-many");
+  const list = page.getByTestId("sessions-list");
+  const filter = page.getByTestId("sessions-filter");
+  const names = list.getByTestId("session-name");
+  // Folded: the eight live ones.
+  await expect(names).toHaveCount(8);
+  await expect(page.getByTestId("sessions-keys")).toContainText("/ filter");
+  // "/" from a row goes to the filter.
+  await list.locator("[data-session-row][tabindex='0']").focus();
+  await page.keyboard.press("/");
+  await expect(filter).toBeFocused();
+  await expect(filter).toHaveValue("");
+  // By engine: the seven Codex sessions, the five stopped ones included —
+  // while filtering the fold does not hide a match.
+  await page.keyboard.type("codex");
+  await expect(names).toHaveCount(7);
+  await expect(page.getByTestId("sessions-stopped-toggle")).toHaveCount(0);
+  await expect(list.getByTestId("session-where").first()).toContainText("Codex");
+  // Every word must match: one Codex session is about the auth test.
+  await page.keyboard.type(" AUTH");
+  await expect(names).toHaveText(["fix auth test (16)"]);
+  // Enter opens the first match: selected, and no process is started (the
+  // eight live sessions spawned theirs when the story opened).
+  const spawns = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
+    );
+  const before = await spawns();
+  await page.keyboard.press("Enter");
+  const row = page.getByTestId("session-sess-m16");
+  await expect(row.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(row).toHaveAttribute("data-state", "stopped");
+  expect(await spawns()).toBe(before);
+  // By branch.
+  await filter.fill("number-27");
+  await expect(names).toHaveCount(1);
+  await expect(page.getByTestId("session-sess-m27")).toBeVisible();
+  // Nothing matches: it says so and offers the way out.
+  await filter.fill("zzz");
+  await expect(names).toHaveCount(0);
+  await expect(page.getByTestId("sessions-no-match")).toContainText("No session matches “zzz”");
+  await page.getByRole("button", { name: "Clear filter" }).click();
+  await expect(filter).toHaveValue("");
+  await expect(filter).toBeFocused();
+  // Back to the folded list — plus the stopped session that is now open.
+  await expect(names).toHaveCount(9);
+  // Escape: first empties the field, then goes back to the list.
+  await page.keyboard.type("shell");
+  await page.keyboard.press("Escape");
+  await expect(filter).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(row.locator("[data-session-row]")).toBeFocused();
+});
+
+test("History: a session comes back to the list stopped — by a click or by the filter's Enter — and nothing starts", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  const list = page.getByTestId("sessions-list");
+  const filter = page.getByTestId("sessions-filter");
+  const retry = page.getByTestId("session-sess-retry");
+  const spawns = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "term_spawn").length,
+    );
+  const archiveRetry = async () => {
+    await retry.hover();
+    await retry.getByTestId("session-menu").click();
+    await page.getByRole("menuitem", { name: "Archive" }).click();
+    await expect(page.getByTestId("sessions-stopped")).toHaveCount(0);
+    await expect(page.getByTestId("sessions-history-toggle")).toContainText("History1");
+  };
+  const before = await spawns();
+
+  // A click on the row in History.
+  await archiveRetry();
+  await page.getByTestId("sessions-history-toggle").click();
+  await retry.locator("[data-session-row]").click();
+  await expect(
+    page.getByTestId("sessions-stopped").getByTestId("session-sess-retry"),
+  ).toBeVisible();
+  await expect(retry.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(retry).toHaveAttribute("data-state", "stopped");
+  await expect(page.getByTestId("resume-banner")).toBeVisible();
+  await expect(page.getByTestId("sessions-history-toggle")).toHaveCount(0);
+
+  // The filter's Enter, when the only match is in History.
+  await page.getByTestId("session-sess-auth").locator("[data-session-row]").click();
+  await archiveRetry();
+  await filter.fill("retry");
+  await expect(list.getByTestId("session-name")).toHaveText(["retry path regression"]);
+  await filter.press("Enter");
+  await filter.fill("");
+  await expect(
+    page.getByTestId("sessions-stopped").getByTestId("session-sess-retry"),
+  ).toBeVisible();
+  await expect(retry.locator("[data-session-row]")).toHaveAttribute("aria-current", "true");
+  await expect(retry).toHaveAttribute("data-state", "stopped");
+  expect(await spawns()).toBe(before);
+});
+
+test("session.filter: the action brings Sessions up with the cursor in the filter", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--inbox");
+  const shell = page.getByTestId("shell-v2");
+  await expect(shell).toHaveAttribute("data-destination", "inbox");
+  expect(await page.evaluate(() => window.__agentConsole.invoke("session.filter"))).toBe(true);
+  await expect(shell).toHaveAttribute("data-destination", "sessions");
+  await expect(page.getByTestId("sessions-filter")).toBeFocused();
+  // From a narrow window, where the list pane is hidden by default.
+  await page.setViewportSize({ width: 820, height: 800 });
+  await page.getByTestId("rail-inbox").click();
+  await expect(page.getByTestId("sessions-list")).toBeHidden();
+  expect(await page.evaluate(() => window.__agentConsole.invoke("session.filter"))).toBe(true);
+  await expect(page.getByTestId("sessions-filter")).toBeFocused();
 });
 
 // ---- CHAT-2026-10 F2: the chat follows and answers -------------------------
@@ -1179,4 +1439,730 @@ test("F2 Interrupt is taken at its word: the turn reads cut short and the queue 
     )
     .toEqual(["\x1b", "After that, the docs", "\r"]);
   await expect(page.getByTestId("prompt-queue")).toHaveCount(0);
+});
+
+// The doctor's Install opens a terminal. A modal covers the terminal, and
+// closing the wizard to reach it marks the wizard done for good: the wizard
+// steps aside instead, and a toast that stays brings it back.
+const withMissing = (page: Page, missing: string, fixCommand: string) =>
+  page.evaluate(
+    ([name, cmd]) => {
+      const w = window as unknown as {
+        __fixtures: {
+          getFixture: (c: string) => unknown;
+          setFixture: (c: string, v: unknown) => void;
+        };
+      };
+      const base = w.__fixtures.getFixture("preflight_check") as {
+        tools: { name: string }[];
+        auth: { engine: string }[];
+      };
+      w.__fixtures.setFixture("preflight_check", {
+        tools: base.tools.map((t) =>
+          t.name === name
+            ? { name, found: false, version: null, fixCommand: cmd, fixNote: null }
+            : t,
+        ),
+        auth: base.auth.filter((a) => a.engine !== name),
+      });
+    },
+    [missing, fixCommand],
+  );
+
+test("the setup wizard steps aside for the install terminal and comes back", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await withMissing(page, "claude", "curl -fsSL https://claude.ai/install.sh | bash");
+  await fire(page, "ac:open-wizard");
+  const wizard = page.getByRole("dialog", { name: "Welcome" });
+  await wizard.getByRole("button", { name: /Claude Code/ }).click();
+  await expect(wizard).toContainText("Step 3 of 4");
+
+  await wizard.getByRole("button", { name: "Install" }).click();
+  // Out of the way, with the installer typed in a session that is in front.
+  await expect(wizard).toBeHidden();
+  await expect(page.getByTestId("sessions-list")).toContainText("install claude");
+  const back = page.getByRole("button", { name: "Back to setup" });
+  await expect(back).toBeVisible();
+  // It stays: an install outlasts a transient toast.
+  await page.waitForTimeout(3500);
+  await expect(back).toBeVisible();
+
+  await back.click();
+  // Same step, same engine: nothing was finished by stepping aside.
+  await expect(wizard).toContainText("Step 3 of 4");
+  await expect(back).toHaveCount(0);
+
+  // The install finished: the re-check finds the engine and the wizard moves
+  // on to the login step. (Stories run with the guide already seen, so that
+  // the guide stays shut on a first run is covered by the unit test.)
+  await page.evaluate(() => {
+    const w = window as unknown as {
+      __fixtures: {
+        getFixture: (c: string) => unknown;
+        setFixture: (c: string, v: unknown) => void;
+      };
+    };
+    const now = w.__fixtures.getFixture("preflight_check") as {
+      tools: { name: string }[];
+      auth: unknown[];
+    };
+    w.__fixtures.setFixture("preflight_check", {
+      tools: now.tools.map((t) =>
+        t.name === "claude"
+          ? { name: "claude", found: true, version: "2.1.296", fixCommand: null, fixNote: null }
+          : t,
+      ),
+      auth: [...now.auth, { engine: "claude", loggedIn: false, detail: null }],
+    });
+  });
+  await wizard.getByRole("button", { name: /re-check/ }).click();
+  await expect(wizard).toContainText("Step 4 of 4");
+  await expect(page.getByRole("dialog")).toHaveCount(1);
+});
+
+test("the guide closes when its doctor opens an install terminal", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await withMissing(page, "codex", "npm install -g @openai/codex");
+  await fire(page, "ac:open-getting-started");
+  const guide = page.getByRole("dialog");
+  await guide.getByRole("button", { name: "Install" }).click();
+  await expect(guide).toBeHidden();
+  await expect(page.getByTestId("sessions-list")).toContainText("install codex");
+});
+
+test("U2: a new install shows four destinations and the core; Modules brings the rest", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--new-install");
+  const rail = page.getByTestId("rail");
+  await expect(rail.getByRole("button")).toHaveCount(4);
+  await expect(page.getByTestId("rail-work")).toHaveCount(0);
+  // Settings lists the core panels and the way to the rest: at most seven
+  // panels plus Modules.
+  const panels = page.getByTestId("list-pane").locator('[data-testid^="list-"]');
+  expect(await panels.count()).toBeLessThanOrEqual(8);
+  await expect(page.getByTestId("list-skills")).toHaveCount(0);
+  await page.getByTestId("list-modules").click();
+  const dialog = page.getByRole("dialog", { name: "Modules" });
+  await expect(dialog).toContainText("Core");
+  await expect(dialog).toContainText("Labs");
+  await expect(dialog.getByRole("switch", { name: "Notes module" })).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
+  await dialog.getByRole("switch", { name: "Notes module" }).click();
+  await page.keyboard.press("Escape");
+  // Work exists once one of its modules is on, and leaves with the last one.
+  await page.getByTestId("rail-work").click();
+  await expect(page.getByTestId("list-notes")).toBeVisible();
+  await page.evaluate(() => window.__agentConsole.invoke("modules.configure"));
+  await page
+    .getByRole("dialog", { name: "Modules" })
+    .getByRole("switch", { name: "Notes module" })
+    .click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("rail-work")).toHaveCount(0);
+  // The shell does not rest on a destination with nothing in it: the open
+  // panel moves to the first one still on (Proof → Turns).
+  await expect(page.getByTestId("shell-v2")).not.toHaveAttribute("data-destination", "work");
+});
+
+test("U2: the guide's button switches on the module it points at", async ({ page }) => {
+  await openV2(page, "app-v2--new-install");
+  await expect(page.getByTestId("list-advisor")).toHaveCount(0);
+  await page.evaluate(() => window.__agentConsole.invoke("help.getting_started"));
+  await page.getByRole("button", { name: "Open Advisor →" }).click();
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-destination", "settings");
+  await expect(page.getByTestId("list-advisor")).toBeVisible();
+});
+
+test("U2: an install already in use keeps Work and every panel it had", async ({ page }) => {
+  await openV2(page, "app-v2--settings-skills");
+  await expect(page.getByTestId("rail").getByRole("button")).toHaveCount(5);
+  await expect(page.getByTestId("list-skills")).toBeVisible();
+  await expect(page.getByTestId("list-modules")).toBeVisible();
+});
+
+test("U3: the draft belongs to the session it was written for", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  const prompt = page.getByLabel("Prompt for the agent");
+  await page.getByTestId("session-sess-auth").click();
+  await prompt.fill("only for the first agent");
+  await page.getByTestId("session-sess-retry").click();
+  await expect(prompt).toHaveValue("");
+  await prompt.fill("and this for the second");
+  await page.getByTestId("session-sess-auth").click();
+  await expect(prompt).toHaveValue("only for the first agent");
+  await page.getByTestId("session-sess-retry").click();
+  await expect(prompt).toHaveValue("and this for the second");
+});
+
+test("U3: @ finds a project file and writes its quoted path; Enter picks, it does not send", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.evaluate(() => {
+    const w = window as unknown as { __termInputs: { data: string }[] };
+    w.__termInputs = [];
+    window.addEventListener("ac:term-input", (e) =>
+      w.__termInputs.push((e as CustomEvent<{ data: string }>).detail),
+    );
+  });
+  await page.getByTestId("session-sess-auth").click();
+  const prompt = page.getByLabel("Prompt for the agent");
+  await prompt.click();
+  await page.keyboard.type("look at @retry");
+  const list = page.getByTestId("composer-suggest");
+  await expect(list.getByRole("option")).toHaveCount(2);
+  await expect(list.getByRole("option").first()).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowDown");
+  await expect(list.getByRole("option").nth(1)).toHaveAttribute("aria-selected", "true");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  await expect(prompt).toHaveValue('look at "src/retry.ts" ');
+  await expect(list).toHaveCount(0);
+  // Nothing went to the terminal: Enter was for the list.
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __termInputs: unknown[] }).__termInputs.length,
+    ),
+  ).toBe(0);
+  // Esc closes the list and keeps what was typed.
+  await page.keyboard.type("@ap");
+  await expect(list).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(list).toHaveCount(0);
+  await expect(prompt).toHaveValue('look at "src/retry.ts" @ap');
+});
+
+test("U3: / lists the installed skills and commands for Claude, and says so for another engine", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.getByTestId("session-sess-auth").click();
+  const prompt = page.getByLabel("Prompt for the agent");
+  await prompt.click();
+  await page.keyboard.type("/rel");
+  await expect(page.getByTestId("composer-suggest").getByRole("option")).toContainText([
+    "/release-notes",
+  ]);
+  await page.keyboard.press("Tab");
+  await expect(prompt).toHaveValue("/release-notes ");
+  // A path is not a command.
+  await prompt.fill("");
+  await page.keyboard.type("open src/app");
+  await expect(page.getByTestId("composer-suggest")).toHaveCount(0);
+  // The Codex session: no list, and the reason on screen.
+  await page.getByTestId("session-sess-retry").click();
+  await prompt.click();
+  await page.keyboard.type("/");
+  await expect(page.getByTestId("composer-suggest-note")).toContainText("not listed here yet");
+  await expect(page.getByTestId("composer-attach")).toBeVisible();
+});
+
+test("U3c: mode, model and effort in the composer — each engine its own modes; what waits for a launch is said", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.evaluate(() => {
+    const w = window as unknown as { __termInputs: { data: string }[] };
+    w.__termInputs = [];
+    window.addEventListener("ac:term-input", (e) =>
+      w.__termInputs.push((e as CustomEvent<{ data: string }>).detail),
+    );
+  });
+  const typed = () =>
+    page.evaluate(() =>
+      (window as unknown as { __termInputs: { data: string }[] }).__termInputs.map((d) => d.data),
+    );
+  // Claude: its four modes, and never one that switches the gates off.
+  await page.getByTestId("session-sess-auth").click();
+  await page.getByTestId("composer-mode").click();
+  const items = page.getByRole("menuitem");
+  await expect(items).toHaveText([/Default mode/, /Ask/, /Accept edits/, /Plan/, /Auto/]);
+  await expect(page.getByRole("menu")).not.toContainText(/bypass/i);
+  await page.keyboard.press("Escape");
+  // Effort is a launch flag: picking one never types into the agent.
+  await page.getByTestId("composer-effort").click();
+  await page.getByRole("menuitem", { name: /high/ }).first().click();
+  await expect(page.getByTestId("composer-effort")).toHaveText("high effort");
+  expect(await typed()).toEqual([]);
+  // The running process does not have it yet, and the row says so. A turn
+  // is running in this session, so the relaunch waits for it.
+  await expect(page.getByTestId("composer-pending")).toHaveText("New effort: next launch");
+  await expect(page.getByTestId("composer-relaunch")).toBeDisabled();
+  // Plan has a live input, but not mid-turn: stored for the launch instead.
+  await page.getByTestId("composer-mode").click();
+  await page.getByRole("menuitem", { name: /Plan/ }).click();
+  await expect(page.getByTestId("composer-mode")).toHaveText("Plan");
+  await expect(page.getByTestId("composer-pending")).toHaveText("New mode and effort: next launch");
+  expect(await typed()).toEqual([]);
+  // Reachable and operable by keyboard.
+  await page.getByTestId("composer-model").focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  // Codex: its permission profiles; effort is its "model" selector. The
+  // session is stopped: a click only selects it, so it is resumed first —
+  // a mode is typed live only into a running agent.
+  await page.getByTestId("session-sess-retry").click();
+  await page.getByRole("button", { name: "Resume session" }).click();
+  await expect(page.getByTestId("resume-banner")).toHaveCount(0);
+  await page.getByTestId("composer-mode").click();
+  await expect(page.getByRole("menuitem")).toHaveText([
+    /Default mode/,
+    /Read only/,
+    /Workspace/,
+    /Workspace, auto review/,
+    /Plan/,
+  ]);
+  // An idle Codex takes the profile typed, whatever profile it was in.
+  await page.getByRole("menuitem", { name: /Read only/ }).click();
+  await expect.poll(typed).toEqual(["/permissions :read-only", "\r"]);
+  await expect(page.getByTestId("composer-mode")).toHaveText("Read only");
+  await expect(page.getByTestId("composer-pending")).toHaveCount(0);
+  await expect(page.getByTestId("composer-effort")).toHaveCount(0);
+  await expect(page.getByTestId("composer-model")).toHaveAccessibleName(/^Effort:/);
+});
+
+test("composer: the bottom row fits the centre column — Send, Queue and Interrupt stay reachable at both list widths, for each engine", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  const composer = page.getByTestId("composer");
+  const prompt = page.getByLabel("Prompt for the agent");
+  // Every button of the composer is whole inside <main>, is what a click at
+  // its centre lands on (nothing covers it), and overlaps no other button.
+  const fits = async (what: string) => {
+    const report = await page.evaluate(() => {
+      const main = document.querySelector("main")!.getBoundingClientRect();
+      const buttons = [...document.querySelectorAll("[data-testid=composer] button")];
+      const boxes = buttons.map((b) => {
+        const r = b.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          name: (b.getAttribute("aria-label") ?? b.textContent ?? "").trim(),
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          // A disabled button takes no pointer events: nothing to hit-test.
+          covered: !(b as HTMLButtonElement).disabled && !(hit && b.contains(hit)),
+        };
+      });
+      const problems: string[] = [];
+      for (const b of boxes) {
+        if (b.left < main.left || b.right > main.right)
+          problems.push(
+            `${b.name}: x ${b.left}..${b.right} outside main ${main.left}..${main.right}`,
+          );
+        if (b.covered) problems.push(`${b.name}: covered at its centre`);
+      }
+      boxes.forEach((a, i) =>
+        boxes.slice(i + 1).forEach((b) => {
+          if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)
+            problems.push(`${a.name} overlaps ${b.name}`);
+        }),
+      );
+      return { count: boxes.length, problems };
+    });
+    expect(report.count, what).toBeGreaterThanOrEqual(5);
+    expect(report.problems, what).toEqual([]);
+  };
+  const dragListTo = async (px: number) => {
+    const handle = (await page.getByTestId("resize-list").boundingBox())!;
+    const y = handle.y + 100;
+    await page.mouse.move(handle.x + 4, y);
+    await page.mouse.down();
+    // The list starts after the 56 px rail.
+    await page.mouse.move(56 + px, y, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(async () => (await page.locator("main").boundingBox())?.x).toBe(56 + px);
+  };
+  for (const list of [240, 288]) {
+    await dragListTo(list);
+    await expect(page.getByTestId("inspector")).toBeVisible();
+    // Claude, a turn running: terminal, attach, mode, model, effort,
+    // Interrupt, Queue, Send — the fullest row.
+    await page.getByTestId("session-sess-auth").click();
+    await prompt.fill("next");
+    await expect(page.getByTestId("interrupt")).toBeVisible();
+    const send = composer.getByRole("button", { name: /^Send/ });
+    const main = (await page.locator("main").boundingBox())!;
+    const sendBox = (await send.boundingBox())!;
+    expect(sendBox.x + sendBox.width, `Send, list ${list}`).toBeLessThanOrEqual(
+      main.x + main.width,
+    );
+    await fits(`Claude, list ${list}`);
+    // With a setting waiting for a launch the row also carries the notice
+    // and its Relaunch button.
+    await page.getByTestId("composer-effort").click();
+    await page.getByRole("menuitem", { name: /high/ }).first().click();
+    await expect(page.getByTestId("composer-relaunch")).toBeVisible();
+    await fits(`Claude with a pending setting, list ${list}`);
+    await page.getByTestId("composer-effort").click();
+    await page.getByRole("menuitem", { name: /Default effort/ }).click();
+    await expect(page.getByTestId("composer-pending")).toHaveCount(0);
+    // Codex: no effort selector, its own row.
+    await page.getByTestId("session-sess-retry").click();
+    await prompt.fill("next");
+    await expect(page.getByTestId("composer-effort")).toHaveCount(0);
+    await fits(`Codex, list ${list}`);
+  }
+  // Send is operable where it is: the click reaches it and the prompt goes.
+  await composer.getByRole("button", { name: /^Send/ }).click();
+  await expect(prompt).toHaveValue("");
+  // Below 900 px the inspector collapses; with the list summoned the centre
+  // is narrower than at 1280 and the row still fits.
+  await page.setViewportSize({ width: 860, height: 720 });
+  await expect(page.getByTestId("shell-v2")).toHaveAttribute("data-narrow", "true");
+  await fire(page, "ac:toggle-sidebar");
+  await page.getByTestId("session-sess-auth").click();
+  await prompt.fill("next");
+  await fits("Claude, narrow window with the list open");
+});
+
+test("U4b: Agent tasks lists the session's subagents and background commands, read-only", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions-agent-tasks");
+  await expect(page.getByRole("tab", { name: "Agent tasks" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const view = page.getByTestId("agent-tasks");
+  await expect(view).toBeVisible();
+  const subagents = view.getByRole("region", { name: "Subagents" });
+  const commands = view.getByRole("region", { name: "Background commands" });
+  // Newest first; a task with no end, on a live session, is running.
+  await expect(subagents.getByRole("listitem")).toHaveCount(2);
+  await expect(subagents.getByRole("listitem").first()).toContainText("Review the limiter tests");
+  await expect(subagents.getByRole("listitem").first()).toContainText("Running");
+  await expect(subagents.getByRole("listitem").last()).toContainText("Completed");
+  await expect(commands.getByRole("listitem")).toHaveCount(2);
+  await expect(commands).toContainText("npm run dev -- --port 5173");
+  await expect(commands).toContainText("Failed");
+  // What does not exist is said, not left blank.
+  await expect(page.getByTestId("agent-tasks-todo")).toContainText("no task-list tool");
+  // Read-only: the one button re-reads; nothing starts or stops a task.
+  await expect(view.getByRole("button")).toHaveCount(1);
+  await expect(view.getByRole("button", { name: "Refresh" })).toBeVisible();
+});
+
+test("U4b: a task with no end is running only while the agent's own process is alive", async ({
+  page,
+}) => {
+  // No agent process is found for this conversation (the fixtures' default):
+  // the terminal is live, but nothing says the agent in it still is.
+  await openV2(page, "app-v2--sessions");
+  await page.getByRole("tab", { name: "Agent tasks" }).click();
+  const first = page
+    .getByTestId("agent-tasks")
+    .getByRole("region", { name: "Subagents" })
+    .getByRole("listitem")
+    .first();
+  await expect(first).toContainText("Review the limiter tests");
+  await expect(first).toContainText("No end recorded");
+  await expect(page.getByTestId("agent-tasks")).not.toContainText("Running");
+});
+
+test("U5a: three line comments on the diff go to the agent as one prompt, in order, and into the ledger", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions-changes");
+  await expect(page.getByTestId("review-hint")).toContainText("Click a line number");
+  const comment = async (line: number, text: string) => {
+    await page.getByRole("button", { name: `Comment on src/api.ts:${line}`, exact: true }).click();
+    const box = page.getByRole("textbox", { name: `Comment on src/api.ts:${line}` });
+    await expect(box).toBeFocused();
+    await box.fill(text);
+    await page.getByRole("button", { name: "Add comment" }).click();
+    await expect(box).toHaveCount(0);
+  };
+  // Written out of order, on purpose.
+  await comment(16, "Say which status in the message");
+  await comment(12, "Keep the header on one line");
+  // The keyboard adds one too.
+  await page.getByRole("button", { name: "Comment on src/api.ts:14", exact: true }).click();
+  const third = page.getByRole("textbox", { name: "Comment on src/api.ts:14" });
+  await third.fill("Why a new error type?");
+  await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
+  await third.press("Control+Enter");
+  await expect(third).toHaveCount(0);
+
+  const bar = page.getByTestId("review-bar");
+  await expect(bar).toContainText("3 review comments");
+  // The list is folded until asked for: the diff is what is being read.
+  await expect(bar.getByRole("listitem")).toHaveCount(0);
+  await bar.getByRole("button", { name: "Show" }).click();
+  // Read in file order, top to bottom, whatever order they were written in.
+  await expect(bar.getByRole("listitem")).toHaveText([
+    /src\/api\.ts:12.*Keep the header/s,
+    /src\/api\.ts:14.*Why a new error type/s,
+    /src\/api\.ts:16.*Say which status/s,
+  ]);
+  // A line with a comment says so to a screen reader.
+  await expect(
+    page.getByRole("button", { name: "Comment on src/api.ts:12 (1 already)" }),
+  ).toBeVisible();
+  // The removed side of a replaced line takes a comment too, on the old file.
+  await expect(
+    page.getByRole("button", { name: "Comment on src/api.ts:13 (removed line)", exact: true }),
+  ).toBeVisible();
+  // One can be taken back before sending.
+  await bar.getByRole("button", { name: "Remove the comment on src/api.ts:14" }).click();
+  await expect(bar).toContainText("2 review comments");
+  await comment(14, "Why a new error type?");
+
+  await page.getByTestId("review-send").click();
+  // One ledger line for the batch, with the three references in order.
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const log = (
+          window as unknown as {
+            __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+          }
+        ).__fixtures.invokeLog.filter((l) => l.cmd === "testigo_review_comments");
+        return log.map((l) =>
+          (l.args.comments as { path: string; line: number; side: string }[]).map(
+            (c) => `${c.path}:${c.line}:${c.side}`,
+          ),
+        );
+      }),
+    )
+    .toEqual([["src/api.ts:12:new", "src/api.ts:14:new", "src/api.ts:16:new"]]);
+  await expect(bar).toHaveCount(0);
+  await expect(page.getByTestId("review-hint")).toBeVisible();
+  // One prompt, waiting in the session's queue like any other the human wrote.
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  const queue = page.getByTestId("prompt-queue").getByRole("listitem");
+  await expect(queue).toHaveCount(1);
+  await expect(queue).toContainText("Review comments on the current changes (3):");
+  const text = (await queue.textContent()) ?? "";
+  const order = ["1. src/api.ts:12", "2. src/api.ts:14", "3. src/api.ts:16"].map((r) =>
+    text.indexOf(r),
+  );
+  expect(order.every((i) => i >= 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+});
+
+test("U5b: the diff can be scoped to the last finished turn, taken between its two snapshots", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions-changes-last-turn");
+  const scope = page.getByRole("group", { name: "Diff scope" });
+  await expect(scope.getByRole("button", { name: "all changes" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByTestId("scope-last-turn").click();
+  const panel = page.getByTestId("last-turn-scope");
+  // The last turn that ENDED: the one running now is said, not shown.
+  await expect(panel).toContainText("Changed by the last finished turn:");
+  await expect(panel).toContainText("A newer turn is running");
+  const file = panel.getByRole("button", { name: /tests\/retry\.test\.ts/ });
+  await expect(file).toHaveAttribute("aria-pressed", "true");
+  // The diff comes from the two snapshots the ledger recorded for that turn.
+  await expect
+    .poll(async () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+            }
+          ).__fixtures.invokeLog.find((l) => l.cmd === "git_diff_turn_file")?.args,
+      ),
+    )
+    .toEqual({
+      file: "tests/retry.test.ts",
+      preSha: "a1".repeat(20),
+      postSha: "b2".repeat(20),
+    });
+  await expect(page.getByText("gives up after the ceiling")).toBeVisible();
+  // A line of the turn's diff takes a review comment like any other.
+  await expect(
+    page.getByRole("button", { name: "Comment on tests/retry.test.ts:3", exact: true }),
+  ).toBeVisible();
+  // Back to everything not committed.
+  await scope.getByRole("button", { name: "all changes" }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByText("gives up after the ceiling")).toHaveCount(0);
+});
+
+test("U5b: with no finished turn that has both snapshots, last turn says so instead of an empty diff", async ({
+  page,
+}) => {
+  // The default fixtures' turns carry no snapshots.
+  await openV2(page, "app-v2--sessions-changes");
+  await page.getByTestId("scope-last-turn").click();
+  await expect(page.getByTestId("last-turn-none")).toContainText("No finished turn to show yet");
+});
+
+test("U6a: the pull request is created from Changes — a proposed, editable message and one explicit click", async ({
+  page,
+}) => {
+  // Tall enough for the commit row: at the default height the terminal
+  // drawer covers the bottom of the changes list.
+  await page.setViewportSize({ width: 1280, height: 1200 });
+  await openV2(page, "app-v2--sessions-changes-no-pr");
+  const calls = (cmd: string) =>
+    page.evaluate(
+      (c) =>
+        (
+          window as unknown as {
+            __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+          }
+        ).__fixtures.invokeLog
+          .filter((l) => l.cmd === c)
+          .map((l) => l.args),
+      cmd,
+    );
+  await page.getByTestId("create-pr-open").click();
+  const dialog = page.getByRole("dialog", { name: "Create pull request" });
+  await expect(dialog).toContainText("ac/fix-auth-test → main · 1 commit");
+  // Proposed, not sent: opening the dialog publishes nothing.
+  const title = dialog.getByRole("textbox", { name: "Title" });
+  await expect(title).toHaveValue("Fix auth test");
+  await expect(title).toBeFocused();
+  const body = dialog.getByRole("textbox", { name: "Description" });
+  await expect(body).toHaveValue(/## Evidence[\s\S]*\| `a1b2c3d` \| yes \| verified \|/);
+  await expect(page.getByTestId("create-pr-note")).toContainText("your own gh login");
+  expect(await calls("pr_create")).toEqual([]);
+  expect(await calls("git_push")).toEqual([]);
+  // No title, no pull request.
+  await title.fill("   ");
+  await expect(page.getByTestId("create-pr-submit")).toBeDisabled();
+  // The human's words are what is sent.
+  await title.fill("Fix the expired fixture token");
+  await body.fill("Edited by hand.\n\nSecond line.");
+  await dialog.getByRole("checkbox", { name: "Create as a draft" }).click();
+  await page.getByTestId("create-pr-submit").click();
+  await expect
+    .poll(() => calls("pr_create"))
+    .toEqual([
+      {
+        title: "Fix the expired fixture token",
+        body: "Edited by hand.\n\nSecond line.",
+        base: "main",
+        draft: true,
+      },
+    ]);
+  // The branch is published before gh is asked to create anything.
+  const order = await page.evaluate(() =>
+    (window as unknown as { __fixtures: { invokeLog: { cmd: string }[] } }).__fixtures.invokeLog
+      .map((l) => l.cmd)
+      .filter((c) => c === "git_push" || c === "pr_create"),
+  );
+  expect(order).toEqual(["git_push", "pr_create"]);
+  await expect(dialog).toHaveCount(0);
+});
+
+test("U6a: text that looks like it holds a credential is masked and shown back before anything leaves", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 1200 });
+  await openV2(page, "app-v2--sessions-changes-no-pr");
+  type Fx = {
+    __fixtures: {
+      setFixture: (cmd: string, v: unknown) => void;
+      invokeLog: { cmd: string; args: Record<string, unknown> }[];
+    };
+  };
+  // The backend's redactor finds something in what the human typed.
+  await page.evaluate(() =>
+    (window as unknown as Fx).__fixtures.setFixture("pr_redact", {
+      title: "Rotate the key",
+      body: "key: [REDACTED]",
+      changed: true,
+    }),
+  );
+  await page.getByTestId("create-pr-open").click();
+  const dialog = page.getByRole("dialog", { name: "Create pull request" });
+  const body = dialog.getByRole("textbox", { name: "Description" });
+  await dialog.getByRole("textbox", { name: "Title" }).fill("Rotate the key");
+  await body.fill("key: sk-live-not-a-real-one");
+  await page.getByTestId("create-pr-submit").click();
+  // The human gets the masked text to read; the dialog stays open.
+  await expect(page.getByTestId("create-pr-masked")).toContainText("Nothing was pushed or created");
+  await expect(body).toHaveValue("key: [REDACTED]");
+  const sent = await page.evaluate(() =>
+    (window as unknown as Fx).__fixtures.invokeLog
+      .map((l) => l.cmd)
+      .filter((c) => c === "git_push" || c === "pr_create" || c === "git_attach_proof"),
+  );
+  expect(sent).toEqual([]);
+  // Sent again as masked: now it goes, with the text the human last read.
+  await page.evaluate(() =>
+    (window as unknown as Fx).__fixtures.setFixture("pr_redact", {
+      title: "Rotate the key",
+      body: "key: [REDACTED]",
+      changed: false,
+    }),
+  );
+  await page.getByTestId("create-pr-submit").click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as Fx).__fixtures.invokeLog.find((l) => l.cmd === "pr_create")?.args,
+      ),
+    )
+    .toMatchObject({ title: "Rotate the key", body: "key: [REDACTED]" });
+});
+
+test("U6a: Create PR is offered or not for the branch on stage, not for the one last asked about", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 1200 });
+  // The PR the store holds belongs to another branch than the one checked
+  // out (the fixtures' default): this branch has none, so it can be created.
+  await openV2(page, "app-v2--sessions-changes");
+  await expect(page.getByTestId("create-pr-open")).toBeEnabled();
+  // The checked-out branch is the one with the pull request: not offered.
+  await openV2(page, "app-v2--sessions-changes-with-pr");
+  await expect(page.getByTestId("create-pr-open")).toBeDisabled();
+});
+
+test("U6b: the worktrees view lists every worktree and removes one only after its own confirmation", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--panel-worktrees");
+  const panel = page.getByTestId("worktrees-panel");
+  await expect(panel.getByRole("listitem")).toHaveCount(3);
+  // The session's worktree: its session and its branch's pull request.
+  const retry = page.getByTestId("worktree-ac/retry-path");
+  await expect(retry.getByTestId("worktree-pr")).toHaveText("#52 · CI green");
+  await expect(retry.getByRole("button", { name: "Open session" })).toBeVisible();
+  // One the console did not make: listed, with no exit offered.
+  const foreign = page.getByTestId("worktree-fanout/fo-demo-1/p1");
+  await expect(foreign.getByRole("button")).toHaveCount(0);
+  // One left with no session: discarding it says what would be lost, and
+  // nothing is removed until the button in the dialog is pressed.
+  const orphan = page.getByTestId("worktree-agent/flaky-login");
+  await expect(orphan.getByText("no session")).toBeVisible();
+  await orphan.getByRole("button", { name: "Discard…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Discard session worktree" });
+  await expect(dialog.getByText("3 uncommitted files will be lost")).toBeVisible();
+  const discards = () =>
+    page.evaluate(() =>
+      (
+        window as unknown as {
+          __fixtures: { invokeLog: { cmd: string; args: Record<string, unknown> }[] };
+        }
+      ).__fixtures.invokeLog
+        .filter((e) => e.cmd === "worktree_discard")
+        .map((e) => e.args),
+    );
+  expect(await discards()).toEqual([]);
+  await dialog.getByRole("button", { name: "Discard worktree + branch" }).click();
+  await expect(dialog).toBeHidden();
+  expect(await discards()).toEqual([
+    {
+      path: "/home/demo/.cache/agent-console/worktrees/demo-playground-1a2b3c4d/flaky-login",
+      branch: "agent/flaky-login",
+      deleteBranch: true,
+    },
+  ]);
 });
