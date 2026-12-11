@@ -445,6 +445,31 @@ pub fn clear_pending_move(project_root: &str) {
     }
 }
 
+/// Where the project that used to live at `old_path` lives now.
+///
+/// Some only when nothing is left to guess: `old_path` is not there, exactly
+/// one project has it among its former paths, and that project lives at
+/// exactly one path, which exists. Anything else is None. Read-only.
+pub fn moved_to(old_path: &str) -> Option<String> {
+    if is_dir(old_path) {
+        return None;
+    }
+    let dir = data_dir().ok()?;
+    let mut state = STATE.lock();
+    let file = load(&dir, &mut state).ok()?;
+    let mut owners = file.projects.iter().filter(|p| {
+        p.former_paths.iter().any(|x| x == old_path) && !p.paths.iter().any(|x| x == old_path)
+    });
+    let owner = owners.next()?;
+    if owners.next().is_some() {
+        return None;
+    }
+    match &owner.paths[..] {
+        [now] if is_dir(now) => Some(now.clone()),
+        _ => None,
+    }
+}
+
 /// The adoption by hand this project's ledger has not recorded yet.
 pub fn pending_adoption(project_root: &str) -> Option<PendingAdoption> {
     let dir = data_dir().ok()?;
@@ -933,6 +958,10 @@ mod tests {
         assert_eq!(recorded[0].payload["decidedAt"], 5);
         assert_eq!(pending_adoption(&s(&plain2)), None);
         assert!(testigo.verify(&s(&plain2)).unwrap().ok);
+        // What was kept under the old path (scheduler jobs) can follow too.
+        assert_eq!(moved_to(&s(&plain)), Some(s(&plain2)));
+        assert_eq!(moved_to(&s(&plain2)), None, "a folder that is there");
+        assert_eq!(moved_to(&s(&a)), None, "a path another project lives at");
 
         // ---- adopted while witnessing is off: owed until it is back on ----
         let (w1, w2) = (base.join("w1"), base.join("w2"));

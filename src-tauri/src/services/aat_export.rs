@@ -336,7 +336,7 @@ fn map_kind(e: &ProofEvent) -> Mapped {
                 phase: "pre_execution",
             }
         }
-        "history_adopted" => Mapped {
+        "history_adopted" | "jobs_moved" => Mapped {
             action_type: "decision",
             outcome: "success",
             phase: "pre_execution",
@@ -841,6 +841,7 @@ Mapping from the Testigo ledger (the console's native chain):
 | verification_decision | decision | post_execution | success (accept) / escalated (evidence_requested) |
 | trust_decision | decision | pre_execution | success (trusted) / denied (declined) |
 | history_adopted | decision | pre_execution | success (the ledger continues at another path: a moved repository followed by the console, or a history the human gave to this folder) |
+| jobs_moved | decision | pre_execution | success (the console moved the project's scheduled jobs to the folder its history lives at now, the old path being gone) |
 | policy_set | decision | pre_execution | success (the approval policy in force; its hash rides on later approval_decision lines) |
 | signing_key_created | lifecycle (first key) / decision (the human replaced a key the keychain lost, or accepted one the keychain holds that this install had not announced: `reason` says which) | pre_execution | success (key ids only; `previousKeyId` names the key earlier packets carry) |
 | pr_created | decision | post_execution | success (the human created the pull request from the console, through their own `gh`) |
