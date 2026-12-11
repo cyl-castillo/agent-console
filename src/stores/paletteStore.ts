@@ -376,6 +376,14 @@ const ACTIONS: PaletteAction[] = [
     run: () => emit("ac:copy-project-path", null),
   },
   {
+    id: "project.adopt_history",
+    label: "Adopt History of…",
+    hint: "Give this project the ledger and activity of a folder that was moved or renamed",
+    keywords: ["history", "ledger", "moved", "renamed", "orphan", "testigo", "adopt"],
+    available: () => !!useSessionStore.getState().project,
+    run: () => emit("ac:open-adopt-history", null),
+  },
+  {
     id: "auth.claude_login",
     label: "Fix Claude login",
     hint: "Open a terminal running claude to repair an expired login",

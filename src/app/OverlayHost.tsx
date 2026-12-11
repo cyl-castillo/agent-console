@@ -1,3 +1,4 @@
+import { AdoptHistoryDialog } from "../components/AdoptHistoryDialog";
 import { AboutModal } from "../components/AboutModal";
 import { ApprovalModal } from "../components/ApprovalModal";
 import { CommandPalette } from "../components/CommandPalette";
@@ -38,6 +39,9 @@ export function OverlayHost({ withProject }: { withProject: boolean }) {
       )}
       {open.shortcuts && <ShortcutsModal onClose={() => hide("shortcuts")} />}
       {withProject && open.modules && <ModulesModal onClose={() => hide("modules")} />}
+      {withProject && open.adoptHistory && (
+        <AdoptHistoryDialog onClose={() => hide("adoptHistory")} />
+      )}
       {open.wizard && <WelcomeWizard onClose={() => hide("wizard")} />}
       <UpdateBanner />
       {withProject && modalApprovals && <ApprovalModal />}

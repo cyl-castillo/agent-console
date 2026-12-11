@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::services::persistence::project_file_key;
+use crate::services::project_index;
 
 /// Per-verdict score step. Ten net verdicts saturate the nudge.
 const NUDGE_STEP: f32 = 0.003;
@@ -86,7 +86,7 @@ fn feedback_dir() -> AppResult<PathBuf> {
 fn file_path(project_root: &str) -> AppResult<PathBuf> {
     // Same key scheme as the semantic index — the two files describe the same
     // corpus and should sit recognizably side by side on disk.
-    Ok(feedback_dir()?.join(format!("{}.json", project_file_key(project_root))))
+    Ok(feedback_dir()?.join(format!("{}.json", project_index::file_key(project_root))))
 }
 
 fn load(project_root: &str) -> FeedbackFile {
