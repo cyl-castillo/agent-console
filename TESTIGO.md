@@ -276,7 +276,10 @@ ProofEvent {
   y lo registra en el ledger de la carpeta nueva como `jobs_moved {from, to, jobs, count, movedAt,
   policy}` (actor `console`, `unbound`). El registro queda pendiente en `scheduler.json` (`owed_moves`,
   en la misma escritura que el movimiento) hasta estar en disco: con el testigo apagado o el ledger
-  sin escritura se reintenta en cada tick. No abre ningún camino nuevo de lanzamiento: cada corrida
+  sin escritura se reintenta en cada tick. Si el proyecto volvió a moverse antes de registrarse, el
+  registro se escribe en el ledger de la carpeta donde vive ahora, con el `from` y `to` originales; si
+  no se sabe dónde vive, sigue pendiente (nunca va a un ledger sin proyecto). Una sola pasada de
+  registro a la vez, así el tick y un listado no lo escriben dos veces. No abre ningún camino nuevo de lanzamiento: cada corrida
   sigue pidiendo `launch_permit` sobre la carpeta donde corre, y la confianza es por carpeta. Export
   IETF: decision / success, fase pre_execution. Código: `scheduler_service.rs`
   (`follow_moved`, `record_owed_moves`), `project_index::moved_to`.

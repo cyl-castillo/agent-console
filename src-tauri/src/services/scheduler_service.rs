@@ -207,6 +207,10 @@ pub struct SchedulerService {
     /// Serializes job execution to a global concurrency cap of 1, so the tick
     /// loop and an explicit run-now never run two agents at once.
     run_lock: Mutex<()>,
+    /// Held for a whole pass of `record_owed_moves`, so two callers (the tick
+    /// and a listing) never write the same owed record twice. Always taken
+    /// before `lock`, never while holding it.
+    drain_lock: Mutex<()>,
     started: Mutex<bool>,
     /// Global kill-switch: when true, the tick loop and event firing run nothing
     /// (an explicit run-now still works — it's a deliberate manual override).
@@ -225,6 +229,7 @@ impl SchedulerService {
         Self {
             lock: Mutex::new(()),
             run_lock: Mutex::new(()),
+            drain_lock: Mutex::new(()),
             started: Mutex::new(false),
             paused: AtomicBool::new(load_paused_flag()),
         }
@@ -366,7 +371,14 @@ impl SchedulerService {
     /// project, or a ledger that cannot be written, it is tried again on the
     /// next call. A crash between the record and clearing the debt can write
     /// the record twice; it cannot lose it.
+    ///
+    /// The record goes to the project's own ledger. If the project has moved
+    /// again since (the folder the jobs went to is gone), that is the ledger
+    /// at the folder it lives at now, with the original `from` and `to`; if
+    /// nothing says where it lives, the move stays owed rather than being
+    /// written to a ledger no project has.
     pub fn record_owed_moves(&self, testigo: &crate::services::testigo_service::TestigoService) {
+        let _drain = self.drain_lock.lock();
         let owed = {
             let _g = self.lock.lock();
             match Self::load_file() {
@@ -375,9 +387,18 @@ impl SchedulerService {
             }
         };
         for m in owed {
-            if let Err(e) =
-                testigo.on_jobs_moved(&m.to, now_ms() as i64, &m.from, &m.job_ids, m.moved_at_ms)
-            {
+            let Some(home) = Self::lives_at(&m.to) else {
+                tracing::warn!("scheduler: jobs_moved is owed: its project's folder is gone");
+                continue;
+            };
+            if let Err(e) = testigo.on_jobs_moved(
+                &home,
+                now_ms() as i64,
+                &m.from,
+                &m.to,
+                &m.job_ids,
+                m.moved_at_ms,
+            ) {
                 tracing::warn!("scheduler: jobs_moved is owed, not written: {e}");
                 continue;
             }
@@ -392,6 +413,20 @@ impl SchedulerService {
                 }
             }
         }
+    }
+
+    /// The folder the project that was at `path` lives at now: `path` itself
+    /// while it is there, else wherever the index says it moved to (it may
+    /// have moved more than once).
+    fn lives_at(path: &str) -> Option<String> {
+        let mut at = path.to_string();
+        for _ in 0..8 {
+            if Path::new(&at).is_dir() {
+                return Some(at);
+            }
+            at = crate::services::project_index::moved_to(&at)?;
+        }
+        None
     }
 
     /// Create (or replace, if the id already exists) a job. Fills id/created_at
@@ -788,11 +823,13 @@ impl SchedulerService {
 
     /// Jobs follow a project that moved, and the ledger hears about it.
     fn follow_and_record(&self, app: &AppHandle) {
-        if matches!(self.follow_moved(), Ok(true)) {
-            let _ = app.emit("scheduler://jobs_changed", serde_json::json!({}));
-        }
+        let moved = matches!(self.follow_moved(), Ok(true));
         let state = app.state::<AppState>();
         self.record_owed_moves(&state.testigo);
+        // After the record: the panel answers this by listing again.
+        if moved {
+            let _ = app.emit("scheduler://jobs_changed", serde_json::json!({}));
+        }
     }
 
     fn set_next_due(&self, project_root: &str, id: &str, next: Option<u64>) -> AppResult<()> {
@@ -1431,6 +1468,42 @@ mod tests {
         let out = run_action(&b, &at_b[0].action);
         assert_eq!(out.status, "error");
         assert!(out.output.contains("not trusted yet"), "{}", out.output);
+
+        // ---- it moves again before the first move was recorded ------------
+        let (g, h, i) = (base.join("g"), base.join("h"), base.join("i"));
+        repo(&g);
+        prompt(&g, 2);
+        let twice = svc.create(&s(&g), job("", "moves twice")).unwrap();
+        fs::rename(&g, &h).unwrap();
+        assert_eq!(svc.list(&s(&h)).unwrap().len(), 1);
+        fs::rename(&h, &i).unwrap();
+        // Nobody has opened the newest folder: the first move has no ledger
+        // to go to, and it is not written to one that no project has.
+        svc.record_owed_moves(&testigo);
+        assert_eq!(owed().len(), 1, "still owed");
+        assert_eq!(svc.list(&s(&i)).unwrap().len(), 1);
+        assert_eq!(owed().len(), 2, "the second move is one of its own");
+        // Two passes at once (the tick and a listing): each record once.
+        std::thread::scope(|t| {
+            t.spawn(|| svc.record_owed_moves(&testigo));
+            t.spawn(|| svc.record_owed_moves(&testigo));
+        });
+        assert!(owed().is_empty());
+        let rec = moved(&i);
+        assert_eq!(rec.len(), 2, "both in the ledger of the project");
+        let ends: Vec<(String, String)> = rec
+            .iter()
+            .map(|e| {
+                (
+                    e.payload["from"].as_str().unwrap().to_string(),
+                    e.payload["to"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert!(ends.contains(&(s(&g), s(&h))), "with the ends it had");
+        assert!(ends.contains(&(s(&h), s(&i))));
+        assert_eq!(rec[0].payload["jobs"][0], twice.id);
+        assert!(testigo.verify(&s(&i)).unwrap().ok);
 
         // ---- witnessing off at the new folder: owed until it is back on ---
         let (c, d) = (base.join("c"), base.join("d"));

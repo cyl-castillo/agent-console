@@ -1816,11 +1816,15 @@ impl TestigoService {
     /// The scheduler moved this project's jobs here from the path it used to
     /// live at (`SchedulerService::follow_moved`). The console decided that
     /// on the person's behalf, so it is on the record with its policy.
+    /// `to` is where the jobs went; it is `project_root` unless the project
+    /// has moved again since, and then the record is still written in the
+    /// project's own ledger, at the folder it lives at now.
     pub fn on_jobs_moved(
         &self,
         project_root: &str,
         ts: i64,
         from: &str,
+        to: &str,
         job_ids: &[String],
         moved_at: u64,
     ) -> AppResult<ProofEvent> {
@@ -1837,7 +1841,7 @@ impl TestigoService {
             "console",
             json!({
                 "from": from,
-                "to": project_root,
+                "to": to,
                 "jobs": job_ids,
                 "count": job_ids.len(),
                 "movedAt": moved_at,
