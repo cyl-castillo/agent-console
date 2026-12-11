@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { Menu, type MenuItemDef } from "../../../ui/Menu";
 import { cn } from "@/lib/cn";
+import { interruptedByLabel } from "../../../stores/proofStore";
 import type { TimelineTurn, TimelineTool } from "../../../stores/proofStore";
 import { Chip } from "../../../ui/Chip";
 import { IconButton } from "../../../ui/IconButton";
@@ -348,7 +349,7 @@ export const TurnBlock = memo(function TurnBlock({
             content={
               turn.superseded
                 ? "Never closed on its own — the next prompt ended it"
-                : "Cut short by Interrupt"
+                : interruptedByLabel(turn.interruptedBy)
             }
           >
             <span>

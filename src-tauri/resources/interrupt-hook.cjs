@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Agent Console hook — Interrupt (turn cut short by the user).
-// Codex 0.150+ fires this INSTEAD of Stop when a top-level turn is interrupted
-// (Esc / Ctrl-C in the TUI): the turn is over, but through a door that never
-// reaches the Stop bridge. Until now such a turn stayed open in the ledger and
+// Codex 0.150+ and Claude 2.1.335+ fire this INSTEAD of Stop when a top-level
+// turn is interrupted (Esc / Ctrl-C in the TUI): the turn is over, but through
+// a door that never reaches the Stop bridge. Until now such a turn stayed open in the ledger and
 // the status pill sat "working" until the decay window gave up — the Codex
 // twin of what StopFailure fixes on the Claude side.
 //
@@ -38,6 +38,9 @@ process.stdin.on("end", () => {
   // Where the turn ran, so the post-turn snapshot captures the right checkout
   // for worktree sessions (a turn can change files before it's cut short).
   if (typeof input.cwd === "string" && input.cwd.length > 0) event.cwd = input.cwd;
+
+  // Claude (2.1.335+) says who cut the turn; only its documented values pass.
+  if (["user", "session", "system"].includes(input.source)) event.by = input.source;
 
   try {
     fs.appendFileSync(path.join(dir, "events.jsonl"), JSON.stringify(event) + "\n");

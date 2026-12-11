@@ -55,10 +55,13 @@ export interface TimelineTurn {
   failed: boolean;
   error?: string;
   errorDetails?: string;
-  /// True when the turn closed through Codex's Interrupt — the user cut it
+  /// True when the turn closed through the engine's Interrupt — it was cut
   /// short. Not a failure (nothing refused it) and not a finish either; the
   /// diff still shows what it had changed by then.
   interrupted: boolean;
+  /// Who cut it, when the engine says so (Claude 2.1.335+): a person,
+  /// another session or the CLI itself. Codex does not say.
+  interruptedBy?: "user" | "session" | "system";
   /// True when the turn never got its own close: the next prompt on the same
   /// terminal ended it (Esc in Claude has no hook; a killed session fires
   /// nothing). Always `interrupted` too.
@@ -156,6 +159,14 @@ export interface TimelineTool {
 
 /// Tool calls kept per turn in the timeline (the count stays exact).
 export const TIMELINE_TOOLS_CAP = 60;
+
+/// How an interrupted turn says who cut it short, for a tooltip or a title.
+export function interruptedByLabel(by: TimelineTurn["interruptedBy"]): string {
+  if (by === "user") return "Cut short by you";
+  if (by === "session") return "Cut short by another session";
+  if (by === "system") return "Cut short by the agent's CLI";
+  return "Cut short by Interrupt";
+}
 
 export interface TimelineCheck {
   command: string;
@@ -452,6 +463,12 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
       t.summaryTruncated = p.summaryTruncated === true;
       t.failed = p.failed === true;
       t.interrupted = p.interrupted === true;
+      if (
+        p.interruptedBy === "user" ||
+        p.interruptedBy === "session" ||
+        p.interruptedBy === "system"
+      )
+        t.interruptedBy = p.interruptedBy;
       t.superseded = p.superseded === true;
       if (typeof p.error === "string") t.error = p.error;
       if (typeof p.errorDetails === "string") t.errorDetails = p.errorDetails;

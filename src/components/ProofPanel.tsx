@@ -1,7 +1,12 @@
 import { useEffect, useState } from "react";
 
 import { profileFor } from "../agents/profiles";
-import { useProofStore, summarizeCases, buildTimeline } from "../stores/proofStore";
+import {
+  useProofStore,
+  summarizeCases,
+  buildTimeline,
+  interruptedByLabel,
+} from "../stores/proofStore";
 import { samePath } from "../lib/sessionCheckout";
 import { unreadableNewerFormatSeq } from "../lib/chainStatus";
 import type { TimelineTurn } from "../stores/proofStore";
@@ -469,7 +474,11 @@ export function ProofPanel() {
                     {t.interrupted && (
                       <span
                         className="wb-hint"
-                        title="The turn was interrupted by the user before it finished"
+                        title={
+                          t.superseded
+                            ? "Never closed on its own — the next prompt ended it"
+                            : interruptedByLabel(t.interruptedBy)
+                        }
                       >
                         {" "}
                         · turn interrupted
