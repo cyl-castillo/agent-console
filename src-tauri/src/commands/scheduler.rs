@@ -21,7 +21,11 @@ fn project_root(state: &State<'_, AppState>) -> AppResult<String> {
 #[tauri::command(async)]
 pub fn scheduler_list(state: State<'_, AppState>) -> AppResult<Vec<Job>> {
     let root = project_root(&state)?;
-    state.scheduler.list(&root)
+    // Listing is where the jobs of a project that moved arrive at its new
+    // folder; the ledger hears about it right away, not at the next tick.
+    let jobs = state.scheduler.list(&root)?;
+    state.scheduler.record_owed_moves(&state.testigo);
+    Ok(jobs)
 }
 
 /// Create (or replace by id) a job.
