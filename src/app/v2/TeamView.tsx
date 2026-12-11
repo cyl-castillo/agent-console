@@ -3,6 +3,7 @@ import { profileFor, asAgentKind } from "../../agents/profiles";
 import { cn } from "../../lib/cn";
 import {
   buildTeam,
+  DENIED_SHOWN,
   taskFailed,
   taskLabel,
   type TeamAgent,
@@ -131,6 +132,32 @@ function AgentCard({
             </p>
           </details>
         </div>
+      )}
+      {agent.denied.length > 0 && (
+        <details
+          className="border-t border-border pt-1.5 text-small"
+          data-testid={`team-agent-${agent.id}-denied`}
+        >
+          <summary className="cursor-pointer text-caption text-[var(--warn-ink)] hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring">
+            {agent.denied.length} action{agent.denied.length === 1 ? "" : "s"} not allowed by the
+            room
+          </summary>
+          <ul className="mb-0 mt-1 flex list-none flex-col gap-1 p-0">
+            {agent.denied.slice(-DENIED_SHOWN).map((line) => (
+              <li
+                key={line}
+                className="break-words rounded-2 bg-surface-2 px-2 py-1 font-mono text-caption text-foreground"
+              >
+                {line}
+              </li>
+            ))}
+          </ul>
+          {agent.denied.length > DENIED_SHOWN && (
+            <p className="mb-0 mt-1 text-caption text-muted-foreground">
+              and {agent.denied.length - DENIED_SHOWN} earlier
+            </p>
+          )}
+        </details>
       )}
       <p className="m-0 text-caption text-faint-foreground">
         {task ? "" : "No task delegated to it · "}

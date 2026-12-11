@@ -27,6 +27,10 @@ export interface TeamAgent {
   question: ConnectorQuestion | null;
   /// Why its task failed, when it did. Shown as written by the room.
   failure: string | null;
+  /// What it tried and the room's permissions refused, oldest first, each
+  /// once ("Bash mv a.txt b.txt"). Known only while the room is open: it
+  /// comes from the live activity, not from the saved room.
+  denied: string[];
 }
 
 /// One line of what happened in the room, oldest first.
@@ -201,9 +205,24 @@ function liveLine(input: TeamInput, id: string): string {
   const mine = input.activities.filter((a) => a.authorId === id);
   const last = mine[mine.length - 1];
   if (!last) return "Starting its turn";
-  if (last.kind === "tool") return [last.label, last.text].filter(Boolean).join(" ");
+  if (last.kind === "tool") return activityLine(last);
   if (last.kind === "thinking") return "Thinking";
+  if (last.kind === "denied") return `Not allowed: ${activityLine(last)}`;
   return "Writing its reply";
+}
+
+const activityLine = (a: RoundtableActivity) => [a.label, a.text].filter(Boolean).join(" ");
+
+/// The most refusals a card lists; a turn that keeps retrying says the rest
+/// as a count.
+export const DENIED_SHOWN = 5;
+
+function deniedBy(input: TeamInput, id: string): string[] {
+  const lines = input.activities
+    .filter((a) => a.authorId === id && a.kind === "denied")
+    .map(activityLine)
+    .filter(Boolean);
+  return [...new Set(lines)];
 }
 
 /// The room as a team: one entry per participant with its state. Pure — the
@@ -266,6 +285,7 @@ export function buildTeam(input: TeamInput): TeamModel {
       task,
       question,
       failure: task && taskFailed(task) ? task.error || "No reason was recorded." : null,
+      denied: deniedBy(input, p.id),
     };
   };
 

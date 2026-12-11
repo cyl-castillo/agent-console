@@ -828,6 +828,9 @@ impl EngineRunner for ClaudeRunner {
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
                     tokens = v.get("usage").map(claude_sum_usage).unwrap_or(0);
+                    for (tool, what) in claude_denials(&v) {
+                        on_activity("denied", &tool, &what);
+                    }
                 }
                 _ => {}
             }
@@ -1294,6 +1297,34 @@ fn codex_sum_usage(u: &Value) -> u64 {
 }
 
 /// A compact one-line summary of a tool call's input for the activity feed.
+/// At most this many refusals of one turn are reported; a turn that keeps
+/// retrying a refused tool would otherwise flood the room.
+const DENIALS_MAX: usize = 20;
+
+/// What `claude -p` refused during the turn, as `(tool, summary)`, read from
+/// the result line's `permission_denials`. A headless run cannot ask, so a
+/// tool its permission mode does not allow is refused by the CLI itself
+/// (since 2.1.340 that includes every `mv` under `acceptEdits`). Absent or
+/// malformed ⇒ nothing.
+pub(crate) fn claude_denials(result: &Value) -> Vec<(String, String)> {
+    result
+        .get("permission_denials")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|d| {
+                    let tool = d.get("tool_name").and_then(Value::as_str)?;
+                    Some((
+                        truncate(tool, 60),
+                        summarize_tool_input(tool, d.get("tool_input")),
+                    ))
+                })
+                .take(DENIALS_MAX)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn summarize_tool_input(name: &str, input: Option<&Value>) -> String {
     let Some(input) = input else {
         return String::new();
@@ -1666,6 +1697,38 @@ mod tests {
         );
         assert_eq!(pick_session_by_title(&raw, "nope", &cwd), None);
         assert_eq!(pick_session_by_title("not json", "x", &cwd), None);
+    }
+
+    #[test]
+    fn claude_denials_come_from_the_result_line_and_tolerate_its_absence() {
+        let result = json!({
+            "type": "result",
+            "result": "I could not rename the file.",
+            "permission_denials": [
+                { "tool_name": "Bash", "tool_use_id": "toolu_1",
+                  "tool_input": { "command": "mv a.txt b.txt" } },
+                { "tool_use_id": "toolu_2" },
+                { "tool_name": "Write", "tool_use_id": "toolu_3",
+                  "tool_input": { "file_path": "/etc/hosts", "content": "x" } }
+            ]
+        });
+        assert_eq!(
+            claude_denials(&result),
+            vec![
+                ("Bash".to_string(), "mv a.txt b.txt".to_string()),
+                ("Write".to_string(), "/etc/hosts".to_string()),
+            ],
+            "an entry with no tool name is skipped; the content is never copied"
+        );
+        assert!(claude_denials(&json!({ "type": "result" })).is_empty());
+        assert!(claude_denials(&json!({ "permission_denials": "no" })).is_empty());
+        let many: Vec<Value> = (0..50)
+            .map(|i| json!({ "tool_name": "Bash", "tool_input": { "command": format!("mv {i} x") } }))
+            .collect();
+        assert_eq!(
+            claude_denials(&json!({ "permission_denials": many })).len(),
+            DENIALS_MAX
+        );
     }
 
     // Live end-to-end through the real `opencode` CLI with the connector
