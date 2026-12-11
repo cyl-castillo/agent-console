@@ -76,18 +76,23 @@ fn send<W: Write>(w: &mut W, msg: &Value) -> AppResult<()> {
     Ok(())
 }
 
-/// Which option answers a permission request under this policy: the most
-/// permissive "allow" the agent offers for tools the policy permits, the
-/// mildest "reject" otherwise. The policy is the human's standing decision
-/// for the turn; nothing here asks.
-pub fn permission_answer(policy: ToolPolicy, tool_kind: &str, options: &[Value]) -> Option<String> {
-    let allowed = match policy {
+/// Whether the turn's policy lets a tool of this kind run.
+pub fn permits(policy: ToolPolicy, tool_kind: &str) -> bool {
+    match policy {
         ToolPolicy::Full => true,
         ToolPolicy::AcceptEdits => !matches!(tool_kind, "execute" | "delete" | "move"),
         ToolPolicy::ReadOnly | ToolPolicy::Plan => {
             matches!(tool_kind, "read" | "search" | "fetch" | "think")
         }
-    };
+    }
+}
+
+/// Which option answers a permission request under this policy: the most
+/// permissive "allow" the agent offers for tools the policy permits, the
+/// mildest "reject" otherwise. The policy is the human's standing decision
+/// for the turn; nothing here asks.
+pub fn permission_answer(policy: ToolPolicy, tool_kind: &str, options: &[Value]) -> Option<String> {
+    let allowed = permits(policy, tool_kind);
     let pick = |kinds: &[&str]| {
         kinds.iter().find_map(|k| {
             options
@@ -257,11 +262,17 @@ pub fn run_turn<R: BufRead, W: Write>(
                     .cloned()
                     .unwrap_or_default();
                 let answer = permission_answer(req.policy, kind, &options);
-                on_activity(
-                    "permission",
-                    kind,
-                    &format!("{title} → {}", answer.as_deref().unwrap_or("cancelled")),
-                );
+                // A refusal is its own line ("denied"), the same one Claude
+                // and Codex leave, so the room can say what was not allowed.
+                if permits(req.policy, kind) {
+                    on_activity(
+                        "permission",
+                        kind,
+                        &format!("{title} → {}", answer.as_deref().unwrap_or("cancelled")),
+                    );
+                } else {
+                    on_activity("denied", kind, title);
+                }
                 let result = match answer {
                     Some(opt) => json!({ "outcome": { "outcome": "selected", "optionId": opt } }),
                     None => json!({ "outcome": { "outcome": "cancelled" } }),
@@ -579,7 +590,16 @@ mod tests {
             policy: ToolPolicy::AcceptEdits,
             mcp_servers: vec![],
         };
-        run_turn(agent, &mut sent, &req, &|_, _, _| {}, &|_| {}).unwrap();
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let sink = |kind: &str, label: &str, text: &str| {
+            seen.borrow_mut().push(format!("{kind}|{label}|{text}"))
+        };
+        run_turn(agent, &mut sent, &req, &sink, &|_| {}).unwrap();
+        assert_eq!(
+            *seen.borrow(),
+            vec!["denied|execute|rm -rf build".to_string()],
+            "the refusal is reported as what was not allowed"
+        );
         let answer = String::from_utf8(sent)
             .unwrap()
             .lines()

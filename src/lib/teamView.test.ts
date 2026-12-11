@@ -106,6 +106,28 @@ describe("buildTeam", () => {
     expect(team.working).toBe(1);
   });
 
+  it("lists what the room refused an agent, once each, and keeps it after the turn", () => {
+    const denied = (text: string, turnNo = 2) =>
+      activity({ kind: "denied", label: "Bash", text, turn: turnNo });
+    const team = buildTeam(
+      input({
+        activities: [denied("mv a.txt b.txt"), denied("mv a.txt b.txt"), denied("rm -rf build", 3)],
+        turns: [turn({ authorId: "p2", turn: 2 }), turn({ authorId: "p2", turn: 3 })],
+      }),
+    );
+    const codex = team.agents[0];
+    expect(codex.denied).toEqual(["Bash mv a.txt b.txt", "Bash rm -rf build"]);
+    expect(codex.state).not.toBe("working");
+    expect(team.agents[1].denied).toEqual([]);
+  });
+
+  it("a refusal as the last thing an agent did is what its card says", () => {
+    const team = buildTeam(
+      input({ activities: [activity({ kind: "denied", label: "Bash", text: "mv a.txt b.txt" })] }),
+    );
+    expect(team.agents[0].doing).toBe("Not allowed: Bash mv a.txt b.txt");
+  });
+
   it("activity of a closed turn does not make an agent working", () => {
     const team = buildTeam(
       input({

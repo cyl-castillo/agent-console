@@ -1407,11 +1407,12 @@ export interface RoundtableActivity {
   id: string;
   authorId: string;
   turn: number;
-  /// "thinking" | "tool" | "text"
+  /// "thinking" | "tool" | "tool_result" | "text" | "permission" | "denied"
   kind: string;
-  /// For "tool": the tool name. Empty otherwise.
+  /// For "tool" and "denied": the tool name. Empty otherwise.
   label: string;
-  /// For "tool": short arg summary. For "thinking"/"text": the content.
+  /// For "tool": short arg summary. For "denied": what the agent tried and
+  /// the room's permissions refused. For "thinking"/"text": the content.
   text: string;
 }
 
