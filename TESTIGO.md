@@ -214,6 +214,17 @@ ProofEvent {
   espera la decisión (o, si fue "declined", deja el lanzamiento en manos del humano). Export IETF:
   decision / success (trusted) / denied (declined), fase pre_execution. Código: `trust_service.rs`,
   `commands/trust.rs`, `trustStore.ts`, `TrustDecision.tsx`, sección "workspace trust" en Permissions.
+- **El historial sigue al repo, no a la ruta (V1 F2b, 2026-11-19)**: `projects-index.json` guarda, por
+  proyecto, el nombre de archivo de su historial, la ruta donde vive y la huella del repo (commit raíz
+  + `origin` sin credenciales). Un repo que aparece en una ruta nueva mientras la anterior ya no existe
+  conserva su ledger; la consola lo decide sola y lo registra como `history_adopted {mode: "moved",
+  from, to, policy}` (actor `console`, `unbound`) antes del siguiente evento. Lo que no se puede probar
+  (carpeta sin git, repo movido antes de existir el índice) lo decide el humano con la acción
+  `project.adopt_history`: `history_adopted {mode: "manual", from, to, leftBehindEvents}` (actor
+  `human`). Nunca se mueve ni se borra un archivo: el historial que la carpeta tenía queda en disco y
+  puede volver a adoptarse. Las carpetas vinculadas no siguen al repo (son una autorización). Export
+  IETF: decision / success, fase pre_execution. Código: `project_index.rs`, `commands/project.rs`,
+  `AdoptHistoryDialog.tsx`.
 - **Política de aprobaciones como código (COMPETENCIA-2026-10 F6, 2026-10-23)**: un archivo versionado
   en el repo, `.agent-console/policy.json` (`{version:1, rules:[{effect: allow|ask|block, tool: shell|
   edit|read|fetch|mcp, pattern}]}`), compilado a lo que cada engine aplica — Claude `permissions.

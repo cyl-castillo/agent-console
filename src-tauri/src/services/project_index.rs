@@ -75,6 +75,10 @@ pub struct ProjectEntry {
     pub former_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Fingerprint>,
+    /// The paths this history was taken over from when the console followed
+    /// a moved repository by itself, until the ledger has recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_move: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -298,6 +302,7 @@ fn resolve(dir: &Path, state: &mut Option<Cached>, project_root: &str) -> AppRes
             paths: vec![project_root.to_string()],
             former_paths: Vec::new(),
             fingerprint: fp,
+            pending_move: None,
         });
         save(dir, state, file)?;
         return Ok(legacy);
@@ -319,6 +324,10 @@ fn resolve(dir: &Path, state: &mut Option<Cached>, project_root: &str) -> AppRes
         if let [i] = moved[..] {
             let entry = &mut file.projects[i];
             let old = std::mem::replace(&mut entry.paths, vec![project_root.to_string()]);
+            let mut from = entry.pending_move.take().unwrap_or_default();
+            from.extend(old.iter().cloned());
+            from.retain(|p| p != project_root);
+            entry.pending_move = Some(from);
             for p in old {
                 if !entry.former_paths.contains(&p) {
                     entry.former_paths.push(p);
@@ -345,6 +354,7 @@ fn resolve(dir: &Path, state: &mut Option<Cached>, project_root: &str) -> AppRes
         paths: vec![project_root.to_string()],
         former_paths: Vec::new(),
         fingerprint: fp,
+        pending_move: None,
     });
     save(dir, state, file)?;
     Ok(key)
@@ -369,6 +379,251 @@ pub fn file_key(project_root: &str) -> String {
             project_file_key(project_root)
         }
     }
+}
+
+/// The paths the console took this project's history over from by itself
+/// (a moved repository) and the ledger has not recorded yet.
+pub fn pending_move(project_root: &str) -> Option<Vec<String>> {
+    let dir = data_dir().ok()?;
+    let mut state = STATE.lock();
+    let file = load(&dir, &mut state).ok()?;
+    file.projects
+        .into_iter()
+        .find(|p| p.paths.iter().any(|x| x == project_root))?
+        .pending_move
+}
+
+/// The ledger has recorded the move.
+pub fn clear_pending_move(project_root: &str) {
+    let Ok(dir) = data_dir() else { return };
+    let mut state = STATE.lock();
+    let Ok(mut file) = load(&dir, &mut state) else {
+        return;
+    };
+    let mut changed = false;
+    for p in &mut file.projects {
+        if p.paths.iter().any(|x| x == project_root) && p.pending_move.take().is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(e) = save(&dir, &mut state, file) {
+            tracing::warn!("project index: could not clear a recorded move: {e}");
+        }
+    }
+}
+
+// ---- adoption by hand ------------------------------------------------------
+
+/// A history no folder is using, that the human may give to this project.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryCandidate {
+    pub key: String,
+    /// The folder name the history was started under.
+    pub name: String,
+    /// Where it lived, when that is known.
+    pub former_paths: Vec<String>,
+    /// Records in its ledger.
+    pub ledger_events: usize,
+    /// Timestamp (ms) of its last ledger record.
+    pub last_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptableHistories {
+    /// Ledger records this folder already has under its own history. They
+    /// stay on disk when another history is adopted, and can be adopted back.
+    pub current_events: usize,
+    pub candidates: Vec<HistoryCandidate>,
+}
+
+/// What an adoption did, for the ledger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Adoption {
+    pub key: String,
+    pub from: Vec<String>,
+    pub left_behind_events: usize,
+}
+
+/// `<name>-<16 hex>.jsonl`: the only shape a project key has. A key arrives
+/// from a directory listing or from the webview; nothing else names a file.
+fn is_key(key: &str) -> bool {
+    let Some(stem) = key.strip_suffix(".jsonl") else {
+        return false;
+    };
+    let Some((name, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && hash.len() == 16
+        && hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+fn keys_on_disk(dir: &Path) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for (store, suffix) in STORES {
+        let Ok(entries) = fs::read_dir(dir.join(store)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(key) = name.strip_suffix(suffix) else {
+                continue;
+            };
+            if is_key(key) && !keys.iter().any(|k| k == key) {
+                keys.push(key.to_string());
+            }
+        }
+    }
+    keys.sort();
+    keys
+}
+
+/// Count, last timestamp and working directories of a ledger file.
+fn ledger_facts(dir: &Path, key: &str) -> (usize, Option<i64>, Vec<String>) {
+    let Ok(txt) = fs::read_to_string(dir.join("testigo").join(key)) else {
+        return (0, None, Vec::new());
+    };
+    let mut count = 0;
+    let mut last_ts = None;
+    let mut cwds: Vec<String> = Vec::new();
+    for line in txt.lines().filter(|l| !l.trim().is_empty()) {
+        count += 1;
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(ts) = v.get("ts").and_then(|t| t.as_i64()) {
+            last_ts = Some(ts);
+        }
+        if let Some(cwd) = v.pointer("/payload/cwd").and_then(|c| c.as_str()) {
+            if cwds.len() < 64 && !cwds.iter().any(|c| c == cwd) {
+                cwds.push(cwd.to_string());
+            }
+        }
+    }
+    (count, last_ts, cwds)
+}
+
+/// The path a pre-index history was started at: a known folder, or a folder
+/// its own ledger mentions, whose path-derived name is this key.
+fn origin_of(key: &str, cwds: &[String]) -> Option<String> {
+    let recents = crate::services::projects_service::load()
+        .into_iter()
+        .map(|r| r.path);
+    let from_ledger = cwds.iter().flat_map(|c| {
+        Path::new(c)
+            .ancestors()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+    });
+    recents
+        .chain(from_ledger)
+        .find(|p| project_file_key(p) == key)
+}
+
+fn candidates(dir: &Path, file: &IndexFile, own_key: &str) -> Vec<HistoryCandidate> {
+    let mut out = Vec::new();
+    for key in keys_on_disk(dir) {
+        if key == own_key {
+            continue;
+        }
+        let (ledger_events, last_ts, cwds) = ledger_facts(dir, &key);
+        let former_paths = match file.projects.iter().find(|p| p.key == key) {
+            // In use by a folder that is there.
+            Some(p) if p.paths.iter().any(|x| is_dir(x)) => continue,
+            Some(p) => p.paths.iter().chain(&p.former_paths).cloned().collect(),
+            None => match origin_of(&key, &cwds) {
+                // A project that simply has not been opened since the index
+                // exists: its history is its own.
+                Some(origin) if is_dir(&origin) => continue,
+                Some(origin) => vec![origin],
+                None => Vec::new(),
+            },
+        };
+        let name = key.rsplit_once('-').map_or(key.as_str(), |(n, _)| n);
+        out.push(HistoryCandidate {
+            name: name.to_string(),
+            key,
+            former_paths,
+            ledger_events,
+            last_ts,
+        });
+    }
+    out.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then(a.key.cmp(&b.key)));
+    out
+}
+
+/// The histories this project could take over.
+pub fn adoptable(project_root: &str) -> AppResult<AdoptableHistories> {
+    let dir = data_dir()?;
+    let mut state = STATE.lock();
+    let own_key = resolve(&dir, &mut state, project_root)?;
+    let file = load(&dir, &mut state)?;
+    Ok(AdoptableHistories {
+        current_events: ledger_facts(&dir, &own_key).0,
+        candidates: candidates(&dir, &file, &own_key),
+    })
+}
+
+/// Make `key` this project's history, on the human's word. Nothing is moved
+/// or deleted: the history the folder had stays on disk under its own name
+/// and becomes adoptable itself.
+pub fn adopt(project_root: &str, key: &str) -> AppResult<Adoption> {
+    if !is_dir(project_root) {
+        return Err(AppError::Other("the project folder does not exist".into()));
+    }
+    let dir = data_dir()?;
+    let mut state = STATE.lock();
+    let own_key = resolve(&dir, &mut state, project_root)?;
+    let mut file = load(&dir, &mut state)?;
+    let Some(chosen) = candidates(&dir, &file, &own_key)
+        .into_iter()
+        .find(|c| c.key == key)
+    else {
+        return Err(AppError::Other(
+            "that history is in use or does not exist".into(),
+        ));
+    };
+    for p in &mut file.projects {
+        if p.paths.iter().any(|x| x == project_root) {
+            p.paths.retain(|x| x != project_root);
+            p.pending_move = None;
+            if !p.former_paths.iter().any(|x| x == project_root) {
+                p.former_paths.push(project_root.to_string());
+            }
+        }
+    }
+    let fp = fingerprint(project_root);
+    match file.projects.iter_mut().find(|p| p.key == chosen.key) {
+        Some(entry) => {
+            let old = std::mem::replace(&mut entry.paths, vec![project_root.to_string()]);
+            for p in old {
+                if !entry.former_paths.contains(&p) {
+                    entry.former_paths.push(p);
+                }
+            }
+            entry.former_paths.retain(|p| p != project_root);
+            entry.fingerprint = fp;
+            entry.pending_move = None;
+        }
+        None => file.projects.push(ProjectEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            key: chosen.key.clone(),
+            paths: vec![project_root.to_string()],
+            former_paths: chosen.former_paths.clone(),
+            fingerprint: fp,
+            pending_move: None,
+        }),
+    }
+    let left_behind_events = ledger_facts(&dir, &own_key).0;
+    save(&dir, &mut state, file)?;
+    Ok(Adoption {
+        key: chosen.key,
+        from: chosen.former_paths,
+        left_behind_events,
+    })
 }
 
 #[cfg(test)]
@@ -472,6 +727,18 @@ mod tests {
         assert!(after.starts_with(&before), "the old records are untouched");
         let report = testigo.verify(&s(&b)).unwrap();
         assert!(report.ok, "the chain continues across the move");
+        // The console decided that by itself, so the ledger says so, once.
+        let moves: Vec<_> = testigo
+            .list(&s(&b), None, None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "history_adopted")
+            .collect();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].actor, "console");
+        assert_eq!(moves[0].payload["mode"], "moved");
+        assert_eq!(moves[0].payload["from"][0], s(&a));
+        assert_eq!(pending_move(&s(&b)), None);
         assert!(report.total > recorded, "and the new record joined it");
 
         // ---- another project appears at the old path: its own history -----
@@ -521,6 +788,46 @@ mod tests {
             "nothing proves it is the same folder"
         );
         assert!(plain_ledger.exists(), "and its history stays where it was");
+
+        // ---- the human gives the orphaned history to the moved folder -----
+        let offer = adoptable(&s(&plain2)).unwrap();
+        let plain_key = plain_ledger
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let found = offer
+            .candidates
+            .iter()
+            .find(|c| c.key == plain_key)
+            .unwrap();
+        assert_eq!(found.former_paths, vec![s(&plain)]);
+        assert!(found.ledger_events > 0);
+        assert!(
+            !offer
+                .candidates
+                .iter()
+                .any(|x| x.key == project_file_key(&s(&c))),
+            "a history whose folder is there is nobody else's to take"
+        );
+        assert!(adopt(&s(&plain2), "../../etc/passwd").is_err());
+        assert!(adopt(&s(&plain2), &ledger.file_name().unwrap().to_string_lossy()).is_err());
+        let done = adopt(&s(&plain2), &plain_key).unwrap();
+        assert_eq!(done.from, vec![s(&plain)]);
+        assert_eq!(
+            TestigoService::ledger_path(&s(&plain2)).unwrap(),
+            plain_ledger
+        );
+        prompt(&testigo, &s(&plain2), 5);
+        assert!(testigo.verify(&s(&plain2)).unwrap().ok);
+        assert!(
+            !adoptable(&s(&plain2))
+                .unwrap()
+                .candidates
+                .iter()
+                .any(|c| c.key == plain_key),
+            "an adopted history is no longer on offer"
+        );
 
         // ---- history from before the index is adopted under its old name --
         let old = base.join("old");

@@ -573,6 +573,30 @@ impl TestigoService {
                 "testigo: witnessing disabled for this project".into(),
             ));
         }
+        // The console followed a moved repository to this folder by itself:
+        // that decision goes on the record before anything else does.
+        if kind != "history_adopted" {
+            if let Some(from) = crate::services::project_index::pending_move(project_root) {
+                Self::record(
+                    inner,
+                    project_root,
+                    ts,
+                    "unbound".into(),
+                    None,
+                    "history_adopted",
+                    None,
+                    None,
+                    "console",
+                    json!({
+                        "mode": "moved",
+                        "from": from,
+                        "to": project_root,
+                        "policy": "same_repository_and_old_path_gone",
+                    }),
+                )?;
+                crate::services::project_index::clear_pending_move(project_root);
+            }
+        }
         let path = Self::ensure_tail(inner, project_root)?;
         let tail = inner.tails.get(&path).cloned().flatten();
         let (seq, prev_hash) = match tail {
@@ -1579,6 +1603,36 @@ impl TestigoService {
             None,
             "human",
             json!({ "decision": decision, "digest": digest, "surface": counts }),
+        )
+    }
+
+    /// The human gave this folder a history that no folder was using
+    /// (`project_index::adopt`). Recorded in the adopted ledger: from here
+    /// on its records come from another path.
+    pub fn on_history_adopted(
+        &self,
+        project_root: &str,
+        ts: i64,
+        from: &[String],
+        left_behind_events: usize,
+    ) -> AppResult<ProofEvent> {
+        let mut inner = self.inner.lock();
+        Self::record(
+            &mut inner,
+            project_root,
+            ts,
+            "unbound".into(),
+            None,
+            "history_adopted",
+            None,
+            None,
+            "human",
+            json!({
+                "mode": "manual",
+                "from": from,
+                "to": project_root,
+                "leftBehindEvents": left_behind_events,
+            }),
         )
     }
 

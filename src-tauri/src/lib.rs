@@ -276,6 +276,8 @@ pub fn run() {
             commands::teams::teams_list_messages,
             commands::notes::notes_list,
             commands::notes::notes_save,
+            commands::project::project_history_adoptable,
+            commands::project::project_history_adopt,
             commands::trust::trust_status,
             commands::trust::trust_decide,
             commands::policy::policy_status,

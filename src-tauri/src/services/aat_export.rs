@@ -275,6 +275,11 @@ fn map_kind(e: &ProofEvent) -> Mapped {
                 phase: "pre_execution",
             }
         }
+        "history_adopted" => Mapped {
+            action_type: "decision",
+            outcome: "success",
+            phase: "pre_execution",
+        },
         "verification_decision" => {
             let accept = p.get("decision").and_then(Value::as_str) == Some("accept");
             Mapped {
@@ -741,6 +746,7 @@ Mapping from the Testigo ledger (the console's native chain):
 | verification | decision | post_execution | success (verified / checked / no_claim) / failure (claim_contradicted) / partial (unverified_claim, stale_check, unwitnessed) |
 | verification_decision | decision | post_execution | success (accept) / escalated (evidence_requested) |
 | trust_decision | decision | pre_execution | success (trusted) / denied (declined) |
+| history_adopted | decision | pre_execution | success (the ledger continues at another path: a moved repository followed by the console, or a history the human gave to this folder) |
 | policy_set | decision | pre_execution | success (the approval policy in force; its hash rides on later approval_decision lines) |
 | pr_link | lifecycle | post_execution | success (the PR bound to the branch's commits, turns and verdicts) |
 | fanout_result | lifecycle | post_execution | success (N agents on the same prompt in twin worktrees: each one's diff, checks and verdict) |

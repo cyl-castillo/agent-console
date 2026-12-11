@@ -183,3 +183,31 @@ pub fn read_file_text(path: String, state: State<'_, AppState>) -> AppResult<Fil
         }),
     }
 }
+
+/// The histories no folder is using that this project could take over.
+#[tauri::command(async)]
+pub fn project_history_adoptable(
+    project_root: String,
+) -> crate::error::AppResult<crate::services::project_index::AdoptableHistories> {
+    crate::services::project_index::adoptable(&project_root)
+}
+
+/// The human gives this project one of those histories. Witnessed as
+/// `history_adopted` in the adopted ledger.
+#[tauri::command(async)]
+pub fn project_history_adopt(
+    project_root: String,
+    key: String,
+    state: tauri::State<'_, crate::state::AppState>,
+) -> crate::error::AppResult<crate::services::project_index::AdoptableHistories> {
+    let done = crate::services::project_index::adopt(&project_root, &key)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let _ =
+        state
+            .testigo
+            .on_history_adopted(&project_root, ts, &done.from, done.left_behind_events);
+    crate::services::project_index::adoptable(&project_root)
+}

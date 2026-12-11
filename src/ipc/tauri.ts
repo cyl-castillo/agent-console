@@ -100,6 +100,7 @@ import type {
   LabConfig,
   LabSummary,
   TrustStatus,
+  AdoptableHistories,
   PrOverview,
   RemoteStatus,
   FanOut,
@@ -431,6 +432,11 @@ export const ipc = {
   policySave: (projectRoot: string, policyJson: string) =>
     invoke<PolicyStatus>("policy_save", { projectRoot, policyJson }),
   policyApply: (projectRoot: string) => invoke<PolicyStatus>("policy_apply", { projectRoot }),
+  /// Histories no folder is using, and giving one to this project.
+  projectHistoryAdoptable: (projectRoot: string) =>
+    invoke<AdoptableHistories>("project_history_adoptable", { projectRoot }),
+  projectHistoryAdopt: (projectRoot: string, key: string) =>
+    invoke<AdoptableHistories>("project_history_adopt", { projectRoot, key }),
   /// F4: the folder's agent surface and the human's word on it.
   trustStatus: (projectRoot: string) => invoke<TrustStatus>("trust_status", { projectRoot }),
   trustDecide: (projectRoot: string, decision: "trusted" | "declined") =>

@@ -1657,6 +1657,26 @@ export const defaultFixtures: FixtureMap = {
   remote_pending: [],
   remote_devices: [],
   pr_merge: "✓ Pull request #41 will be automatically merged when all requirements are met",
+  project_history_adoptable: {
+    currentEvents: 12,
+    candidates: [
+      {
+        key: "billing_api-3f9c1d2e4a5b6c7d.jsonl",
+        name: "billing_api",
+        formerPaths: ["/home/dev/old/billing-api"],
+        ledgerEvents: 418,
+        lastTs: NOW - d(9),
+      },
+      {
+        key: "scratch-0a1b2c3d4e5f6a7b.jsonl",
+        name: "scratch",
+        formerPaths: [],
+        ledgerEvents: 0,
+        lastTs: null,
+      },
+    ],
+  },
+  project_history_adopt: { currentEvents: 418, candidates: [] },
   trust_status: {
     state: "trusted",
     decision: {

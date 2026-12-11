@@ -464,6 +464,20 @@ export interface TrustStatus {
   state: string;
 }
 
+/// A history no folder is using (mirrors the Rust HistoryCandidate).
+export interface HistoryCandidate {
+  key: string;
+  name: string;
+  formerPaths: string[];
+  ledgerEvents: number;
+  lastTs: number | null;
+}
+export interface AdoptableHistories {
+  /// Ledger records this folder already has under its own history.
+  currentEvents: number;
+  candidates: HistoryCandidate[];
+}
+
 /// F7: the checked-out branch's pull request as the ledger sees it (mirrors
 /// the Rust PrOverview): CI and comments through the user's own `gh`, and
 /// the evidence behind every commit of the branch.
