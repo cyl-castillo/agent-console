@@ -36,6 +36,7 @@ const STORES: &[(&str, &str)] = &[
     ("semantic-index", ".json"),
     ("worklog-marks", ".json"),
     ("memory-feedback", ".json"),
+    ("assistant-log", ""),
 ];
 
 /// What identifies a git repository wherever it is checked out.
