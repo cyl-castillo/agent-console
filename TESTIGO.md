@@ -259,8 +259,12 @@ ProofEvent {
   conserva su ledger; la consola lo decide sola y lo registra como `history_adopted {mode: "moved",
   from, to, policy}` (actor `console`, `unbound`) antes del siguiente evento. Lo que no se puede probar
   (carpeta sin git, repo movido antes de existir el índice) lo decide el humano con la acción
-  `project.adopt_history`: `history_adopted {mode: "manual", from, to, leftBehindEvents}` (actor
-  `human`). Nunca se mueve ni se borra un archivo: el historial que la carpeta tenía queda en disco y
+  `project.adopt_history`: `history_adopted {mode: "manual", from, to, leftBehindEvents, decidedAt}`
+  (actor `human`). La adopción y el registro que debe se guardan juntos en el índice: si el ledger no
+  puede escribirlo en el momento (testigo apagado para el proyecto, archivo sin escritura), queda
+  pendiente y se escribe antes del siguiente evento, una sola vez; `decidedAt` es cuándo decidió la
+  persona. Una ruta que ya no existe y cuyo nombre pasó a otro proyecto (la ruta vieja de un repo
+  movido) tiene un nombre de archivo estable derivado de la ruta, sin entrar al índice. Nunca se mueve ni se borra un archivo: el historial que la carpeta tenía queda en disco y
   puede volver a adoptarse. Las carpetas vinculadas no siguen al repo (son una autorización). Export
   IETF: decision / success, fase pre_execution. Código: `project_index.rs`, `commands/project.rs`,
   `AdoptHistoryDialog.tsx`.

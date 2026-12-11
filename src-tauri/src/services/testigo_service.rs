@@ -571,6 +571,57 @@ impl TestigoService {
         }
     }
 
+    /// Write the `history_adopted` records the project index still owes this
+    /// folder's ledger: an adoption a person made by hand, then a move the
+    /// console followed by itself (in that order: a history is adopted at
+    /// a path before it can move away from it). Each debt is cleared only
+    /// after its record is on disk, so a failure here leaves it owed.
+    fn record_owed_adoptions(inner: &mut Inner, project_root: &str, ts: i64) -> AppResult<()> {
+        use crate::services::project_index;
+        if let Some(owed) = project_index::pending_adoption(project_root) {
+            Self::record(
+                inner,
+                project_root,
+                ts,
+                "unbound".into(),
+                None,
+                "history_adopted",
+                None,
+                None,
+                "human",
+                json!({
+                    "mode": "manual",
+                    "from": owed.from,
+                    "to": owed.to,
+                    "leftBehindEvents": owed.left_behind_events,
+                    "decidedAt": owed.decided_at,
+                }),
+            )?;
+            project_index::clear_pending_adoption(project_root);
+        }
+        if let Some(from) = project_index::pending_move(project_root) {
+            Self::record(
+                inner,
+                project_root,
+                ts,
+                "unbound".into(),
+                None,
+                "history_adopted",
+                None,
+                None,
+                "console",
+                json!({
+                    "mode": "moved",
+                    "from": from,
+                    "to": project_root,
+                    "policy": "same_repository_and_old_path_gone",
+                }),
+            )?;
+            project_index::clear_pending_move(project_root);
+        }
+        Ok(())
+    }
+
     /// Assign seq/prev_hash/hash and append. Called with the lock held so
     /// concurrent writers can't interleave and fork the chain — the whole
     /// point of this ledger is a single linear history per project.
@@ -598,29 +649,10 @@ impl TestigoService {
                 "testigo: witnessing disabled for this project".into(),
             ));
         }
-        // The console followed a moved repository to this folder by itself:
-        // that decision goes on the record before anything else does.
+        // This folder's history came from another path, and the ledger has
+        // not said so yet: that goes on the record before anything else does.
         if kind != "history_adopted" {
-            if let Some(from) = crate::services::project_index::pending_move(project_root) {
-                Self::record(
-                    inner,
-                    project_root,
-                    ts,
-                    "unbound".into(),
-                    None,
-                    "history_adopted",
-                    None,
-                    None,
-                    "console",
-                    json!({
-                        "mode": "moved",
-                        "from": from,
-                        "to": project_root,
-                        "policy": "same_repository_and_old_path_gone",
-                    }),
-                )?;
-                crate::services::project_index::clear_pending_move(project_root);
-            }
+            Self::record_owed_adoptions(inner, project_root, ts)?;
         }
         let path = Self::ensure_tail(inner, project_root)?;
         let tail = inner.tails.get(&path).cloned().flatten();
@@ -1781,34 +1813,22 @@ impl TestigoService {
         )
     }
 
-    /// The human gave this folder a history that no folder was using
-    /// (`project_index::adopt`). Recorded in the adopted ledger: from here
-    /// on its records come from another path.
-    pub fn on_history_adopted(
-        &self,
-        project_root: &str,
-        ts: i64,
-        from: &[String],
-        left_behind_events: usize,
-    ) -> AppResult<ProofEvent> {
+    /// A person just gave this folder a history that no folder was using
+    /// (`project_index::adopt`, which left the record owed in the index).
+    /// Write it now. On failure (witnessing off for this project, a ledger
+    /// that cannot be written) it stays owed and is written before the next
+    /// record; the error says why it is not there yet.
+    pub fn on_history_adopted(&self, project_root: &str, ts: i64) -> AppResult<()> {
         let mut inner = self.inner.lock();
-        Self::record(
-            &mut inner,
-            project_root,
-            ts,
-            "unbound".into(),
-            None,
-            "history_adopted",
-            None,
-            None,
-            "human",
-            json!({
-                "mode": "manual",
-                "from": from,
-                "to": project_root,
-                "leftBehindEvents": left_behind_events,
-            }),
-        )
+        Self::record_owed_adoptions(&mut inner, project_root, ts)?;
+        // Nothing is written while witnessing is off, and nothing fails
+        // either: say that the record is still owed.
+        match crate::services::project_index::pending_adoption(project_root) {
+            Some(_) => Err(AppError::Other(
+                "the adoption is not in the ledger yet".into(),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Record a turn rewind: the working tree was restored to a snapshot and

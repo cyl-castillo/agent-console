@@ -18,6 +18,7 @@ use std::time::SystemTime;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 use crate::services::persistence::{load_json_store, project_file_key, save_json_store};
@@ -80,6 +81,21 @@ pub struct ProjectEntry {
     /// a moved repository by itself, until the ledger has recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_move: Option<Vec<String>>,
+    /// A history a person gave to this folder, until the ledger has recorded
+    /// that they did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_adoption: Option<PendingAdoption>,
+}
+
+/// An adoption by hand that the ledger still owes a `history_adopted` for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAdoption {
+    pub from: Vec<String>,
+    pub to: String,
+    pub left_behind_events: usize,
+    /// When the person decided (ms).
+    pub decided_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -258,6 +274,19 @@ fn fresh_key(legacy: &str) -> String {
     format!("{prefix}-{}.jsonl", &id[..16])
 }
 
+/// The name for a path that is not there and whose path-derived name now
+/// belongs to another project (the old path of a moved repository). Derived
+/// from the path alone, so every lookup answers the same file without the
+/// index remembering a folder that does not exist.
+fn absent_key(project_root: &str, legacy: &str) -> String {
+    let prefix = legacy.rsplit_once('-').map_or("project", |(p, _)| p);
+    let mut h = Sha256::new();
+    h.update(b"agent-console/absent-path\0");
+    h.update(project_root.as_bytes());
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{}.jsonl", &hex[..16])
+}
+
 fn resolve(dir: &Path, state: &mut Option<Cached>, project_root: &str) -> AppResult<String> {
     let mut file = load(dir, state)?;
 
@@ -286,7 +315,7 @@ fn resolve(dir: &Path, state: &mut Option<Cached>, project_root: &str) -> AppRes
     // the way it has always been named and remember nothing.
     if !is_dir(project_root) {
         return Ok(if owned(&file, &legacy) {
-            fresh_key(&legacy)
+            absent_key(project_root, &legacy)
         } else {
             legacy
         });
@@ -304,6 +333,7 @@ fn resolve(dir: &Path, state: &mut Option<Cached>, project_root: &str) -> AppRes
             former_paths: Vec::new(),
             fingerprint: fp,
             pending_move: None,
+            pending_adoption: None,
         });
         save(dir, state, file)?;
         return Ok(legacy);
@@ -356,6 +386,7 @@ fn resolve(dir: &Path, state: &mut Option<Cached>, project_root: &str) -> AppRes
         former_paths: Vec::new(),
         fingerprint: fp,
         pending_move: None,
+        pending_adoption: None,
     });
     save(dir, state, file)?;
     Ok(key)
@@ -414,6 +445,37 @@ pub fn clear_pending_move(project_root: &str) {
     }
 }
 
+/// The adoption by hand this project's ledger has not recorded yet.
+pub fn pending_adoption(project_root: &str) -> Option<PendingAdoption> {
+    let dir = data_dir().ok()?;
+    let mut state = STATE.lock();
+    let file = load(&dir, &mut state).ok()?;
+    file.projects
+        .into_iter()
+        .find(|p| p.paths.iter().any(|x| x == project_root))?
+        .pending_adoption
+}
+
+/// The ledger has recorded the adoption.
+pub fn clear_pending_adoption(project_root: &str) {
+    let Ok(dir) = data_dir() else { return };
+    let mut state = STATE.lock();
+    let Ok(mut file) = load(&dir, &mut state) else {
+        return;
+    };
+    let mut changed = false;
+    for p in &mut file.projects {
+        if p.paths.iter().any(|x| x == project_root) && p.pending_adoption.take().is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(e) = save(&dir, &mut state, file) {
+            tracing::warn!("project index: could not clear a recorded adoption: {e}");
+        }
+    }
+}
+
 // ---- adoption by hand ------------------------------------------------------
 
 /// A history no folder is using, that the human may give to this project.
@@ -438,9 +500,13 @@ pub struct AdoptableHistories {
     /// stay on disk when another history is adopted, and can be adopted back.
     pub current_events: usize,
     pub candidates: Vec<HistoryCandidate>,
+    /// Why this project's adoption is not in the ledger yet, when it is not.
+    /// It is written before the next record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_pending: Option<String>,
 }
 
-/// What an adoption did, for the ledger.
+/// What an adoption did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adoption {
     pub key: String,
@@ -565,13 +631,19 @@ pub fn adoptable(project_root: &str) -> AppResult<AdoptableHistories> {
     Ok(AdoptableHistories {
         current_events: ledger_facts(&dir, &own_key).0,
         candidates: candidates(&dir, &file, &own_key),
+        record_pending: None,
     })
 }
 
 /// Make `key` this project's history, on the human's word. Nothing is moved
 /// or deleted: the history the folder had stays on disk under its own name
 /// and becomes adoptable itself.
-pub fn adopt(project_root: &str, key: &str) -> AppResult<Adoption> {
+///
+/// The index is saved with the adoption still owed to the ledger
+/// (`pending_adoption`): the reassignment and the debt land in one write, so
+/// no failure after this point leaves the adopted chain without its
+/// `history_adopted`.
+pub fn adopt(project_root: &str, key: &str, decided_at: i64) -> AppResult<Adoption> {
     if !is_dir(project_root) {
         return Err(AppError::Other("the project folder does not exist".into()));
     }
@@ -591,12 +663,20 @@ pub fn adopt(project_root: &str, key: &str) -> AppResult<Adoption> {
         if p.paths.iter().any(|x| x == project_root) {
             p.paths.retain(|x| x != project_root);
             p.pending_move = None;
+            p.pending_adoption = None;
             if !p.former_paths.iter().any(|x| x == project_root) {
                 p.former_paths.push(project_root.to_string());
             }
         }
     }
     let fp = fingerprint(project_root);
+    let left_behind_events = ledger_facts(&dir, &own_key).0;
+    let pending = Some(PendingAdoption {
+        from: chosen.former_paths.clone(),
+        to: project_root.to_string(),
+        left_behind_events,
+        decided_at,
+    });
     match file.projects.iter_mut().find(|p| p.key == chosen.key) {
         Some(entry) => {
             let old = std::mem::replace(&mut entry.paths, vec![project_root.to_string()]);
@@ -608,6 +688,7 @@ pub fn adopt(project_root: &str, key: &str) -> AppResult<Adoption> {
             entry.former_paths.retain(|p| p != project_root);
             entry.fingerprint = fp;
             entry.pending_move = None;
+            entry.pending_adoption = pending.clone();
         }
         None => file.projects.push(ProjectEntry {
             id: uuid::Uuid::new_v4().to_string(),
@@ -616,9 +697,9 @@ pub fn adopt(project_root: &str, key: &str) -> AppResult<Adoption> {
             former_paths: chosen.former_paths.clone(),
             fingerprint: fp,
             pending_move: None,
+            pending_adoption: pending.clone(),
         }),
     }
-    let left_behind_events = ledger_facts(&dir, &own_key).0;
     save(&dir, &mut state, file)?;
     Ok(Adoption {
         key: chosen.key,
@@ -742,6 +823,16 @@ mod tests {
         assert_eq!(pending_move(&s(&b)), None);
         assert!(report.total > recorded, "and the new record joined it");
 
+        // ---- the old path, while nothing is there, has one stable name -----
+        let absent = file_key(&s(&a));
+        assert_eq!(absent, file_key(&s(&a)), "the same file on every lookup");
+        assert_ne!(Some(absent.as_str()), ledger.file_name().unwrap().to_str());
+        assert!(is_key(&absent));
+        assert!(
+            !fs::read_to_string(&index).unwrap().contains(&absent),
+            "and the index remembers nothing of a folder that is not there"
+        );
+
         // ---- another project appears at the old path: its own history -----
         repo(&a, None);
         let other = TestigoService::ledger_path(&s(&a)).unwrap();
@@ -811,16 +902,107 @@ mod tests {
                 .any(|x| x.key == project_file_key(&s(&c))),
             "a history whose folder is there is nobody else's to take"
         );
-        assert!(adopt(&s(&plain2), "../../etc/passwd").is_err());
-        assert!(adopt(&s(&plain2), &ledger.file_name().unwrap().to_string_lossy()).is_err());
-        let done = adopt(&s(&plain2), &plain_key).unwrap();
+        assert!(adopt(&s(&plain2), "../../etc/passwd", 5).is_err());
+        assert!(adopt(
+            &s(&plain2),
+            &ledger.file_name().unwrap().to_string_lossy(),
+            5
+        )
+        .is_err());
+        let done = adopt(&s(&plain2), &plain_key, 5).unwrap();
         assert_eq!(done.from, vec![s(&plain)]);
         assert_eq!(
             TestigoService::ledger_path(&s(&plain2)).unwrap(),
             plain_ledger
         );
+        let manual = |root: &Path| -> Vec<crate::services::testigo_service::ProofEvent> {
+            testigo
+                .list(&s(root), None, None)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "history_adopted" && e.payload["mode"] == "manual")
+                .collect()
+        };
+        // The command writes the record at once; the next event adds none.
+        testigo.on_history_adopted(&s(&plain2), 5).unwrap();
         prompt(&testigo, &s(&plain2), 5);
+        let recorded = manual(&plain2);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].actor, "human");
+        assert_eq!(recorded[0].payload["from"][0], s(&plain));
+        assert_eq!(recorded[0].payload["decidedAt"], 5);
+        assert_eq!(pending_adoption(&s(&plain2)), None);
         assert!(testigo.verify(&s(&plain2)).unwrap().ok);
+
+        // ---- adopted while witnessing is off: owed until it is back on ----
+        let (w1, w2) = (base.join("w1"), base.join("w2"));
+        fs::create_dir_all(&w1).unwrap();
+        prompt(&testigo, &s(&w1), 6);
+        let w_ledger = TestigoService::ledger_path(&s(&w1)).unwrap();
+        let w_key = w_ledger.file_name().unwrap().to_string_lossy().to_string();
+        fs::rename(&w1, &w2).unwrap();
+        let off = crate::services::testigo_service::TestigoSettings {
+            witness: false,
+            ..Default::default()
+        };
+        testigo.set_settings(&s(&w2), off.clone()).unwrap();
+        adopt(&s(&w2), &w_key, 7).unwrap();
+        assert!(
+            testigo.on_history_adopted(&s(&w2), 7).is_err(),
+            "the command is told the record is not there"
+        );
+        assert_eq!(pending_adoption(&s(&w2)).unwrap().decided_at, 7);
+        let before_on = fs::read_to_string(&w_ledger).unwrap();
+        assert!(!before_on.contains("history_adopted"));
+        let on = crate::services::testigo_service::TestigoSettings {
+            witness: true,
+            ..off
+        };
+        testigo.set_settings(&s(&w2), on).unwrap();
+        prompt(&testigo, &s(&w2), 8);
+        let recorded = manual(&w2);
+        assert_eq!(recorded.len(), 1, "written once, with the first record");
+        assert_eq!(recorded[0].payload["decidedAt"], 7);
+        let kinds: Vec<String> = testigo
+            .list(&s(&w2), None, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        let at = |k: &str| kinds.iter().position(|x| x == k).unwrap();
+        assert!(at("history_adopted") < at("witness_set"));
+        assert_eq!(pending_adoption(&s(&w2)), None);
+        assert!(testigo.verify(&s(&w2)).unwrap().ok);
+
+        // ---- adopted while the ledger cannot be written: owed, then once --
+        let (f1, f2) = (base.join("f1"), base.join("f2"));
+        fs::create_dir_all(&f1).unwrap();
+        prompt(&testigo, &s(&f1), 9);
+        let f_ledger = TestigoService::ledger_path(&s(&f1)).unwrap();
+        let f_key = f_ledger.file_name().unwrap().to_string_lossy().to_string();
+        fs::rename(&f1, &f2).unwrap();
+        adopt(&s(&f2), &f_key, 10).unwrap();
+        let aside = f_ledger.with_extension("aside");
+        fs::rename(&f_ledger, &aside).unwrap();
+        fs::create_dir(&f_ledger).unwrap();
+        assert!(testigo.on_history_adopted(&s(&f2), 10).is_err());
+        assert!(testigo
+            .on_prompt(&s(&f2), 10, Some("t1"), Some("s1"), Some("x"), None, None)
+            .is_err());
+        assert!(pending_adoption(&s(&f2)).is_some(), "still owed");
+        fs::remove_dir(&f_ledger).unwrap();
+        fs::rename(&aside, &f_ledger).unwrap();
+        prompt(&testigo, &s(&f2), 11);
+        prompt(&testigo, &s(&f2), 12);
+        assert_eq!(manual(&f2).len(), 1, "once, before the first record");
+        assert_eq!(pending_adoption(&s(&f2)), None);
+        assert!(testigo.verify(&s(&f2)).unwrap().ok);
+
+        // ---- an index written before this field existed still reads -------
+        let old_entry: ProjectEntry =
+            serde_json::from_str(r#"{"id":"i","key":"k-0000000000000000.jsonl","paths":["/p"]}"#)
+                .unwrap();
+        assert_eq!(old_entry.pending_adoption, None);
         assert!(
             !adoptable(&s(&plain2))
                 .unwrap()

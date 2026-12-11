@@ -549,6 +549,9 @@ export interface AdoptableHistories {
   /// Ledger records this folder already has under its own history.
   currentEvents: number;
   candidates: HistoryCandidate[];
+  /// After an adoption: why its history_adopted record is not in the ledger
+  /// yet. It is written before the next record.
+  recordPending?: string;
 }
 
 /// F7: the checked-out branch's pull request as the ledger sees it (mirrors

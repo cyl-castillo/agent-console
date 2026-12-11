@@ -43,9 +43,16 @@ export function AdoptHistoryDialog({ onClose }: { onClose: () => void }) {
     if (!root || !chosen) return;
     setBusy(true);
     try {
-      await ipc.projectHistoryAdopt(root, chosen.key);
+      const done = await ipc.projectHistoryAdopt(root, chosen.key);
       void useProofStore.getState().refresh(root);
-      showToast(`This project now continues the history of ${chosen.name}`, "success");
+      if (done.recordPending) {
+        showToast(
+          `This project now continues the history of ${chosen.name}. The ledger could not record the adoption yet (${done.recordPending}); it will be written before the next record.`,
+          "info",
+        );
+      } else {
+        showToast(`This project now continues the history of ${chosen.name}`, "success");
+      }
       onClose();
     } catch (e) {
       setError(String(e));

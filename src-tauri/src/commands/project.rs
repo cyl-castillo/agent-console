@@ -194,20 +194,28 @@ pub fn project_history_adoptable(
 
 /// The human gives this project one of those histories. Witnessed as
 /// `history_adopted` in the adopted ledger.
+///
+/// The adoption and the record it owes are saved together by
+/// `project_index::adopt`. When the record cannot be written right now the
+/// adoption still stands (it is already on disk), so this answers success
+/// with `record_pending` saying why, for the dialog to show: an error here
+/// would tell the person nothing happened.
 #[tauri::command(async)]
 pub fn project_history_adopt(
     project_root: String,
     key: String,
     state: tauri::State<'_, crate::state::AppState>,
 ) -> crate::error::AppResult<crate::services::project_index::AdoptableHistories> {
-    let done = crate::services::project_index::adopt(&project_root, &key)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let _ =
-        state
-            .testigo
-            .on_history_adopted(&project_root, ts, &done.from, done.left_behind_events);
-    crate::services::project_index::adoptable(&project_root)
+    crate::services::project_index::adopt(&project_root, &key, ts)?;
+    let owed = state.testigo.on_history_adopted(&project_root, ts).err();
+    if let Some(e) = &owed {
+        tracing::warn!("testigo: history_adopted is owed, not written: {e}");
+    }
+    let mut out = crate::services::project_index::adoptable(&project_root)?;
+    out.record_pending = owed.map(|e| e.to_string());
+    Ok(out)
 }
