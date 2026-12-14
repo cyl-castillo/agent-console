@@ -184,6 +184,21 @@ const STORE_SCHEMA_VERSION: u32 = 1;
 struct SchedulerFile {
     #[serde(default)]
     by_project: HashMap<String, Vec<Job>>,
+    /// Moves of jobs to a project's new folder that the ledger has not
+    /// recorded yet. Saved in the same write as the move itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owed_moves: Vec<OwedMove>,
+}
+
+/// Jobs that followed their project to another folder, until the ledger of
+/// that project says so (`jobs_moved`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OwedMove {
+    pub from: String,
+    pub to: String,
+    pub job_ids: Vec<String>,
+    pub moved_at_ms: u64,
 }
 
 pub struct SchedulerService {
@@ -192,6 +207,10 @@ pub struct SchedulerService {
     /// Serializes job execution to a global concurrency cap of 1, so the tick
     /// loop and an explicit run-now never run two agents at once.
     run_lock: Mutex<()>,
+    /// Held for a whole pass of `record_owed_moves`, so two callers (the tick
+    /// and a listing) never write the same owed record twice. Always taken
+    /// before `lock`, never while holding it.
+    drain_lock: Mutex<()>,
     started: Mutex<bool>,
     /// Global kill-switch: when true, the tick loop and event firing run nothing
     /// (an explicit run-now still works — it's a deliberate manual override).
@@ -210,6 +229,7 @@ impl SchedulerService {
         Self {
             lock: Mutex::new(()),
             run_lock: Mutex::new(()),
+            drain_lock: Mutex::new(()),
             started: Mutex::new(false),
             paused: AtomicBool::new(load_paused_flag()),
         }
@@ -272,13 +292,141 @@ impl SchedulerService {
     // ---- public API (called by commands) ---------------------------------
 
     pub fn list(&self, project_root: &str) -> AppResult<Vec<Job>> {
+        // Make sure the index has looked at this folder: that is where it
+        // notices that a repository moved here.
+        let _ = crate::services::project_index::file_key(project_root);
         let _g = self.lock.lock();
-        let file = Self::load_file()?;
+        let mut file = Self::load_file()?;
+        if Self::follow_moved_in(&mut file) {
+            Self::write_file(&file)?;
+        }
         Ok(file
             .by_project
             .get(project_root)
             .cloned()
             .unwrap_or_default())
+    }
+
+    // ---- jobs follow a project that moved ---------------------------------
+
+    /// Jobs are kept under the path of their project. When the project's
+    /// history now lives at another folder and the old path is gone
+    /// (`project_index::moved_to`: a moved repository, or a history a person
+    /// gave to another folder), its jobs go with it, state and all.
+    ///
+    /// No job is dropped: one whose id is already taken at the new folder
+    /// gets a new id. Nothing new can start an agent: a run still asks
+    /// `trust_service::launch_permit` on the folder it runs in, and trust is
+    /// given per folder, so a moved job starts nothing until a person has
+    /// trusted the new one.
+    ///
+    /// Each move is left in `owed_moves` in the same write, for
+    /// `record_owed_moves` to put in the ledger. True when anything changed.
+    fn follow_moved_in(file: &mut SchedulerFile) -> bool {
+        let moves: Vec<(String, String)> = file
+            .by_project
+            .keys()
+            .filter_map(|old| {
+                crate::services::project_index::moved_to(old).map(|new| (old.clone(), new))
+            })
+            .collect();
+        for (old, new) in &moves {
+            let jobs = file.by_project.remove(old).unwrap_or_default();
+            if jobs.is_empty() {
+                continue;
+            }
+            let dest = file.by_project.entry(new.clone()).or_default();
+            let mut job_ids = Vec::new();
+            for mut job in jobs {
+                if dest.iter().any(|j| j.id == job.id) {
+                    job.id = uuid::Uuid::new_v4().to_string();
+                }
+                job_ids.push(job.id.clone());
+                dest.push(job);
+            }
+            file.owed_moves.push(OwedMove {
+                from: old.clone(),
+                to: new.clone(),
+                job_ids,
+                moved_at_ms: now_ms(),
+            });
+        }
+        !moves.is_empty()
+    }
+
+    /// Move the jobs of every project that moved. True when anything changed.
+    pub fn follow_moved(&self) -> AppResult<bool> {
+        let _g = self.lock.lock();
+        let mut file = Self::load_file()?;
+        let changed = Self::follow_moved_in(&mut file);
+        if changed {
+            Self::write_file(&file)?;
+        }
+        Ok(changed)
+    }
+
+    /// Put every move the ledger does not know about on the record
+    /// (`jobs_moved`, in the ledger of the folder the jobs went to). A move
+    /// stays owed until its record is on disk: with witnessing off for that
+    /// project, or a ledger that cannot be written, it is tried again on the
+    /// next call. A crash between the record and clearing the debt can write
+    /// the record twice; it cannot lose it.
+    ///
+    /// The record goes to the project's own ledger. If the project has moved
+    /// again since (the folder the jobs went to is gone), that is the ledger
+    /// at the folder it lives at now, with the original `from` and `to`; if
+    /// nothing says where it lives, the move stays owed rather than being
+    /// written to a ledger no project has.
+    pub fn record_owed_moves(&self, testigo: &crate::services::testigo_service::TestigoService) {
+        let _drain = self.drain_lock.lock();
+        let owed = {
+            let _g = self.lock.lock();
+            match Self::load_file() {
+                Ok(f) => f.owed_moves,
+                Err(_) => return,
+            }
+        };
+        for m in owed {
+            let Some(home) = Self::lives_at(&m.to) else {
+                tracing::warn!("scheduler: jobs_moved is owed: its project's folder is gone");
+                continue;
+            };
+            if let Err(e) = testigo.on_jobs_moved(
+                &home,
+                now_ms() as i64,
+                &m.from,
+                &m.to,
+                &m.job_ids,
+                m.moved_at_ms,
+            ) {
+                tracing::warn!("scheduler: jobs_moved is owed, not written: {e}");
+                continue;
+            }
+            let _g = self.lock.lock();
+            let Ok(mut file) = Self::load_file() else {
+                return;
+            };
+            if let Some(i) = file.owed_moves.iter().position(|x| *x == m) {
+                file.owed_moves.remove(i);
+                if let Err(e) = Self::write_file(&file) {
+                    tracing::warn!("scheduler: could not clear a recorded move: {e}");
+                }
+            }
+        }
+    }
+
+    /// The folder the project that was at `path` lives at now: `path` itself
+    /// while it is there, else wherever the index says it moved to (it may
+    /// have moved more than once).
+    fn lives_at(path: &str) -> Option<String> {
+        let mut at = path.to_string();
+        for _ in 0..8 {
+            if Path::new(&at).is_dir() {
+                return Some(at);
+            }
+            at = crate::services::project_index::moved_to(&at)?;
+        }
+        None
     }
 
     /// Create (or replace, if the id already exists) a job. Fills id/created_at
@@ -627,6 +775,7 @@ impl SchedulerService {
     /// jobs are rescheduled forward and recorded as missed. Jobs that never had
     /// a `next_due` (e.g. created while the loop wasn't running) get one.
     fn reconcile(&self, app: &AppHandle) {
+        self.follow_and_record(app);
         let now = now_ms();
         let projects: Vec<String> = {
             let _g = self.lock.lock();
@@ -672,6 +821,17 @@ impl SchedulerService {
         }
     }
 
+    /// Jobs follow a project that moved, and the ledger hears about it.
+    fn follow_and_record(&self, app: &AppHandle) {
+        let moved = matches!(self.follow_moved(), Ok(true));
+        let state = app.state::<AppState>();
+        self.record_owed_moves(&state.testigo);
+        // After the record: the panel answers this by listing again.
+        if moved {
+            let _ = app.emit("scheduler://jobs_changed", serde_json::json!({}));
+        }
+    }
+
     fn set_next_due(&self, project_root: &str, id: &str, next: Option<u64>) -> AppResult<()> {
         let _g = self.lock.lock();
         let mut file = Self::load_file()?;
@@ -687,6 +847,8 @@ impl SchedulerService {
     /// projects, respecting the per-job cooldown. Executions are serialized by
     /// the run lock (cap of 1), so a long job just delays the next.
     fn tick(&self, app: &AppHandle) {
+        // Bookkeeping, not a run: it happens while paused too.
+        self.follow_and_record(app);
         // Global kill-switch: when paused, the loop observes but runs nothing.
         if self.is_paused() {
             return;
@@ -1161,6 +1323,260 @@ mod tests {
         job.backoff_until_ms = Some(2000);
         assert!(!backoff_ok(&job, 1500), "before window end → blocked");
         assert!(backoff_ok(&job, 2000), "at window end → ok");
+    }
+
+    /// Jobs are kept under the path of their project: when the project's
+    /// history moves to another folder, so do they. One fn on purpose: the
+    /// data dir is a process-wide env var.
+    #[test]
+    fn jobs_follow_a_project_that_moved_and_the_ledger_says_so() {
+        use crate::services::testigo_service::{TestigoService, TestigoSettings};
+
+        let _env = crate::test_support::lock_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("ac-sched-move-{}-{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+
+        let git = |dir: &Path, args: &[&str]| {
+            let out = crate::services::proc::command("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        // A repository with a root commit of its own (the content differs).
+        let repo = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            fs::write(dir.join("a.txt"), dir.to_string_lossy().as_bytes()).unwrap();
+            git(dir, &["add", "a.txt"]);
+            git(dir, &["commit", "-q", "-m", "first"]);
+        };
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        let job = |id: &str, name: &str| Job {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            trigger: Trigger::Interval { every_ms: 60_000 },
+            action: Action::Prompt {
+                text: "summarize today".into(),
+            },
+            on_missed: OnMissed::Catchup,
+            cooldown_ms: 0,
+            created_at_ms: 0,
+            last_run_ms: None,
+            next_due_ms: None,
+            consecutive_failures: 0,
+            backoff_until_ms: None,
+        };
+        let testigo = TestigoService::new();
+        let prompt = |root: &Path, ts: i64| {
+            testigo
+                .on_prompt(&s(root), ts, Some("t1"), Some("s1"), Some("hi"), None, None)
+                .unwrap();
+        };
+        let kinds = |root: &Path| -> Vec<String> {
+            testigo
+                .list(&s(root), None, None)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.kind)
+                .collect()
+        };
+        let moved = |root: &Path| -> Vec<crate::services::testigo_service::ProofEvent> {
+            testigo
+                .list(&s(root), None, None)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == "jobs_moved")
+                .collect()
+        };
+        let owed = || SchedulerService::load_file().unwrap().owed_moves;
+        let svc = SchedulerService::new();
+
+        // ---- a repository moves: its jobs are at the new folder -----------
+        let (a, b) = (base.join("a").join("proj"), base.join("b").join("proj"));
+        repo(&a);
+        prompt(&a, 1);
+        let created = svc.create(&s(&a), job("", "nightly")).unwrap();
+        SchedulerService::append_history(
+            &s(&a),
+            &RunRecord {
+                job_id: created.id.clone(),
+                job_name: "nightly".into(),
+                started_ms: 1,
+                finished_ms: 2,
+                status: "ok".into(),
+                summary: "ran".into(),
+                output_excerpt: String::new(),
+                tokens: 0,
+                cost_usd: 0.0,
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(b.parent().unwrap()).unwrap();
+        fs::rename(&a, &b).unwrap();
+        // While nobody has opened the new folder, nothing is known: no move.
+        assert!(!svc.follow_moved().unwrap());
+        let at_b = svc.list(&s(&b)).unwrap();
+        assert_eq!(at_b.len(), 1);
+        assert_eq!(at_b[0].id, created.id);
+        assert_eq!(at_b[0].next_due_ms, created.next_due_ms, "state and all");
+        assert!(at_b[0].enabled);
+        assert!(svc.list(&s(&a)).unwrap().is_empty());
+        assert!(!SchedulerService::load_file()
+            .unwrap()
+            .by_project
+            .contains_key(&s(&a)));
+        assert_eq!(svc.history(&s(&b), None).unwrap().len(), 1, "runs too");
+
+        // Again: nothing left to move, nothing duplicated.
+        assert!(!svc.follow_moved().unwrap());
+        assert_eq!(svc.list(&s(&b)).unwrap().len(), 1);
+        assert_eq!(owed().len(), 1);
+
+        // The ledger of the new folder says so, once.
+        svc.record_owed_moves(&testigo);
+        svc.record_owed_moves(&testigo);
+        let rec = moved(&b);
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].actor, "console");
+        assert_eq!(rec[0].payload["from"], s(&a));
+        assert_eq!(rec[0].payload["to"], s(&b));
+        assert_eq!(rec[0].payload["jobs"][0], created.id);
+        assert_eq!(rec[0].payload["count"], 1);
+        assert_eq!(
+            rec[0].payload["policy"],
+            "history_lives_there_and_old_path_gone"
+        );
+        assert!(owed().is_empty());
+        let k = kinds(&b);
+        let at = |x: &str| k.iter().position(|y| y == x).unwrap();
+        assert!(at("history_adopted") < at("jobs_moved"));
+        assert!(testigo.verify(&s(&b)).unwrap().ok);
+
+        // Nobody trusted the new folder: the moved job starts no agent.
+        let out = run_action(&b, &at_b[0].action);
+        assert_eq!(out.status, "error");
+        assert!(out.output.contains("not trusted yet"), "{}", out.output);
+
+        // ---- it moves again before the first move was recorded ------------
+        let (g, h, i) = (base.join("g"), base.join("h"), base.join("i"));
+        repo(&g);
+        prompt(&g, 2);
+        let twice = svc.create(&s(&g), job("", "moves twice")).unwrap();
+        fs::rename(&g, &h).unwrap();
+        assert_eq!(svc.list(&s(&h)).unwrap().len(), 1);
+        fs::rename(&h, &i).unwrap();
+        // Nobody has opened the newest folder: the first move has no ledger
+        // to go to, and it is not written to one that no project has.
+        svc.record_owed_moves(&testigo);
+        assert_eq!(owed().len(), 1, "still owed");
+        assert_eq!(svc.list(&s(&i)).unwrap().len(), 1);
+        assert_eq!(owed().len(), 2, "the second move is one of its own");
+        // Two passes at once (the tick and a listing): each record once.
+        std::thread::scope(|t| {
+            t.spawn(|| svc.record_owed_moves(&testigo));
+            t.spawn(|| svc.record_owed_moves(&testigo));
+        });
+        assert!(owed().is_empty());
+        let rec = moved(&i);
+        assert_eq!(rec.len(), 2, "both in the ledger of the project");
+        let ends: Vec<(String, String)> = rec
+            .iter()
+            .map(|e| {
+                (
+                    e.payload["from"].as_str().unwrap().to_string(),
+                    e.payload["to"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert!(ends.contains(&(s(&g), s(&h))), "with the ends it had");
+        assert!(ends.contains(&(s(&h), s(&i))));
+        assert_eq!(rec[0].payload["jobs"][0], twice.id);
+        assert!(testigo.verify(&s(&i)).unwrap().ok);
+
+        // ---- witnessing off at the new folder: owed until it is back on ---
+        let (c, d) = (base.join("c"), base.join("d"));
+        repo(&c);
+        prompt(&c, 2);
+        svc.create(&s(&c), job("", "weekly")).unwrap();
+        fs::rename(&c, &d).unwrap();
+        let off = TestigoSettings {
+            witness: false,
+            ..Default::default()
+        };
+        testigo.set_settings(&s(&d), off.clone()).unwrap();
+        assert_eq!(svc.list(&s(&d)).unwrap().len(), 1);
+        svc.record_owed_moves(&testigo);
+        assert!(moved(&d).is_empty());
+        assert_eq!(owed().len(), 1, "not written, not forgotten");
+        let on = TestigoSettings {
+            witness: true,
+            ..off
+        };
+        testigo.set_settings(&s(&d), on).unwrap();
+        svc.record_owed_moves(&testigo);
+        svc.record_owed_moves(&testigo);
+        assert_eq!(moved(&d).len(), 1);
+        assert!(owed().is_empty());
+
+        // ---- an id already taken at the new folder: both jobs are kept ----
+        let (e, f) = (base.join("e"), base.join("f"));
+        repo(&e);
+        prompt(&e, 3);
+        let mine = svc.create(&s(&e), job("", "from the old path")).unwrap();
+        fs::rename(&e, &f).unwrap();
+        svc.create(&s(&f), job(&mine.id, "already here")).unwrap();
+        let at_f = svc.list(&s(&f)).unwrap();
+        assert_eq!(at_f.len(), 2);
+        assert_ne!(at_f[0].id, at_f[1].id);
+        let here = at_f.iter().find(|j| j.id == mine.id).unwrap();
+        assert_eq!(here.name, "already here", "the one that was there keeps it");
+        assert!(at_f.iter().any(|j| j.name == "from the old path"));
+        svc.record_owed_moves(&testigo);
+        let rec = moved(&f);
+        assert_eq!(rec.len(), 1);
+        assert_ne!(rec[0].payload["jobs"][0], mine.id, "the id it has now");
+
+        // ---- two projects lived at the old path: whose jobs? nobody moves -
+        let (p, x2, y2) = (base.join("p"), base.join("x2"), base.join("y2"));
+        repo(&p);
+        prompt(&p, 4);
+        fs::rename(&p, &x2).unwrap();
+        prompt(&x2, 5);
+        repo(&p);
+        fs::write(p.join("b.txt"), "another project").unwrap();
+        git(&p, &["add", "b.txt"]);
+        git(&p, &["commit", "-q", "--amend", "-m", "another"]);
+        prompt(&p, 6);
+        svc.create(&s(&p), job("", "ambiguous")).unwrap();
+        fs::rename(&p, &y2).unwrap();
+        prompt(&y2, 7);
+        assert_eq!(crate::services::project_index::moved_to(&s(&p)), None);
+        assert!(svc.list(&s(&y2)).unwrap().is_empty());
+        assert!(svc.list(&s(&x2)).unwrap().is_empty());
+        assert_eq!(
+            svc.list(&s(&p)).unwrap().len(),
+            1,
+            "they stay where they were"
+        );
+
+        // ---- a file written before this field existed still reads ---------
+        let old: SchedulerFile = serde_json::from_str(r#"{"by_project":{}}"#).unwrap();
+        assert!(old.owed_moves.is_empty());
+
+        std::env::remove_var("XDG_DATA_HOME");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

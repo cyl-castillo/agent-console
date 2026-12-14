@@ -1813,6 +1813,43 @@ impl TestigoService {
         )
     }
 
+    /// The scheduler moved this project's jobs here from the path it used to
+    /// live at (`SchedulerService::follow_moved`). The console decided that
+    /// on the person's behalf, so it is on the record with its policy.
+    /// `to` is where the jobs went; it is `project_root` unless the project
+    /// has moved again since, and then the record is still written in the
+    /// project's own ledger, at the folder it lives at now.
+    pub fn on_jobs_moved(
+        &self,
+        project_root: &str,
+        ts: i64,
+        from: &str,
+        to: &str,
+        job_ids: &[String],
+        moved_at: u64,
+    ) -> AppResult<ProofEvent> {
+        let mut inner = self.inner.lock();
+        Self::record(
+            &mut inner,
+            project_root,
+            ts,
+            "unbound".into(),
+            None,
+            "jobs_moved",
+            None,
+            None,
+            "console",
+            json!({
+                "from": from,
+                "to": to,
+                "jobs": job_ids,
+                "count": job_ids.len(),
+                "movedAt": moved_at,
+                "policy": "history_lives_there_and_old_path_gone",
+            }),
+        )
+    }
+
     /// A person just gave this folder a history that no folder was using
     /// (`project_index::adopt`, which left the record owed in the index).
     /// Write it now. On failure (witnessing off for this project, a ledger

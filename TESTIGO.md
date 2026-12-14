@@ -268,6 +268,21 @@ ProofEvent {
   puede volver a adoptarse. Las carpetas vinculadas no siguen al repo (son una autorización). Export
   IETF: decision / success, fase pre_execution. Código: `project_index.rs`, `commands/project.rs`,
   `AdoptHistoryDialog.tsx`.
+- **Los jobs del scheduler siguen al proyecto (V1 F2c, 2026-12-11)**: `scheduler.json` guarda los jobs
+  por ruta. Cuando el historial de un proyecto pasó a vivir en otra carpeta y la ruta vieja ya no
+  existe (repo movido que la consola siguió, o historial que una persona adoptó), sus jobs pasan a la
+  carpeta nueva con su estado; si un id ya existe allí, el que llega recibe un id nuevo y no se pierde
+  ninguno. Si la ruta vieja figura en más de un proyecto, no se mueve nada. La consola lo decide sola
+  y lo registra en el ledger de la carpeta nueva como `jobs_moved {from, to, jobs, count, movedAt,
+  policy}` (actor `console`, `unbound`). El registro queda pendiente en `scheduler.json` (`owed_moves`,
+  en la misma escritura que el movimiento) hasta estar en disco: con el testigo apagado o el ledger
+  sin escritura se reintenta en cada tick. Si el proyecto volvió a moverse antes de registrarse, el
+  registro se escribe en el ledger de la carpeta donde vive ahora, con el `from` y `to` originales; si
+  no se sabe dónde vive, sigue pendiente (nunca va a un ledger sin proyecto). Una sola pasada de
+  registro a la vez, así el tick y un listado no lo escriben dos veces. No abre ningún camino nuevo de lanzamiento: cada corrida
+  sigue pidiendo `launch_permit` sobre la carpeta donde corre, y la confianza es por carpeta. Export
+  IETF: decision / success, fase pre_execution. Código: `scheduler_service.rs`
+  (`follow_moved`, `record_owed_moves`), `project_index::moved_to`.
 - **Política de aprobaciones como código (COMPETENCIA-2026-10 F6, 2026-10-23)**: un archivo versionado
   en el repo, `.agent-console/policy.json` (`{version:1, rules:[{effect: allow|ask|block, tool: shell|
   edit|read|fetch|mcp, pattern}]}`), compilado a lo que cada engine aplica — Claude `permissions.
