@@ -444,7 +444,9 @@ struct RoundtableActivity {
     /// Participant id this activity belongs to.
     author_id: String,
     turn: u32,
-    /// "thinking" | "tool" | "text"
+    /// "thinking" | "tool" | "tool_result" | "text" | "permission" |
+    /// "denied" (a tool the turn's policy refused: `label` the tool, `text`
+    /// what it tried).
     kind: String,
     label: String,
     text: String,

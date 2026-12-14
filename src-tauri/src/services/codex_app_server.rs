@@ -102,6 +102,22 @@ pub fn approval_decision(policy: ToolPolicy, method: &str) -> &'static str {
     }
 }
 
+/// An approval request's command as one readable line: Codex sends it as a
+/// string or as an argument vector.
+fn command_text(command: &Value) -> Option<String> {
+    match command {
+        Value::String(s) => Some(plain_command(s)),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    }
+}
+
 fn excerpt(s: &str) -> String {
     if s.chars().count() > EXCERPT_MAX {
         s.chars().take(EXCERPT_MAX).collect()
@@ -237,7 +253,22 @@ pub fn run_turn<R: BufRead, W: Write>(
                     .map(|c| c.to_string())
                     .or_else(|| msg.pointer("/params/itemId").map(|c| c.to_string()))
                     .unwrap_or_default();
-                on_activity("permission", m, &format!("{what} → {decision}"));
+                // A refusal is its own line ("denied"), the same one Claude
+                // and OpenCode leave, so the room can say what was not allowed.
+                if decision == "decline" {
+                    let tool = if m.contains("commandExecution") {
+                        "shell"
+                    } else {
+                        "edit"
+                    };
+                    let tried = msg
+                        .pointer("/params/command")
+                        .and_then(command_text)
+                        .unwrap_or_else(|| what.clone());
+                    on_activity("denied", tool, &excerpt(&tried));
+                } else {
+                    on_activity("permission", m, &format!("{what} → {decision}"));
+                }
                 send(
                     &mut writer,
                     &json!({ "id": rid, "result": { "decision": decision } }),
@@ -516,8 +547,23 @@ mod tests {
             effort: "",
             policy: ToolPolicy::AcceptEdits,
         };
-        let turn = run_turn(server, &mut sent, &req, &|_, _, _| {}).unwrap();
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let sink = |kind: &str, label: &str, text: &str| {
+            seen.borrow_mut().push(format!("{kind}|{label}|{text}"))
+        };
+        let turn = run_turn(server, &mut sent, &req, &sink).unwrap();
         assert_eq!(turn.thread_id, "thr_prev");
+        assert!(
+            seen.borrow()
+                .iter()
+                .any(|a| a == "denied|shell|rm -rf build"),
+            "the refused command is reported as what was not allowed: {:?}",
+            seen.borrow()
+        );
+        assert!(
+            !seen.borrow().iter().any(|a| a.starts_with("denied|edit")),
+            "an accepted edit is not a refusal"
+        );
         let sent: Vec<Value> = String::from_utf8(sent)
             .unwrap()
             .lines()

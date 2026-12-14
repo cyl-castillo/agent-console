@@ -847,6 +847,14 @@ function ActivityFeed({ items, showText }: { items: RoundtableActivity[]; showTe
             </div>
           );
         }
+        if (a.kind === "denied") {
+          return (
+            <div key={i} className="rt-act rt-act-tool">
+              <span className="rt-act-name">Not allowed: {a.label}</span>
+              {a.text && <span className="rt-act-detail">{a.text}</span>}
+            </div>
+          );
+        }
         if (a.kind === "thinking") {
           return (
             <div key={i} className="rt-act rt-act-thinking">
