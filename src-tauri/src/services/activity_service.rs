@@ -64,7 +64,7 @@ impl ActivityService {
     }
 
     fn path(project_root: &str) -> AppResult<PathBuf> {
-        Ok(Self::dir()?.join(crate::services::persistence::project_file_key(project_root)))
+        Ok(Self::dir()?.join(crate::services::project_index::file_key(project_root)))
     }
 
     /// Append one event. Best-effort durability: a torn final line from a crash

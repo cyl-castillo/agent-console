@@ -53,6 +53,7 @@ export const ACTION_IDS = [
   "ui.toggle_right_panel",
   "ui.toggle_theme",
   "project.copy_path",
+  "project.adopt_history",
   "auth.claude_login",
   "auth.codex_login",
   "app.check_updates",

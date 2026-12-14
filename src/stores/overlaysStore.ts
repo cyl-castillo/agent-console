@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
-export type Overlay = "about" | "gettingStarted" | "shortcuts" | "modules" | "wizard";
+export type Overlay =
+  "about" | "gettingStarted" | "shortcuts" | "modules" | "wizard" | "adoptHistory";
 
 /// Which app-level modals are open. The palette and voice commands open them
 /// through window events (kept for compatibility); the shell reads the store.
@@ -16,6 +17,7 @@ const none: Record<Overlay, boolean> = {
   shortcuts: false,
   modules: false,
   wizard: false,
+  adoptHistory: false,
 };
 
 export const useOverlaysStore = create<OverlaysState>((set) => ({
@@ -29,6 +31,7 @@ const EVENTS: [string, Overlay][] = [
   ["ac:open-getting-started", "gettingStarted"],
   ["ac:open-shortcuts", "shortcuts"],
   ["ac:open-wizard", "wizard"],
+  ["ac:open-adopt-history", "adoptHistory"],
 ];
 
 export function attachOverlayListeners(): () => void {

@@ -244,7 +244,7 @@ impl SchedulerService {
     /// Stable, human-recognizable per-project ledger filename (same scheme as
     /// the activity ledger): a cleaned basename plus a hash of the full root.
     fn history_path(project_root: &str) -> AppResult<PathBuf> {
-        Ok(Self::history_dir()?.join(crate::services::persistence::project_file_key(project_root)))
+        Ok(Self::history_dir()?.join(crate::services::project_index::file_key(project_root)))
     }
 
     // ---- jobs file (crash-safe, mirrors sessions_service) ----------------

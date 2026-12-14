@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::services::agent_run::{self, RunSpec};
 use crate::services::engine_runner::{Engine, ToolPolicy};
-use crate::services::persistence::{project_file_key, trim_jsonl};
+use crate::services::persistence::trim_jsonl;
+use crate::services::project_index;
 use crate::services::redact::redact_secrets;
 
 /// Trim once the file crosses this size…
@@ -115,7 +116,7 @@ fn dir() -> AppResult<PathBuf> {
 }
 
 fn log_path(project_root: &str) -> AppResult<PathBuf> {
-    Ok(dir()?.join(project_file_key(project_root)))
+    Ok(dir()?.join(project_index::file_key(project_root)))
 }
 
 fn proposals_path(project_root: &str) -> AppResult<PathBuf> {

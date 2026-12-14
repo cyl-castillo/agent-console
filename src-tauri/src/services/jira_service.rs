@@ -1025,7 +1025,7 @@ fn marks_path(project_root: &str) -> AppResult<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(format!(
         "{}.json",
-        crate::services::persistence::project_file_key(project_root)
+        crate::services::project_index::file_key(project_root)
     )))
 }
 

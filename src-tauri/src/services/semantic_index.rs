@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{AppError, AppResult};
 use crate::services::context_service::memory_dir_for;
 use crate::services::embedding_service::{cosine, Embedder, EMBEDDING_SCHEME};
-use crate::services::persistence::project_file_key;
+use crate::services::project_index;
 use crate::services::{memory_service, skills_service};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,7 +101,7 @@ fn index_dir() -> AppResult<PathBuf> {
 }
 
 fn index_path(project_root: &str) -> AppResult<PathBuf> {
-    Ok(index_dir()?.join(format!("{}.json", project_file_key(project_root))))
+    Ok(index_dir()?.join(format!("{}.json", project_index::file_key(project_root))))
 }
 
 fn load(path: &Path) -> IndexFile {
