@@ -44,6 +44,9 @@ import { SectionHeader } from "../../ui/SectionHeader";
 import { StatusGlyph, type AgentState } from "../../ui/StatusGlyph";
 import { Tooltip } from "../../ui/Tooltip";
 import { useInbox } from "./useInbox";
+import { jobThreads, type JobThread } from "../../lib/projectThreads";
+import { useRoundtableStore } from "../../stores/roundtableStore";
+import { Row } from "../../ui/Row";
 
 /// The vocabulary of a session's state, in the order a glance should read
 /// it: ● needs you · ✻ working · ✓ ready (its turn closed) · ∙ idle (nothing
@@ -313,7 +316,7 @@ function FoldHeader({
 /// Preview.
 export function SessionsList() {
   const project = useSessionStore((s) => s.project);
-  const { byState, lastActive, lastTurn, approvals, now, activeId } = useInbox();
+  const { byState, lastActive, lastTurn, approvals, now, activeId, jobs } = useInbox();
   const waiting = useAgentStatusStore((s) => s.waiting);
   const lineFor = (id: string, state: AgentState) =>
     sessionLine({
@@ -392,6 +395,19 @@ export function SessionsList() {
   };
 
   const live = sessions.filter((s) => s.status === "live" && !s.archived).length;
+  // Team jobs sit under the sessions with the same states: one place to
+  // see all the work of the project. A click opens the job's room on its
+  // team; nothing is started, resumed or approved from here.
+  const teamJobs = jobThreads(jobs).filter(
+    (t) => !filtering || t.title.toLowerCase().includes(query.trim().toLowerCase()),
+  );
+  const attachRoom = useRoundtableStore((s) => s.attachRoom);
+  const setRoomView = useRoundtableStore((s) => s.setView);
+  const openJob = async (t: JobThread) => {
+    await attachRoom(t.id, t.status);
+    setRoomView("team");
+    window.dispatchEvent(new CustomEvent("ac:open-workbench-tab", { detail: "roundtable" }));
+  };
   const archived = sessions.filter((s) => s.archived && !removing.has(s.id) && matches(s));
   // Stopped folds on its own once it is long and something is live; the
   // human's own fold or unfold wins from then on. Folded, it still shows the
@@ -657,7 +673,7 @@ export function SessionsList() {
         </div>
       )}
       <div className="min-h-0 flex-1 overflow-auto" ref={listRef} onKeyDown={onListKeyDown}>
-        {filtering && shown.length === 0 && archived.length === 0 && (
+        {filtering && shown.length === 0 && archived.length === 0 && teamJobs.length === 0 && (
           <div
             className="flex flex-col items-start gap-2 px-3 py-2 font-sans text-small text-muted-foreground"
             role="status"
@@ -723,6 +739,22 @@ export function SessionsList() {
             </section>
           );
         })}
+        {teamJobs.length > 0 && (
+          <section data-testid="sessions-team-jobs" aria-label="Team jobs">
+            <SectionHeader title="Team jobs" count={teamJobs.length} />
+            {teamJobs.map((t) => (
+              <Row
+                key={t.id}
+                leading={<StatusGlyph state={t.state} />}
+                title={t.followUp ? `↳ ${t.title}` : t.title}
+                subtitle={`${t.line} · ${t.agents} agent${t.agents === 1 ? "" : "s"}`}
+                trailing={relative(t.updatedAtMs, now)}
+                onClick={() => void openJob(t)}
+                data-testid={`team-job-${t.id}`}
+              />
+            ))}
+          </section>
+        )}
         {archived.length > 0 && (
           <section>
             {filtering ? (

@@ -24,6 +24,8 @@ export interface InboxData {
   now: number;
   approvals: ApprovalRequest[];
   jobsNeedingYou: JobCard[];
+  /// Every team job of the project's board, closed ones included.
+  jobs: JobCard[];
   pendingJobs: JobPendingCard[];
   /// Each group newest-activity first.
   byState: Map<AgentState, TerminalSession[]>;
@@ -178,6 +180,7 @@ export function useInbox(): InboxData {
     now,
     approvals: queue,
     jobsNeedingYou,
+    jobs: board?.cards ?? [],
     pendingJobs,
     byState,
     lastActive,
