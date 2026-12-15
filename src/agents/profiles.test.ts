@@ -223,3 +223,11 @@ describe("U3c: mode and effort on the launch command", () => {
     expect(reportedMode(codex, "default")).toBeUndefined();
   });
 });
+
+describe("explain-simply mode: engine parity", () => {
+  it("is offered where the engine has a prompt hook, and says why not elsewhere", () => {
+    expect(profileFor("claude").explainUnsupported).toBeUndefined();
+    expect(profileFor("codex").explainUnsupported).toBeUndefined();
+    expect(profileFor("opencode").explainUnsupported).toMatch(/OpenCode/);
+  });
+});

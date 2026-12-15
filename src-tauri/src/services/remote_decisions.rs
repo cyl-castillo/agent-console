@@ -1948,6 +1948,7 @@ mod tests {
                 model: None,
                 mode: None,
                 effort: None,
+                explain: None,
                 worktree: None,
                 agent_id: None,
                 runs_in: None,

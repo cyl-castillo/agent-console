@@ -57,6 +57,10 @@ export interface TerminalSession {
   mode?: string;
   /// Effort chosen in the composer (a value of the profile's `efforts`).
   effort?: string;
+  /// Explain-simply mode: while true, the console adds one fixed instruction
+  /// to every prompt of this session (through the prompt hook), asking for an
+  /// explanation in plain words. The backend reads it from the saved session.
+  explain?: boolean;
   /// What the running process was started with (or told live, for the
   /// choices an engine takes live). A choice that differs from it is waiting
   /// for the next launch — the composer says so. Never persisted.
@@ -136,6 +140,9 @@ interface TerminalsState {
   /// Set (or clear) the composer's mode / effort for a session and persist it.
   setMode: (id: string, mode: string | undefined) => void;
   setEffort: (id: string, effort: string | undefined) => void;
+  /// Switch explain-simply mode for a session and persist it right away: the
+  /// backend serves it from the saved session on the next prompt.
+  setExplain: (id: string, explain: boolean) => void;
   /// Record what the session's process is running with (see `launchedWith`).
   /// Merges; not persisted.
   noteLaunched: (id: string, patch: LaunchedWith) => void;
@@ -238,6 +245,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
         model: p.model,
         mode: p.mode,
         effort: p.effort,
+        explain: p.explain || undefined,
         worktree: p.worktree,
         lastActiveMs,
         // Auto-archive: stopped and untouched for 7 days -> History. Hidden,
@@ -439,6 +447,16 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
     get().persist();
   },
 
+  setExplain: (id, explain) => {
+    const { sessions } = get();
+    const target = sessions.find((s) => s.id === id);
+    if (!target || !!target.explain === explain) return;
+    set({
+      sessions: sessions.map((s) => (s.id === id ? { ...s, explain: explain || undefined } : s)),
+    });
+    get().persist();
+  },
+
   noteLaunched: (id, patch) => {
     const { sessions } = get();
     if (!sessions.some((s) => s.id === id)) return;
@@ -522,6 +540,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
         model: s.model,
         mode: s.mode,
         effort: s.effort,
+        explain: s.explain || undefined,
         worktree: s.worktree,
         agentId: s.agentId,
         runsIn: s.runsIn,

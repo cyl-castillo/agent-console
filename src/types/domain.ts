@@ -208,6 +208,9 @@ export interface PersistedSession {
   /// profile, turned into launch flags by it. Undefined = the engine decides.
   mode?: string;
   effort?: string;
+  /// Explain-simply mode (composer switch). The inject endpoint reads it and
+  /// adds its fixed instruction to each prompt of the session. Absent = off.
+  explain?: boolean;
   /// Isolated worktree this session runs in. Undefined = runs in the project checkout.
   worktree?: WorktreeRef;
   /// D14: the agent's own id (`urn:agent-console:agent:<uuid>`).
@@ -1758,9 +1761,11 @@ export interface SemanticHit {
 /// prompt (E1 of the knowledge flywheel). Mirrors the backend InjectionRecord.
 export interface InjectedHit {
   /// Corpus doc id ("memory:<file>", "skill:…") — what verdicts attach to.
+  /// `kind: "mode"` is a session mode's fixed instruction
+  /// ("mode:explain-simply"), not a doc: no verdicts.
   id: string;
   title: string;
-  kind: "memory" | "skill" | string;
+  kind: "memory" | "skill" | "profile" | "mode" | string;
   score: number;
 }
 

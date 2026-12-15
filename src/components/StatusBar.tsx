@@ -234,6 +234,17 @@ export function ModelPill({
   );
 }
 
+/// "2 memories", "explain simply", or both: a session mode's instruction is
+/// injected context too, but it is not a memory and is not counted as one.
+function injectedLabel(hits: { kind: string }[]): string {
+  const modes = hits.filter((h) => h.kind === "mode").length;
+  const memories = hits.length - modes;
+  const parts: string[] = [];
+  if (memories > 0) parts.push(`${memories} memor${memories === 1 ? "y" : "ies"}`);
+  if (modes > 0) parts.push("explain simply");
+  return parts.join(" + ");
+}
+
 /// What the active session's agent was last fed from workspace memory (E1).
 /// Renders only after an injection actually happened for THIS session — the
 /// transparency half of memory injection: nothing reaches the agent silently.
@@ -261,12 +272,10 @@ export function MemoryPill({ termId }: { termId: string }) {
       <button
         className="sb-item sb-clickable"
         onClick={() => setOpen((v) => !v)}
-        title="Workspace memories injected into this session's last prompt — click to see what the agent was fed"
+        title="What the console added to this session's last prompt (workspace memories, explain-simply mode) — click to see what the agent was fed"
       >
         <span className="model-pill-glyph">◈</span>
-        <span>
-          {record.hits.length} memor{record.hits.length === 1 ? "y" : "ies"}
-        </span>
+        <span>{injectedLabel(record.hits)}</span>
       </button>
       {open && (
         <div className="model-menu" role="menu">
@@ -276,11 +285,17 @@ export function MemoryPill({ termId }: { termId: string }) {
             return (
               <div key={i} className="model-menu-item inject-hit">
                 <span className="model-menu-icon">
-                  {h.kind === "skill" ? "▤" : h.kind === "profile" ? "⬢" : "◆"}
+                  {h.kind === "skill"
+                    ? "▤"
+                    : h.kind === "profile"
+                      ? "⬢"
+                      : h.kind === "mode"
+                        ? "✎"
+                        : "◆"}
                 </span>
                 <span className="model-menu-intent">{h.title}</span>
                 <span className="model-menu-model">{Math.round(h.score * 100)}%</span>
-                {h.kind !== "profile" && (
+                {h.kind !== "profile" && h.kind !== "mode" && (
                   <span className="inject-vote">
                     <button
                       className="inject-vote-btn"

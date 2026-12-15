@@ -1,4 +1,4 @@
-import { Check, RotateCw } from "lucide-react";
+import { Check, Lightbulb, RotateCw } from "lucide-react";
 import { profileFor, modelLabel as modelName } from "../../../agents/profiles";
 import { useModelPresets } from "../../../agents/modelCatalog";
 import { relaunchSession } from "../../../lib/relaunch";
@@ -47,6 +47,7 @@ export function ComposerSettings({
   const setMode = useTerminalsStore((s) => s.setMode);
   const setModel = useTerminalsStore((s) => s.setModel);
   const setEffort = useTerminalsStore((s) => s.setEffort);
+  const setExplain = useTerminalsStore((s) => s.setExplain);
   const noteLaunched = useTerminalsStore((s) => s.noteLaunched);
   const setDefaultFor = useModelStore((s) => s.setDefaultFor);
   const profile = profileFor(session.agent);
@@ -199,6 +200,37 @@ export function ComposerSettings({
             </Button>
           }
         />
+      )}
+      {profile.explainUnsupported ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          icon={<Lightbulb size={12} aria-hidden />}
+          className="opacity-50"
+          aria-disabled="true"
+          title={profile.explainUnsupported}
+          data-testid="composer-explain"
+        >
+          Explain simply: n/a
+        </Button>
+      ) : (
+        <Button
+          type="button"
+          variant={session.explain ? "secondary" : "ghost"}
+          size="sm"
+          icon={<Lightbulb size={12} aria-hidden />}
+          aria-pressed={!!session.explain}
+          title={
+            `Explain simply — ${profile.label} is asked to explain each answer in plain words, step by step, as to a child. ` +
+            "The work itself does not change. Applies from your next prompt, shows with it as injected context and is recorded in the ledger. " +
+            "Slash commands and prompts under 12 characters go without it."
+          }
+          onClick={() => setExplain(session.id, !session.explain)}
+          data-testid="composer-explain"
+        >
+          {session.explain ? "Explain simply: on" : "Explain simply"}
+        </Button>
       )}
       {pending.length > 0 && (
         <Tooltip

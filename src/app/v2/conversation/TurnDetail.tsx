@@ -217,7 +217,7 @@ export function TurnDetail() {
         </div>
         {turn.injected.length > 0 && (
           <div className="text-caption text-muted-foreground">
-            ◈ {turn.injected.map((d) => d.replace(/^(memory|skill):/, "")).join(", ")}
+            ◈ {turn.injected.map((d) => d.replace(/^(memory|skill|mode):/, "")).join(", ")}
           </div>
         )}
       </Section>

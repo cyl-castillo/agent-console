@@ -1725,6 +1725,36 @@ test("U3c: mode, model and effort in the composer — each engine its own modes;
   await expect(page.getByTestId("composer-model")).toHaveAccessibleName(/^Effort:/);
 });
 
+test("explain simply: a switch per session in the composer, by keyboard, that types nothing into the agent", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.evaluate(() => {
+    const w = window as unknown as { __termInputs: { data: string }[] };
+    w.__termInputs = [];
+    window.addEventListener("ac:term-input", (e) =>
+      w.__termInputs.push((e as CustomEvent<{ data: string }>).detail),
+    );
+  });
+  await page.getByTestId("session-sess-auth").click();
+  const explain = page.getByTestId("composer-explain");
+  await expect(explain).toHaveAttribute("aria-pressed", "false");
+  await explain.focus();
+  await page.keyboard.press("Enter");
+  await expect(explain).toHaveAttribute("aria-pressed", "true");
+  await expect(explain).toHaveText("Explain simply: on");
+  // It rides the prompt hook: nothing is typed, nothing waits for a launch.
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __termInputs: { data: string }[] }).__termInputs.length,
+    ),
+  ).toBe(0);
+  await expect(page.getByTestId("composer-pending")).toHaveCount(0);
+  // The choice belongs to the session: another one is still off.
+  await page.getByTestId("session-sess-retry").click();
+  await expect(page.getByTestId("composer-explain")).toHaveAttribute("aria-pressed", "false");
+});
+
 test("composer: the bottom row fits the centre column — Send, Queue and Interrupt stay reachable at both list widths, for each engine", async ({
   page,
 }) => {

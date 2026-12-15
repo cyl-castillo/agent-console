@@ -470,3 +470,24 @@ describe("U3c: mode, effort and what the process was launched with", () => {
     expect(useTerminalsStore.getState().sessions[0].launchedWith).toBeUndefined();
   });
 });
+
+describe("explain-simply mode", () => {
+  it("is saved with the session when switched on, absent when off, and restored", async () => {
+    await useTerminalsStore.getState().hydrate("/repo");
+    const id = useTerminalsStore.getState().add("/repo", "w");
+    const saved = () => world.saved[world.saved.length - 1].payload.find((p) => p.id === id)!;
+
+    useTerminalsStore.getState().setExplain(id, true);
+    await useTerminalsStore.getState().persist();
+    expect(saved().explain).toBe(true);
+
+    useTerminalsStore.getState().setExplain(id, false);
+    await useTerminalsStore.getState().persist();
+    expect(saved().explain).toBeUndefined();
+
+    world.listResult = [persisted("a", { explain: true }), persisted("b")];
+    await useTerminalsStore.getState().hydrate("/repo");
+    const [a, b] = useTerminalsStore.getState().sessions;
+    expect([a.explain, b.explain]).toEqual([true, undefined]);
+  });
+});
