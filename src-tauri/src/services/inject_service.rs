@@ -331,25 +331,108 @@ fn mark_title_sent(term_id: &str, title: &str) {
     }
 }
 
-/// Look up what Agent Console calls this terminal and hand it back once.
-/// Every miss (no term id, unknown session, default name, already sent)
-/// answers None — the CLI then keeps whatever title it had.
-fn session_title(app: &tauri::AppHandle, cwd: &str, term_id: Option<&str>) -> Option<String> {
+// ---------------------------------------------------------------------------
+// Explain-simply mode: a per-session choice made in the composer. While it is
+// on, every prompt of that session carries one constant instruction asking
+// for a plain-words explanation. It rides this endpoint because the hook is
+// the one place that reaches a running agent on every prompt without a
+// relaunch — and because what is served here is already shown to the user
+// and written to the ledger (`context_injected`).
+// ---------------------------------------------------------------------------
+
+/// Ledger / GUI id of the block served while the mode is on.
+const EXPLAIN_ON_ID: &str = "mode:explain-simply";
+/// Id of the one notice served after the mode is switched off.
+const EXPLAIN_OFF_ID: &str = "mode:explain-simply-off";
+/// `InjectedHit.kind` of both: not a corpus doc, so no verdicts, no usage
+/// counts, no place in the flywheel curve.
+const MODE_KIND: &str = "mode";
+
+/// What the agent reads. A constant: nothing from the session, the prompt or
+/// a model is ever interpolated into it.
+const EXPLAIN_ON_TEXT: &str = "Explain-simply mode is on for this session (the user switched it on in Agent Console). Write your reply so that a curious ten-year-old could follow it: first say in plain words what the problem is and why it matters, then go step by step with short sentences, use an everyday comparison where it helps, and explain every technical term the first time it appears. Simplify the wording, never the facts: stay accurate and complete, and keep code, commands, file names and error messages exact. Do the work itself exactly as you otherwise would; this changes only how you explain it. Reply in the language the user writes in.";
+
+const EXPLAIN_OFF_TEXT: &str = "Explain-simply mode is now off for this session (the user switched it off in Agent Console). From this reply on, go back to your normal way of explaining.";
+
+/// Which terminals were last served the explain block. Kept so that switching
+/// the mode off is said once: the earlier instructions stay in the
+/// conversation, and without a word the agent would keep following them.
+/// In-memory: after an app restart a switched-off session simply gets no
+/// notice. A value, not a global, so tests build their own.
+#[derive(Debug, Default)]
+struct ExplainServed(Option<std::collections::HashSet<String>>);
+
+impl ExplainServed {
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    /// The block for this prompt, given the session's current choice.
+    fn block(&mut self, term_id: &str, on: bool) -> Option<(InjectedHit, String)> {
+        let served = self.0.get_or_insert_with(std::collections::HashSet::new);
+        let (id, title, text) = if on {
+            served.insert(term_id.to_string());
+            (EXPLAIN_ON_ID, "Explain simply", EXPLAIN_ON_TEXT)
+        } else if served.remove(term_id) {
+            (EXPLAIN_OFF_ID, "Explain simply: off", EXPLAIN_OFF_TEXT)
+        } else {
+            return None;
+        };
+        Some((
+            InjectedHit {
+                id: id.into(),
+                title: title.into(),
+                kind: MODE_KIND.into(),
+                score: 1.0,
+            },
+            text.to_string(),
+        ))
+    }
+}
+
+static EXPLAIN_SERVED: Mutex<ExplainServed> = Mutex::new(ExplainServed::new());
+
+/// The persisted session a prompt came from, when the bridge knew its
+/// terminal and the console still has it.
+fn session_of(
+    app: &tauri::AppHandle,
+    cwd: &str,
+    term_id: Option<&str>,
+) -> Option<crate::services::sessions_service::PersistedSession> {
     let term_id = term_id?;
     let roots: Vec<String> = projects_service::load()
         .into_iter()
         .map(|p| p.path)
         .collect();
     let root = resolve_project_root(cwd, &roots);
-    let name = app
-        .state::<crate::state::AppState>()
+    app.state::<crate::state::AppState>()
         .sessions
         .list(&root)
         .ok()?
         .into_iter()
-        .find(|s| s.id == term_id)?
-        .name;
-    title_pending(term_id, exportable_name(&name)?)
+        .find(|s| s.id == term_id)
+}
+
+/// The explain-mode block for this prompt, if the session has the mode on
+/// (or just had it switched off).
+fn explain_block(
+    session: Option<&crate::services::sessions_service::PersistedSession>,
+) -> Option<(InjectedHit, String)> {
+    let session = session?;
+    EXPLAIN_SERVED
+        .lock()
+        .ok()?
+        .block(&session.id, session.explain == Some(true))
+}
+
+/// Look up what Agent Console calls this terminal and hand it back once.
+/// Every miss (no term id, unknown session, default name, already sent)
+/// answers None — the CLI then keeps whatever title it had.
+fn session_title(
+    session: Option<&crate::services::sessions_service::PersistedSession>,
+) -> Option<String> {
+    let session = session?;
+    title_pending(&session.id, exportable_name(&session.name)?)
 }
 
 pub fn recent() -> Vec<InjectionRecord> {
@@ -730,9 +813,13 @@ fn serve_connection(stream: &mut TcpStream, app: &tauri::AppHandle) {
     };
     // Independent of injection: the title travels even when there is nothing
     // to inject (toggle off, no model, empty index).
-    let title = session_title(app, &req.cwd, req.term_id.as_deref());
+    let session = session_of(app, &req.cwd, req.term_id.as_deref());
+    let title = session_title(session.as_ref());
+    // Not gated by the memory toggle either: the mode is the user's own
+    // switch on this session.
+    let mode = explain_block(session.as_ref());
     let term_id = req.term_id.clone();
-    let delivered = match handle_and_render(&req.prompt, &req.cwd, req.term_id) {
+    let delivered = match handle_and_render(&req.prompt, &req.cwd, req.term_id, mode) {
         Some((record, context)) => {
             let payload = serde_json::json!({
                 "context": context,
@@ -771,6 +858,7 @@ fn handle_and_render(
     prompt: &str,
     cwd: &str,
     term_id: Option<String>,
+    mode: Option<(InjectedHit, String)>,
 ) -> Option<(InjectionRecord, String)> {
     if prompt.trim().is_empty() || cwd.trim().is_empty() {
         return None;
@@ -780,14 +868,23 @@ fn handle_and_render(
         .map(|p| p.path)
         .collect();
     let root = resolve_project_root(cwd, &roots);
-    if !is_enabled(&root) {
-        return None;
-    }
     let mut blocks: Vec<String> = Vec::new();
     let mut hits: Vec<InjectedHit> = Vec::new();
+    // A session mode (explain simply) goes first and is served whatever the
+    // project's memory toggle says.
+    if let Some((hit, text)) = mode {
+        hits.push(hit);
+        blocks.push(text);
+    }
+    let memory = is_enabled(&root);
     // The work profile (E3) needs no embeddings — it serves even before the
     // model is downloaded, once per terminal per app run.
-    if let Some(profile) = profile_block_for(&term_id) {
+    let profile = if memory {
+        profile_block_for(&term_id)
+    } else {
+        None
+    };
+    if let Some(profile) = profile {
         blocks.push(profile);
         hits.push(InjectedHit {
             id: "profile".into(),
@@ -800,7 +897,7 @@ fn handle_and_render(
     // shared embedder keeps the multi-second BERT load out of this path — a
     // fresh instance per request blew straight through the hook's 1.5s budget
     // (the hook timed out on EVERY prompt and injection silently never ran).
-    if model_ready() {
+    if memory && model_ready() {
         if let Ok((kept, Some(context))) =
             embedding_service::with_shared_embedder(|e| answer(&root, prompt, e))
         {
@@ -824,20 +921,24 @@ fn handle_and_render(
         hits,
     };
     // Durable injection log (E4): one line per served injection, feeding the
-    // 30-day activity curve. Best-effort like everything on this path.
-    crate::services::flywheel::record_injection(
-        &record.project_root,
-        record.ts_ms,
-        record.hits.len() as u32,
-    );
-    // Passive usage signal (E2): count corpus injections. The profile is not
-    // a corpus doc — verdicts don't apply to it — so it stays out.
+    // 30-day activity curve. Best-effort like everything on this path. A
+    // session mode is not a memory: it stays out of the curve.
+    let learned = record.hits.iter().filter(|h| h.kind != MODE_KIND).count();
+    if learned > 0 {
+        crate::services::flywheel::record_injection(
+            &record.project_root,
+            record.ts_ms,
+            learned as u32,
+        );
+    }
+    // Passive usage signal (E2): count corpus injections. The profile and a
+    // session mode are not corpus docs — verdicts don't apply to them.
     corpus_feedback::record_injected(
         &record.project_root,
         &record
             .hits
             .iter()
-            .filter(|h| h.kind != "profile")
+            .filter(|h| h.kind != "profile" && h.kind != MODE_KIND)
             .map(|h| h.id.clone())
             .collect::<Vec<_>>(),
         record.ts_ms,
@@ -1100,6 +1201,7 @@ mod tests {
             "a prompt long enough to qualify",
             "/proj/p",
             Some("t1".into()),
+            None,
         )
         .expect("first prompt of t1 gets the profile");
         assert_eq!(record.hits.len(), 1);
@@ -1111,7 +1213,8 @@ mod tests {
             handle_and_render(
                 "another qualifying prompt here",
                 "/proj/p",
-                Some("t1".into())
+                Some("t1".into()),
+                None,
             )
             .is_none(),
             "same terminal: profile already served, nothing else to inject"
@@ -1120,13 +1223,14 @@ mod tests {
             handle_and_render(
                 "another qualifying prompt here",
                 "/proj/p",
-                Some("t2".into())
+                Some("t2".into()),
+                None,
             )
             .is_some(),
             "a different terminal gets its own copy"
         );
         assert!(
-            handle_and_render("no terminal id at all here", "/proj/p", None).is_none(),
+            handle_and_render("no terminal id at all here", "/proj/p", None, None).is_none(),
             "unknown terminal: can't dedupe, don't inject"
         );
 
@@ -1137,9 +1241,43 @@ mod tests {
         assert!(handle_and_render(
             "a prompt long enough to qualify",
             "/proj/p",
-            Some("t9".into())
+            Some("t9".into()),
+            None,
         )
         .is_none());
+
+        // Explain-simply mode: served with nothing else to inject, and
+        // served even where the project switched memory injection off.
+        let mut served = ExplainServed::new();
+        set_enabled("/proj/p", false).unwrap();
+        let (record, ctx) = handle_and_render(
+            "a prompt long enough to qualify",
+            "/proj/p",
+            Some("t9".into()),
+            served.block("t9", true),
+        )
+        .expect("the mode alone is an injection");
+        assert_eq!(record.hits.len(), 1);
+        assert_eq!(record.hits[0].id, EXPLAIN_ON_ID);
+        assert_eq!(ctx, EXPLAIN_ON_TEXT);
+        set_enabled("/proj/p", true).unwrap();
+    }
+
+    #[test]
+    fn explain_mode_is_served_while_on_and_says_once_that_it_went_off() {
+        let mut served = ExplainServed::new();
+        assert!(served.block("t1", false).is_none(), "never on: nothing");
+        for _ in 0..2 {
+            let (hit, text) = served.block("t1", true).expect("on: every prompt");
+            assert_eq!(hit.id, EXPLAIN_ON_ID);
+            assert_eq!(hit.kind, MODE_KIND);
+            assert_eq!(text, EXPLAIN_ON_TEXT);
+        }
+        assert!(served.block("t2", false).is_none(), "another terminal");
+        let (hit, text) = served.block("t1", false).expect("off: said once");
+        assert_eq!(hit.id, EXPLAIN_OFF_ID);
+        assert_eq!(text, EXPLAIN_OFF_TEXT);
+        assert!(served.block("t1", false).is_none(), "and only once");
     }
 
     #[test]

@@ -542,7 +542,7 @@ function MemoryInjectionSection() {
                       {h.kind === "profile" ? "⬢ " : ""}
                       {feedback[h.id]?.pinned ? "📌 " : ""}
                       {h.title} ({Math.round(h.score * 100)}%)
-                      {h.kind !== "profile" && (
+                      {h.kind !== "profile" && h.kind !== "mode" && (
                         <>
                           <button
                             className="inject-vote-btn"

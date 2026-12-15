@@ -141,6 +141,8 @@ export function ProofBlock({
   /// F6: the same actions (and more) behind one tab stop.
   menu?: MenuItemDef[];
 }) {
+  // A session mode's instruction is injected context, but not a memory.
+  const memories = turn.injected.filter((d) => !d.startsWith("mode:"));
   return (
     <div
       className="flex flex-wrap items-center gap-2 border-t border-border pt-2 text-caption text-muted-foreground"
@@ -156,11 +158,20 @@ export function ProofBlock({
           commit {c.sha.slice(0, 7)} · {c.subject}
         </Chip>
       ))}
-      {turn.injected.length > 0 && (
-        <Tooltip content={turn.injected.join(", ")}>
+      {memories.length > 0 && (
+        <Tooltip content={memories.join(", ")}>
           <span>
             <Chip tone="purple" mono>
-              memory ×{turn.injected.length}
+              memory ×{memories.length}
+            </Chip>
+          </span>
+        </Tooltip>
+      )}
+      {turn.injected.includes("mode:explain-simply") && (
+        <Tooltip content="Explain-simply mode was on: the console asked the agent to explain this answer in plain words">
+          <span>
+            <Chip tone="purple" mono>
+              explain simply
             </Chip>
           </span>
         </Tooltip>

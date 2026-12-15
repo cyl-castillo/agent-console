@@ -54,6 +54,11 @@ pub struct PersistedSession {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Explain-simply mode, switched on in the composer: while true, the
+    /// inject endpoint adds one constant instruction to every prompt of this
+    /// session (see `inject_service`). Absent = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<bool>,
     /// Isolated worktree this session runs in (path + branch + base). Absent =
     /// the session runs directly in the project checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,6 +384,7 @@ mod tests {
             model: None,
             mode: None,
             effort: None,
+            explain: None,
             worktree: None,
             agent_id: None,
             runs_in: None,

@@ -115,6 +115,10 @@ export interface AgentProfile {
   /// Effort levels the composer offers. Empty ⇒ `effortNote` says why.
   efforts: AgentEffortPreset[];
   effortNote?: string;
+  /// Explain-simply mode: the console adds a fixed instruction to each
+  /// prompt through the engine's prompt hook. Set ⇒ the engine has no such
+  /// hook and the composer says this instead of offering the switch.
+  explainUnsupported?: string;
   /// Map a canonical model name the CLI reports (Claude's PostModelSwitch hook
   /// sends ids like `claude-opus-5`) back to one of our preset values, or
   /// undefined when it matches no preset. Absent on agents that never report
@@ -362,6 +366,8 @@ const OPENCODE: AgentProfile = {
   efforts: [],
   effortNote:
     "OpenCode has no launch flag for the reasoning variant. Ctrl+T cycles it in the terminal.",
+  explainUnsupported:
+    "Not available for OpenCode: it has no prompt hook the console can add the instruction through.",
   supportsTranscriptFork: false,
   buildLaunch: (ctx) => {
     let cmd = "opencode";

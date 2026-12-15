@@ -631,6 +631,7 @@ mod tests {
             model: Some("opus".into()),
             mode: None,
             effort: None,
+            explain: None,
             worktree: None,
             agent_id: None,
             runs_in: None,
