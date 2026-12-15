@@ -12,7 +12,7 @@ Object.defineProperty(globalThis, "localStorage", {
   },
 });
 
-import { COLUMN_DEFAULTS, COLUMN_LIMITS, useShellStore } from "./shellStore";
+import { COLUMN_DEFAULTS, COLUMN_LIMITS, loadShellState, useShellStore } from "./shellStore";
 
 describe("shellStore column widths", () => {
   beforeEach(() => {
@@ -40,5 +40,29 @@ describe("shellStore column widths", () => {
     useShellStore.getState().setWidth("inspector", 500);
     useShellStore.getState().setWidth("inspector", null);
     expect(useShellStore.getState().inspectorWidth).toBe(COLUMN_DEFAULTS.inspector);
+  });
+});
+
+describe("shellStore console first", () => {
+  const KEY = "agent-console:shell-v2";
+  beforeEach(() => mem.clear());
+
+  it("a fresh install opens on the terminal, the chat folded", () => {
+    expect(loadShellState().chatCollapsed).toBe(true);
+  });
+
+  it("a state saved before the default existed takes it once", () => {
+    mem.set(KEY, JSON.stringify({ destination: "sessions", chatCollapsed: false }));
+    expect(loadShellState().chatCollapsed).toBe(true);
+    expect(loadShellState().destination).toBe("sessions");
+  });
+
+  it("after that, the person's own choice is kept", () => {
+    useShellStore.setState({ chatCollapsed: true });
+    useShellStore.getState().toggleChat();
+    expect(JSON.parse(mem.get(KEY)!)).toMatchObject({ chatCollapsed: false, consoleFirst: true });
+    expect(loadShellState().chatCollapsed).toBe(false);
+    useShellStore.getState().toggleChat();
+    expect(loadShellState().chatCollapsed).toBe(true);
   });
 });

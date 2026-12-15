@@ -50,3 +50,21 @@ export const ATTENTION_ORDER: AgentState[] = [
   "failed",
   "stopped",
 ];
+
+/// How many things hold the given session that only the chat shows as a
+/// card: the folder's trust question, its approvals, its budget stop. The
+/// terminal strip reports it while the chat is folded away.
+export function sessionWaiting(input: {
+  sessionId: string | undefined;
+  live: boolean;
+  approvalTermIds: (string | null | undefined)[];
+  breached: boolean;
+  trustNeeded: boolean;
+}): number {
+  if (!input.sessionId) return 0;
+  return (
+    input.approvalTermIds.filter((t) => t === input.sessionId).length +
+    (input.breached ? 1 : 0) +
+    (input.live && input.trustNeeded ? 1 : 0)
+  );
+}

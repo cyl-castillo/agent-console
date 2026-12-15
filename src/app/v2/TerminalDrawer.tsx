@@ -5,15 +5,20 @@ import { cn } from "@/lib/cn";
 import { DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
 import { useUIStore } from "../../stores/uiStore";
+import { sessionWaiting } from "../../lib/attention";
+import { trustNeedsDecision } from "../../lib/trust";
+import { useApprovalStore } from "../../stores/approvalStore";
+import { useBudgetStore } from "../../stores/budgetStore";
+import { useTrustStore } from "../../stores/trustStore";
 import { Button } from "../../ui/Button";
+import { Chip } from "../../ui/Chip";
 import { Kbd } from "../../ui/Kbd";
 import { Tooltip } from "../../ui/Tooltip";
 
 /// The PTYs, mounted once and for the session's whole life (a closed drawer
-/// only hides them). Open by default and the larger part of the centre: the
-/// CLI is where trust, login, approvals and the agent's words happen; the
-/// rendered conversation above is the companion, and can be folded away so
-/// the terminal takes everything. Drag the strip to resize; Ctrl+` hides.
+/// only hides them). The terminal is the stage: it takes the whole centre
+/// by default, and the rendered conversation is the companion one click
+/// away ("Show chat"), above it. Drag the strip to resize; Ctrl+` hides.
 export function TerminalDrawer({
   liveTerminals,
   activeTerminal,
@@ -40,6 +45,9 @@ export function TerminalDrawer({
   // Changes or Preview, or with the chat folded away, this drawer's is the one.
   const conversationShown = useUIStore((s) => s.tab === "terminal") && !chatCollapsed;
   const setDrawerPct = useShellStore((s) => s.setDrawerPct);
+  const approvals = useApprovalStore((s) => s.queue);
+  const breached = useBudgetStore((s) => s.breached);
+  const trustStatus = useTrustStore((s) => s.status);
   const activeId = useTerminalsStore((s) => s.activeId);
   const resume = useTerminalsStore((s) => s.resume);
   const [dragging, setDragging] = useState(false);
@@ -71,6 +79,13 @@ export function TerminalDrawer({
     pending.current = null;
   };
 
+  const waiting = sessionWaiting({
+    sessionId: activeTerminal?.id,
+    live: activeTerminal?.status === "live",
+    approvalTermIds: approvals.map((r) => r.termId),
+    breached: Boolean(activeTerminal && breached[activeTerminal.id]),
+    trustNeeded: trustNeedsDecision(trustStatus),
+  });
   const full = chatCollapsed;
   return (
     <section
@@ -111,6 +126,14 @@ export function TerminalDrawer({
           <span className="font-medium text-foreground">Terminal</span>
           {activeTerminal && <span className="truncate">{activeTerminal.name}</span>}
         </div>
+        {/* Console first: the cards that hold a session (folder trust, an
+            approval, a budget stop) live in the chat. With the chat folded
+            the strip says so, or the terminal reads as stuck. */}
+        {chatCollapsed && !focus && waiting > 0 && (
+          <Chip tone="warn" role="status" data-testid="chat-waiting">
+            {waiting} waiting for you in the chat
+          </Chip>
+        )}
         <Tooltip
           content={
             chatCollapsed

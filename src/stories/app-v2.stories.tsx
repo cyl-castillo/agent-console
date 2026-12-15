@@ -59,6 +59,8 @@ interface Opts {
   /// A new install (core profile). Every other story is an install that was
   /// already in use: nothing switched off except the experimental modules.
   newInstall?: boolean;
+  /// Leave the chat folded, as the app starts (console first).
+  consoleFirst?: boolean;
   after?: () => Promise<void> | void;
 }
 
@@ -71,6 +73,9 @@ function scenario(opts: Opts = {}): StoryObj {
         useSessionStore.getState().closeProject();
         useTerminalsStore.getState().clear();
         useUIStore.getState().setTab("terminal");
+        // Stories show the conversation unless they are about the default
+        // (console first: the chat folded, one click away).
+        useShellStore.setState({ chatCollapsed: opts.consoleFirst === true });
         useApprovalStore.setState({ queue: [] });
         usePaletteStore.getState().close();
         useToastStore.setState({ toasts: [] });
@@ -224,6 +229,14 @@ export const SessionsTerminalOnly = scenario({
   after: () => {
     if (!useShellStore.getState().chatCollapsed) useShellStore.getState().toggleChat();
   },
+});
+/// Console first, the default: the terminal is the stage, and the strip
+/// says when the folded chat holds something for this session.
+export const SessionsConsoleFirst = scenario({
+  destination: "sessions",
+  consoleFirst: true,
+  fixtures: { approvals_pending: [pendingApproval] },
+  after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
 });
 /// F3: what only the terminal showed, as cards in the thread.
 export const SessionsTrustPrompt = scenario({
