@@ -56,7 +56,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: "Enter", label: "Send the prompt" },
       { keys: "Ctrl+Enter", label: "Queue the prompt for when the turn ends" },
       { keys: "Shift+Enter", label: "New line in the prompt" },
-      { keys: "Ctrl+Shift+V", label: "Toggle voice input on/off" },
+      { keys: "Ctrl+Shift+M", label: "Toggle voice input on/off" },
       {
         keys: "Ctrl+Space (hold)",
         label: "Push-to-talk: say a command (“mandá”, “sí”, “abrí changes”) or dictate",
