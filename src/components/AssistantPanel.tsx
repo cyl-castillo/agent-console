@@ -251,7 +251,7 @@ export function AssistantPanel() {
                     </Button>
                   ) : (
                     <span className="text-caption text-muted-foreground">
-                      Turn voice on (Ctrl+Shift+V) to talk to it; it answers aloud.
+                      Turn voice on (Ctrl+Shift+M) to talk to it; it answers aloud.
                     </span>
                   )}
                 </div>

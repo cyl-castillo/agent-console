@@ -326,7 +326,7 @@ export function MemoryPill({ termId }: { termId: string }) {
   );
 }
 
-/// Local voice input toggle + state. Click (or Ctrl+Shift+V) enables voice
+/// Local voice input toggle + state. Click (or Ctrl+Shift+M) enables voice
 /// mode: first use downloads the Whisper model, then holding Ctrl+Space
 /// records and releasing types the transcript into the active composer.
 export function VoicePill() {
@@ -354,7 +354,7 @@ export function VoicePill() {
               : "voice ready";
   const title =
     phase === "off"
-      ? "Enable voice input (Ctrl+Shift+V). First use downloads the Whisper model (~190 MB, local)."
+      ? "Enable voice input (Ctrl+Shift+M). First use downloads the Whisper model (~190 MB, local)."
       : phase === "loading"
         ? "Downloading / loading the Whisper model and the Piper voice…"
         : speaking

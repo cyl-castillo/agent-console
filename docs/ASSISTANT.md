@@ -15,7 +15,7 @@ under **Work → Assistant**, and as the action `nav.assistant`.
 
 ## Talk to it
 
-With voice mode on (Ctrl+Shift+V — see the README's Voice section; speech is
+With voice mode on (Ctrl+Shift+M — see the README's Voice section; speech is
 transcribed on this machine):
 
 - **"Asistente, …" / "Assistant, …"** from anywhere, on the usual push-to-talk
