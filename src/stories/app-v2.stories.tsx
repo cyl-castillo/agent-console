@@ -61,6 +61,8 @@ interface Opts {
   newInstall?: boolean;
   /// Leave the chat folded, as the app starts (console first).
   consoleFirst?: boolean;
+  /// Leave the right column on the project's threads, as the app starts.
+  threads?: boolean;
   after?: () => Promise<void> | void;
 }
 
@@ -75,7 +77,12 @@ function scenario(opts: Opts = {}): StoryObj {
         useUIStore.getState().setTab("terminal");
         // Stories show the conversation unless they are about the default
         // (console first: the chat folded, one click away).
-        useShellStore.setState({ chatCollapsed: opts.consoleFirst === true });
+        useShellStore.setState({
+          chatCollapsed: opts.consoleFirst === true,
+          // The right column shows the detail unless the story is about the
+          // default (the project's threads).
+          rightPanel: opts.threads ? "threads" : "detail",
+        });
         useApprovalStore.setState({ queue: [] });
         usePaletteStore.getState().close();
         useToastStore.setState({ toasts: [] });
@@ -237,6 +244,13 @@ export const SessionsConsoleFirst = scenario({
   consoleFirst: true,
   fixtures: { approvals_pending: [pendingApproval] },
   after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
+});
+/// The app as it starts: the terminal in the centre and the project's
+/// threads on the right — every session and team job with its state.
+export const SessionsThreads = scenario({
+  destination: "sessions",
+  consoleFirst: true,
+  threads: true,
 });
 /// F3: what only the terminal showed, as cards in the thread.
 export const SessionsTrustPrompt = scenario({

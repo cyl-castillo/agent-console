@@ -62,3 +62,42 @@ export function jobThreads(cards: JobCard[]): JobThread[] {
     }))
     .sort((a, b) => ORDER[a.state] - ORDER[b.state] || b.updatedAtMs - a.updatedAtMs);
 }
+
+/// One row of the Threads panel: a session or a team job, read with the
+/// same states.
+export interface ThreadRow {
+  kind: "session" | "job";
+  id: string;
+  title: string;
+  state: AgentState;
+  /// What it is doing, what it waits for, or who runs it. Never empty.
+  line: string;
+  updatedAtMs: number;
+}
+
+/// All the work of the project in one list: sessions and team jobs
+/// together, what needs the human first, then newest first.
+export function threadRows(sessions: Omit<ThreadRow, "kind">[], jobs: JobThread[]): ThreadRow[] {
+  return [
+    ...sessions.map((s) => ({ ...s, kind: "session" as const })),
+    ...jobs.map((j) => ({
+      kind: "job" as const,
+      id: j.id,
+      title: j.followUp ? `↳ ${j.title}` : j.title,
+      state: j.state,
+      line: `${j.line} · ${j.agents} agent${j.agents === 1 ? "" : "s"}`,
+      updatedAtMs: j.updatedAtMs,
+    })),
+  ].sort((a, b) => ORDER[a.state] - ORDER[b.state] || b.updatedAtMs - a.updatedAtMs);
+}
+
+const PEEK_MAX = 600;
+
+/// What a thread last said, bounded for the side panel: plain text, the
+/// start of it, and whether there is more to read in the thread itself.
+export function peekText(raw: string): { text: string; more: boolean } {
+  const text = raw.trim();
+  return text.length > PEEK_MAX
+    ? { text: `${text.slice(0, PEEK_MAX).trimEnd()}…`, more: true }
+    : { text, more: false };
+}
