@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { FileInspector } from "../../components/FileInspector";
 import { TurnDetail } from "./conversation/TurnDetail";
 import { useShellStore, type RightPanel } from "../../stores/shellStore";
@@ -35,6 +35,11 @@ export function Inspector() {
   // a pick made there lasts until Changes is left and is not remembered.
   const [onChanges, setOnChanges] = useState<RightPanel>("detail");
   const changes = centerTab === "changes";
+  // The column stays mounted across tabs: forget the pick on the way out,
+  // so every visit to Changes starts on the file.
+  useEffect(() => {
+    if (!changes) setOnChanges("detail");
+  }, [changes]);
   const panel = changes ? onChanges : rightPanel;
   const meta = inspectorFor(destination, centerTab, selectedTurn, panel);
   if (!meta) return null;
