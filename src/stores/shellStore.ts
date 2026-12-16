@@ -53,6 +53,11 @@ interface ShellState {
   /// Sessions up, the list pane showing, the filter asked for.
   askSessionFilter: () => void;
   clearSessionFilterAsk: () => void;
+  /// What the right column shows under Sessions: the project's threads
+  /// (sessions and team jobs at a glance) or the detail of what is selected
+  /// in the centre (a turn, or a file while Changes is up). Persisted.
+  rightPanel: RightPanel;
+  setRightPanel: (p: RightPanel) => void;
   /// Turn selected in the ledger minimap (Proof destination); not persisted.
   selectedTurnId: string | null;
   selectTurn: (id: string | null) => void;
@@ -60,6 +65,8 @@ interface ShellState {
   toggleList: () => void;
   toggleDrawer: () => void;
 }
+
+export type RightPanel = "threads" | "detail";
 
 export const COLUMN_DEFAULTS = { list: 288, inspector: 360 } as const;
 export const DRAWER_DEFAULT_PCT = 60;
@@ -77,6 +84,7 @@ type Persisted = Pick<
   | "listWidth"
   | "inspectorWidth"
   | "stoppedOpen"
+  | "rightPanel"
 >;
 
 /// Exported for tests: what the shell starts from, given what was saved.
@@ -98,6 +106,7 @@ export function loadShellState(): Persisted {
         listWidth: p.listWidth ?? COLUMN_DEFAULTS.list,
         inspectorWidth: p.inspectorWidth ?? COLUMN_DEFAULTS.inspector,
         stoppedOpen: typeof p.stoppedOpen === "boolean" ? p.stoppedOpen : null,
+        rightPanel: p.rightPanel === "detail" ? "detail" : "threads",
       };
     }
   } catch {
@@ -113,6 +122,7 @@ export function loadShellState(): Persisted {
     listWidth: COLUMN_DEFAULTS.list,
     inspectorWidth: COLUMN_DEFAULTS.inspector,
     stoppedOpen: null,
+    rightPanel: "threads",
   };
 }
 
@@ -130,7 +140,19 @@ function save(s: Persisted) {
 export const useShellStore = create<ShellState>((set, get) => ({
   ...loadShellState(),
   selectedTurnId: null,
-  selectTurn: (selectedTurnId) => set({ selectedTurnId }),
+  // Picking a turn is asking for its detail: the right column shows it.
+  selectTurn: (selectedTurnId) => {
+    if (selectedTurnId === null || get().rightPanel === "detail") {
+      set({ selectedTurnId });
+      return;
+    }
+    set({ selectedTurnId, rightPanel: "detail" });
+    save(get());
+  },
+  setRightPanel: (rightPanel) => {
+    set({ rightPanel });
+    save(get());
+  },
   chooserOpen: false,
   setChooserOpen: (chooserOpen) => set({ chooserOpen }),
   openChooser: () => {

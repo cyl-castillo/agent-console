@@ -65,4 +65,22 @@ describe("shellStore console first", () => {
     useShellStore.getState().toggleChat();
     expect(loadShellState().chatCollapsed).toBe(true);
   });
+
+  it("the right column starts on the project's threads and keeps the person's pick", () => {
+    mem.delete(KEY);
+    expect(loadShellState().rightPanel).toBe("threads");
+    useShellStore.getState().setRightPanel("detail");
+    expect(loadShellState().rightPanel).toBe("detail");
+    useShellStore.getState().setRightPanel("threads");
+    expect(loadShellState().rightPanel).toBe("threads");
+  });
+
+  it("picking a turn brings its detail up", () => {
+    useShellStore.setState({ rightPanel: "threads", selectedTurnId: null });
+    useShellStore.getState().selectTurn("turn-1");
+    expect(useShellStore.getState().rightPanel).toBe("detail");
+    useShellStore.getState().setRightPanel("threads");
+    useShellStore.getState().selectTurn(null);
+    expect(useShellStore.getState().rightPanel).toBe("threads");
+  });
 });
