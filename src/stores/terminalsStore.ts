@@ -27,6 +27,8 @@ export interface LaunchedWith {
   effort?: string;
 }
 
+export type SessionRole = "coordinator";
+
 export interface TerminalSession {
   id: string;
   name: string;
@@ -93,6 +95,10 @@ export interface TerminalSession {
   /// and never auto-launch an agent — the review-first contract for the setup
   /// doctor's installers. Transient; never persisted.
   shellCmd?: string;
+  /// "coordinator": the project's coordinator — the same CLI in the
+  /// terminal, started with the console's MCP server attached under its own
+  /// identity (read and navigate; it starts nothing). Persisted.
+  role?: SessionRole;
   /// Archived = hidden from the main list, shown in the History section.
   archived?: boolean;
   /// Last real activity; drives auto-archiving of stale stopped sessions.
@@ -121,6 +127,7 @@ interface TerminalsState {
     seedPrompt?: string,
     loginOnly?: boolean,
     shellCmd?: string,
+    role?: SessionRole,
   ) => string;
   /// Marks a stopped session as live again so Terminal mounts and spawns.
   resume: (id: string) => void;
@@ -246,6 +253,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
         mode: p.mode,
         effort: p.effort,
         explain: p.explain || undefined,
+        role: p.role === "coordinator" ? "coordinator" : undefined,
         worktree: p.worktree,
         lastActiveMs,
         // Auto-archive: stopped and untouched for 7 days -> History. Hidden,
@@ -265,7 +273,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
     set({ projectRoot: null, sessions: [], activeId: null, ready: false });
   },
 
-  add: (cwd, name, model, agent, worktree, setupCmd, seedPrompt, loginOnly, shellCmd) => {
+  add: (cwd, name, model, agent, worktree, setupCmd, seedPrompt, loginOnly, shellCmd, role) => {
     const id = genId();
     const { sessions } = get();
     const session: TerminalSession = {
@@ -283,6 +291,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
       seedPrompt,
       loginOnly,
       shellCmd,
+      role,
       lastActiveMs: Date.now(),
       agentId: mintAgentId(),
       runsIn: worktree ? "worktree" : "local",
@@ -541,6 +550,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => ({
         mode: s.mode,
         effort: s.effort,
         explain: s.explain || undefined,
+        role: s.role,
         worktree: s.worktree,
         agentId: s.agentId,
         runsIn: s.runsIn,

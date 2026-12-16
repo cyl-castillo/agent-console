@@ -13,6 +13,7 @@ pub mod compliance;
 pub mod connector_service;
 pub mod console_mcp;
 pub mod context_service;
+pub mod coordinator_service;
 pub mod corpus_feedback;
 pub mod diagnostics;
 pub mod embedding_service;

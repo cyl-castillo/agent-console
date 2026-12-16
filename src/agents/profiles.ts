@@ -84,6 +84,24 @@ export interface LaunchContext {
   effort?: string;
   /// Whether this terminal has prior scrollback (affects the "fresh"/"resuming" note).
   hasScrollback: boolean;
+  /// The session is the project's coordinator: its CLI loads the console's
+  /// MCP server from the file the backend prepared for this terminal.
+  coordinator?: boolean;
+  /// The terminal's shell is cmd.exe (Windows): how a variable is written.
+  windowsShell?: boolean;
+}
+
+/// The PTY variable that holds the coordinator's MCP config path. Lockstep
+/// with `coordinator_service::MCP_ENV`. The launch command names the
+/// variable and the shell expands it inside quotes: no path of the machine
+/// is ever typed.
+export const COORDINATOR_MCP_ENV = "AGENT_CONSOLE_COORDINATOR_MCP";
+
+/// The constant a coordinator launch adds, per shell family.
+export function coordinatorLaunchArgs(windowsShell: boolean): string {
+  return windowsShell
+    ? ` --mcp-config "%${COORDINATOR_MCP_ENV}%"`
+    : ` --mcp-config "$${COORDINATOR_MCP_ENV}"`;
 }
 
 export interface AgentProfile {
@@ -124,6 +142,9 @@ export interface AgentProfile {
   /// undefined when it matches no preset. Absent on agents that never report
   /// what they loaded — then we only ever know our own intent.
   matchModelPreset?: (canonical: string) => string | undefined;
+  /// Coordinator sessions: set ⇒ this engine cannot start one, and the
+  /// chooser says this instead of offering the option.
+  coordinatorUnsupported?: string;
   /// Whether "Rewind to this turn" can fork this agent's conversation by
   /// truncating its transcript (M9). Claude-only: the fork copies
   /// `~/.claude/projects/<slug>/<sid>.jsonl` cut at a turn boundary and
@@ -299,6 +320,10 @@ const CLAUDE: AgentProfile = {
       cmd += ` --model ${ctx.model}`;
       label += ` · ${ctx.model}`;
     }
+    if (ctx.coordinator) {
+      cmd += coordinatorLaunchArgs(ctx.windowsShell === true);
+      label += " · coordinator";
+    }
     return withModeAndEffort({ cmd, label, note }, CLAUDE, ctx);
   },
 };
@@ -317,6 +342,8 @@ const CODEX: AgentProfile = {
   modeNote:
     "Sent to the running session. Codex does not report its mode back, and it leaves Plan only with Shift+Tab in the terminal.",
   efforts: [],
+  coordinatorUnsupported:
+    "Not available for Codex: it has no launch flag that loads an MCP server from a file.",
   // No known way to rewind/fork a Codex rollout at a turn boundary.
   supportsTranscriptFork: false,
   buildLaunch: (ctx) => {
@@ -368,6 +395,8 @@ const OPENCODE: AgentProfile = {
     "OpenCode has no launch flag for the reasoning variant. Ctrl+T cycles it in the terminal.",
   explainUnsupported:
     "Not available for OpenCode: it has no prompt hook the console can add the instruction through.",
+  coordinatorUnsupported:
+    "Not available for OpenCode: it has no launch flag that loads an MCP server from a file.",
   supportsTranscriptFork: false,
   buildLaunch: (ctx) => {
     let cmd = "opencode";

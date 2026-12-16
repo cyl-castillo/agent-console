@@ -188,6 +188,7 @@ function SessionRow({
               data-testid="session-where"
             >
               {engine}
+              {session.role === "coordinator" && " · coordinator"}
               {session.worktree && (
                 <>
                   {" · "}
@@ -629,8 +630,10 @@ export function SessionsList() {
           <AgentModelChooser
             projectRoot={project.root}
             lastAgent={pickInitialAgent(defaultAgentFor(project.root), preflight)}
-            onPick={(agent, model, wt, folder) => {
-              void createSession(agent, model, wt, folder).then((ok) => ok && setChoosing(false));
+            onPick={(agent, model, wt, folder, coordinator) => {
+              void createSession(agent, model, wt, folder, coordinator).then(
+                (ok) => ok && setChoosing(false),
+              );
             }}
             onCancel={() => setChoosing(false)}
           />

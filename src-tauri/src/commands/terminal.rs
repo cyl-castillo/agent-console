@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use tauri::{AppHandle, State};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 #[tauri::command(async)]
@@ -11,6 +11,7 @@ pub fn term_spawn(
     term_key: Option<String>,
     agent_id: Option<String>,
     allowed_hosts: Option<Vec<String>>,
+    coordinator: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<String> {
@@ -58,6 +59,26 @@ pub fn term_spawn(
         for (k, v) in vault_env {
             extra.push((k, v));
         }
+    }
+    // A coordinator session loads the console's MCP server from a file of
+    // ours; the launch command names this variable, never the path. Without
+    // the sidecar or an open project there is nothing to attach: fail here,
+    // where the terminal shows it, instead of launching a CLI that errors.
+    if coordinator == Some(true) {
+        let bridge = state.hooks.bridge_binary().ok_or_else(|| {
+            AppError::Other(
+                "The hook bridge sidecar is not installed: a coordinator session needs it".into(),
+            )
+        })?;
+        let root = project_root
+            .as_deref()
+            .ok_or_else(|| AppError::Other("No project open".into()))?;
+        let config =
+            crate::services::coordinator_service::prepare(bridge, &root.to_string_lossy())?;
+        extra.push((
+            crate::services::coordinator_service::MCP_ENV.to_string(),
+            config.to_string_lossy().to_string(),
+        ));
     }
     state
         .terminals

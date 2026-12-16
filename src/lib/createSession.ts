@@ -4,7 +4,7 @@ import { useSessionStore } from "../stores/sessionStore";
 import { useTerminalsStore } from "../stores/terminalsStore";
 import { useToastStore } from "../stores/toastStore";
 import { useUIStore } from "../stores/uiStore";
-import type { AgentKind } from "../agents/profiles";
+import { profileFor, type AgentKind } from "../agents/profiles";
 import type { LinkedFolder } from "../types/domain";
 
 export interface WorktreePick {
@@ -21,6 +21,7 @@ export async function createSession(
   model?: string,
   wt?: WorktreePick,
   folder?: LinkedFolder,
+  coordinator?: boolean,
 ): Promise<boolean> {
   const project = useSessionStore.getState().project;
   if (!project) return false;
@@ -38,6 +39,20 @@ export async function createSession(
       useToastStore.getState().show(`Couldn't create worktree: ${e}`, "error");
       return false;
     }
+  } else if (coordinator && !profileFor(agent).coordinatorUnsupported) {
+    // The coordinator looks at the whole project: it runs in its checkout.
+    add(
+      project.root,
+      "Coordinator",
+      m,
+      agent,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "coordinator",
+    );
   } else {
     add(project.root, undefined, m, agent);
   }

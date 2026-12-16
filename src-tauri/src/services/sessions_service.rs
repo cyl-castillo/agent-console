@@ -59,6 +59,13 @@ pub struct PersistedSession {
     /// session (see `inject_service`). Absent = off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explain: Option<bool>,
+    /// "coordinator" when the session was opened as the project's
+    /// coordinator: its CLI starts with the console's MCP server attached
+    /// under that identity (see `coordinator_service`). Absent = a plain
+    /// session. Only the name is stored; the webview maps it to a constant
+    /// launch flag and any other value adds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// Isolated worktree this session runs in (path + branch + base). Absent =
     /// the session runs directly in the project checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +392,7 @@ mod tests {
             mode: None,
             effort: None,
             explain: None,
+            role: None,
             worktree: None,
             agent_id: None,
             runs_in: None,

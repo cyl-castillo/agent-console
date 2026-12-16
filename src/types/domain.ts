@@ -211,6 +211,8 @@ export interface PersistedSession {
   /// Explain-simply mode (composer switch). The inject endpoint reads it and
   /// adds its fixed instruction to each prompt of the session. Absent = off.
   explain?: boolean;
+  /// "coordinator" for the project's coordinator session. Absent = plain.
+  role?: string;
   /// Isolated worktree this session runs in. Undefined = runs in the project checkout.
   worktree?: WorktreeRef;
   /// D14: the agent's own id (`urn:agent-console:agent:<uuid>`).

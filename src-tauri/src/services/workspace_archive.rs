@@ -632,6 +632,7 @@ mod tests {
             mode: None,
             effort: None,
             explain: None,
+            role: None,
             worktree: None,
             agent_id: None,
             runs_in: None,

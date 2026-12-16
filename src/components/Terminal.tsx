@@ -325,12 +325,20 @@ export function Terminal({ session, visible }: Props) {
       }
       unlistenDragDrop = uDrop;
 
+      // The project's coordinator: only an agent launch on an engine that
+      // can load the console's server; anything else is a plain session.
+      const coordinator =
+        session.role === "coordinator" &&
+        !session.loginOnly &&
+        !session.shellCmd &&
+        !profileFor(session.agent).coordinatorUnsupported;
       try {
         termId = await ipc.termSpawn(
           session.cwd,
           session.id,
           session.agentId,
           session.allowedHosts,
+          coordinator,
         );
         if (disposed) {
           await ipc.termKill(termId);
@@ -431,6 +439,8 @@ export function Terminal({ session, visible }: Props) {
                 mode: session.mode,
                 effort: session.effort,
                 hasScrollback: Boolean(session.initialScrollback),
+                coordinator,
+                windowsShell: navigator.userAgent.includes("Windows"),
               });
             })();
         const tid = termId;

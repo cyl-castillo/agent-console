@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { profileFor, isSafeSessionId, reconcileSwitchedModel, reportedMode } from "./profiles";
+import {
+  COORDINATOR_MCP_ENV,
+  profileFor,
+  isSafeSessionId,
+  reconcileSwitchedModel,
+  reportedMode,
+} from "./profiles";
 
 const UUID = "0198c2f2-8a25-7e11-b3a4-8d6a3d5c2f10";
 
@@ -229,5 +235,43 @@ describe("explain-simply mode: engine parity", () => {
     expect(profileFor("claude").explainUnsupported).toBeUndefined();
     expect(profileFor("codex").explainUnsupported).toBeUndefined();
     expect(profileFor("opencode").explainUnsupported).toMatch(/OpenCode/);
+  });
+});
+
+describe("coordinator launch", () => {
+  const claude = profileFor("claude");
+
+  it("Claude loads the console's server from the variable, never a typed path", () => {
+    const { cmd, label } = claude.buildLaunch({
+      agentSessionId: UUID,
+      transcriptExists: true,
+      hasScrollback: true,
+      coordinator: true,
+    });
+    expect(cmd).toBe(`claude --resume ${UUID} --mcp-config "$${COORDINATOR_MCP_ENV}"`);
+    expect(label).toContain("coordinator");
+  });
+
+  it("cmd.exe writes the variable its own way", () => {
+    const { cmd } = claude.buildLaunch({
+      hasScrollback: false,
+      coordinator: true,
+      windowsShell: true,
+    });
+    expect(cmd).toBe(`claude --mcp-config "%${COORDINATOR_MCP_ENV}%"`);
+  });
+
+  it("a plain session carries no MCP flag", () => {
+    expect(claude.buildLaunch({ hasScrollback: false }).cmd).toBe("claude");
+  });
+
+  it("Codex and OpenCode say they cannot, and add nothing to the launch", () => {
+    for (const kind of ["codex", "opencode"] as const) {
+      const profile = profileFor(kind);
+      expect(profile.coordinatorUnsupported).toBeTruthy();
+      const { cmd } = profile.buildLaunch({ hasScrollback: false, coordinator: true });
+      expect(cmd).not.toContain("mcp");
+    }
+    expect(claude.coordinatorUnsupported).toBeUndefined();
   });
 });
