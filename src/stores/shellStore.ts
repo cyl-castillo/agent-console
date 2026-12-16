@@ -79,18 +79,22 @@ type Persisted = Pick<
   | "stoppedOpen"
 >;
 
-function load(): Persisted {
+/// Exported for tests: what the shell starts from, given what was saved.
+export function loadShellState(): Persisted {
   try {
     const raw = localStorage.getItem(KEY);
     if (raw) {
-      const p = JSON.parse(raw) as Partial<ShellState>;
+      const p = JSON.parse(raw) as Partial<ShellState> & { consoleFirst?: boolean };
       return {
         destination: p.destination ?? "inbox",
         lastTab: p.lastTab ?? {},
         listOpen: p.listOpen ?? true,
         drawerOpen: p.drawerOpen ?? true,
         drawerPct: p.drawerPct ?? DRAWER_DEFAULT_PCT,
-        chatCollapsed: p.chatCollapsed ?? false,
+        // Console first: the terminal is the stage and the chat is one click
+        // away. A state saved before that default existed carries no marker
+        // and takes it once; after that the person's own choice is kept.
+        chatCollapsed: p.consoleFirst === true ? (p.chatCollapsed ?? true) : true,
         listWidth: p.listWidth ?? COLUMN_DEFAULTS.list,
         inspectorWidth: p.inspectorWidth ?? COLUMN_DEFAULTS.inspector,
         stoppedOpen: typeof p.stoppedOpen === "boolean" ? p.stoppedOpen : null,
@@ -105,7 +109,7 @@ function load(): Persisted {
     listOpen: true,
     drawerOpen: true,
     drawerPct: DRAWER_DEFAULT_PCT,
-    chatCollapsed: false,
+    chatCollapsed: true,
     listWidth: COLUMN_DEFAULTS.list,
     inspectorWidth: COLUMN_DEFAULTS.inspector,
     stoppedOpen: null,
@@ -114,7 +118,7 @@ function load(): Persisted {
 
 function save(s: Persisted) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(s));
+    localStorage.setItem(KEY, JSON.stringify({ ...s, consoleFirst: true }));
   } catch {
     /* ignore */
   }
@@ -124,7 +128,7 @@ function save(s: Persisted) {
 /// a destination opens its last (or first enabled) tab, and a tab opened by
 /// the palette or a deep link pulls the shell to that tab's destination.
 export const useShellStore = create<ShellState>((set, get) => ({
-  ...load(),
+  ...loadShellState(),
   selectedTurnId: null,
   selectTurn: (selectedTurnId) => set({ selectedTurnId }),
   chooserOpen: false,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sessionAttention, type AttentionInputs } from "./attention";
+import { sessionAttention, sessionWaiting, type AttentionInputs } from "./attention";
 
 const base = (over: Partial<AttentionInputs> = {}): AttentionInputs => ({
   session: { id: "a", status: "live" },
@@ -51,5 +51,35 @@ describe("sessionAttention", () => {
   });
   it("an expired working window is idle", () => {
     expect(sessionAttention(base({ workingUntil: 500 }))).toBe("idle");
+  });
+});
+
+describe("sessionWaiting", () => {
+  const base = {
+    sessionId: "s1",
+    live: true,
+    approvalTermIds: [] as (string | null)[],
+    breached: false,
+    trustNeeded: false,
+  };
+
+  it("is zero with no session or nothing held", () => {
+    expect(sessionWaiting(base)).toBe(0);
+    expect(sessionWaiting({ ...base, sessionId: undefined, breached: true })).toBe(0);
+  });
+
+  it("counts this session's approvals, its budget stop and the folder's trust", () => {
+    expect(
+      sessionWaiting({
+        ...base,
+        approvalTermIds: ["s1", "s2", null, "s1"],
+        breached: true,
+        trustNeeded: true,
+      }),
+    ).toBe(4);
+  });
+
+  it("the trust question holds only a live session", () => {
+    expect(sessionWaiting({ ...base, live: false, trustNeeded: true })).toBe(0);
   });
 });
