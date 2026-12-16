@@ -8,6 +8,7 @@ import { AGENT_PROFILES, profileFor, type AgentKind } from "../agents/profiles";
 import { useModelPresets } from "../agents/modelCatalog";
 import { ipc } from "../ipc/tauri";
 import type { BranchInfo, LinkedFolder } from "../types/domain";
+import { Checkbox } from "../ui/Switch";
 import { confirmDialog } from "../stores/confirmStore";
 import { samePath } from "../lib/sessionCheckout";
 
@@ -203,17 +204,13 @@ export function AgentModelChooser({
 
       {!folder && (
         <div className="wt-opt" data-testid="coordinator-opt">
-          <label className="wt-opt-toggle">
-            <input
-              type="checkbox"
-              checked={coordinator}
-              disabled={Boolean(coordUnsupported)}
-              onChange={(e) => setCoordOn(e.target.checked)}
-              aria-describedby="coordinator-opt-hint"
-            />
-            <span>Coordinator</span>
-          </label>
-          <span className="wt-opt-hint" id="coordinator-opt-hint">
+          <Checkbox
+            checked={coordinator}
+            onCheckedChange={setCoordOn}
+            disabled={Boolean(coordUnsupported)}
+            label="Coordinator"
+          />
+          <span className="wt-opt-hint">
             {coordUnsupported ??
               "The same CLI in the terminal, with this console's tools: it sees the project's sessions and what each one did. It reads and navigates; it starts nothing."}
           </span>
