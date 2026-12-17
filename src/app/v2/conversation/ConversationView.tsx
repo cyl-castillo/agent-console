@@ -40,6 +40,8 @@ import { draftWithDropped } from "./dropPaths";
 import { SessionCards } from "./SessionCards";
 import { ComposerSuggest } from "./ComposerSuggest";
 import { ComposerSettings } from "./ComposerSettings";
+import { ComposerMic } from "./ComposerMic";
+import { useVoiceStore } from "../../../stores/voiceStore";
 import { useComposerSuggest } from "./useComposerSuggest";
 import { useApprovalStore } from "../../../stores/approvalStore";
 import { useHooksHealthStore } from "../../../stores/hooksHealthStore";
@@ -391,6 +393,33 @@ export function ConversationView() {
       .then((path) => appendTo(key, [path]))
       .catch((err) => showToast(`Couldn't attach the image: ${String(err)}`, "error"));
   };
+  // A take for this session's prompt says so above the box, for the eye and
+  // for a screen reader: the microphone's icon alone is easy to miss.
+  const voicePhase = useVoiceStore((s) => s.phase);
+  const dictating = useVoiceStore(
+    (s) =>
+      s.pttTarget === "composer" &&
+      s.pttSession === sessionKey &&
+      (s.phase === "listening" || s.phase === "transcribing"),
+  );
+  // The box is one line tall and grows with what is written, up to its cap.
+  // Measured again when the view's own box changes: the Sessions zone stays
+  // mounted while hidden (nothing to measure there), and a narrower column
+  // wraps the same text onto more lines.
+  const fitDraft = useCallback(() => {
+    const el = draftRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight + 2}px`;
+  }, []);
+  useLayoutEffect(fitDraft, [fitDraft, draft, sessionKey]);
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(fitDraft);
+    ro.observe(root);
+    return () => ro.disconnect();
+  }, [fitDraft, sessionKey]);
   const interrupt = () => {
     if (!session) return;
     const detail: TermInputDetail = { sessionId: session.id, data: "\x1b" };
@@ -616,45 +645,106 @@ export function ConversationView() {
             onHover={suggest.setIndex}
           />
         )}
-        <Textarea
-          ref={draftRef}
-          aria-label="Prompt for the agent"
-          aria-autocomplete="list"
-          aria-controls={suggest.open && suggest.items.length > 0 ? suggest.listId : undefined}
-          aria-activedescendant={suggest.activeId}
-          disabled={budgetPaused}
-          placeholder={
-            budgetPaused
-              ? "Budget reached — the turn was interrupted; decide in the card above before sending more"
-              : !sessionLive
-                ? "Stopped — Enter resumes the session and sends"
-                : liveTurn
-                  ? "The agent is working — queue the next prompt, or interrupt"
-                  : "Tell the agent what to do next…"
-          }
-          value={draft}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            suggest.onCaret(e.target.selectionStart);
-          }}
-          onSelect={(e) => suggest.onCaret(e.currentTarget.selectionStart)}
-          onPaste={pasteImage}
-          rows={2}
-          onKeyDown={(e) => {
-            if (suggest.onKeyDown(e)) return;
-            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-            // Enter sends, like the terminal it stands in for. Ctrl/Cmd+Enter
-            // queues for later (sent when the turn ends). Shift/Alt+Enter
-            // adds a line.
-            if (e.ctrlKey || e.metaKey) {
-              e.preventDefault();
-              queueLater();
-            } else if (!e.shiftKey && !e.altKey) {
-              e.preventDefault();
-              void send();
+        {dictating && (
+          <div
+            className="flex items-center gap-2 font-sans text-small text-muted-foreground"
+            role="status"
+            data-testid="composer-voice"
+          >
+            <span
+              aria-hidden
+              className={cn(
+                "size-2 shrink-0 rounded-pill",
+                voicePhase === "listening"
+                  ? "bg-danger motion-safe:animate-pulse"
+                  : "bg-muted-foreground",
+              )}
+            />
+            {voicePhase === "listening"
+              ? "Listening… talk, then click the microphone again"
+              : "Writing what you said…"}
+          </div>
+        )}
+        {/* The prompt and its actions share a line: the box starts one line
+            tall and grows with the text, so a short prompt leaves the room to
+            the thread. Send is always at the box's bottom right, the
+            microphone and Interrupt beside it. */}
+        <div className="flex items-end gap-2">
+          <Textarea
+            ref={draftRef}
+            aria-label="Prompt for the agent"
+            aria-autocomplete="list"
+            aria-controls={suggest.open && suggest.items.length > 0 ? suggest.listId : undefined}
+            aria-activedescendant={suggest.activeId}
+            disabled={budgetPaused}
+            placeholder={
+              budgetPaused
+                ? "Budget reached — decide in the card above"
+                : !sessionLive
+                  ? "Stopped — Enter resumes the session and sends"
+                  : liveTurn
+                    ? "Queue the next prompt, or interrupt"
+                    : "Tell the agent what to do next…"
             }
-          }}
-        />
+            value={draft}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              suggest.onCaret(e.target.selectionStart);
+            }}
+            onSelect={(e) => suggest.onCaret(e.currentTarget.selectionStart)}
+            onPaste={pasteImage}
+            rows={1}
+            className="max-h-48 min-h-8 flex-1 resize-none"
+            onKeyDown={(e) => {
+              if (suggest.onKeyDown(e)) return;
+              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+              // Enter sends, like the terminal it stands in for. Ctrl/Cmd+Enter
+              // queues for later (sent when the turn ends). Shift/Alt+Enter
+              // adds a line.
+              if (e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                queueLater();
+              } else if (!e.shiftKey && !e.altKey) {
+                e.preventDefault();
+                void send();
+              }
+            }}
+          />
+          <div className="flex shrink-0 items-center gap-1">
+            <ComposerMic sessionId={session.id} disabled={budgetPaused} />
+            {liveTurn && (
+              <Button
+                size="sm"
+                variant="danger"
+                icon={<Square size={12} />}
+                onClick={interrupt}
+                disabled={!!stopping}
+                data-testid="interrupt"
+              >
+                {stopping ? "Stopping…" : "Interrupt"}
+              </Button>
+            )}
+            <Tooltip content="Queue for later (Ctrl+Enter): sent on its own when the current turn ends">
+              <IconButton
+                label="Queue for later"
+                icon={<Clock size={16} />}
+                disabled={!draft.trim()}
+                onClick={queueLater}
+                data-testid="composer-queue"
+              />
+            </Tooltip>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!draft.trim()}
+              trailing={<Kbd>⏎</Kbd>}
+              title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
+            >
+              Send
+            </Button>
+          </div>
+        </div>
         {queued.length > 0 && (
           <ul className="m-0 flex list-none flex-col gap-1 p-0" data-testid="prompt-queue">
             {queued.map((q, i) => (
@@ -685,11 +775,6 @@ export function ConversationView() {
             ))}
           </ul>
         )}
-        {/* The row wraps: at the default 1280 px with the inspector open the
-            selectors and the actions do not fit on one line, and a row that
-            neither wraps nor shrinks pushed Queue and Send under the
-            inspector. The actions travel as one right-aligned group, so Send
-            is always at the row's bottom right and Interrupt beside it. */}
         <div className="flex flex-wrap items-center gap-2">
           <Tooltip
             content={drawerOpen ? "Hide the terminal (Ctrl+`)" : "Show the terminal (Ctrl+`)"}
@@ -711,55 +796,13 @@ export function ConversationView() {
               data-testid="composer-attach"
             />
           </Tooltip>
-          {session && (
-            <ComposerSettings
-              session={session}
-              projectRoot={projectRoot}
-              lastReportedMode={lastReportedMode}
-              turnRunning={liveTurn}
-              booting={booting}
-            />
-          )}
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            {liveTurn && (
-              <Button
-                size="sm"
-                variant="danger"
-                icon={<Square size={12} />}
-                onClick={interrupt}
-                disabled={!!stopping}
-                data-testid="interrupt"
-              >
-                {stopping ? "Stopping…" : "Interrupt"}
-              </Button>
-            )}
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              disabled={!draft.trim() || !session}
-              trailing={
-                <>
-                  <Kbd>Ctrl</Kbd>
-                  <Kbd>⏎</Kbd>
-                </>
-              }
-              title="Queue for later: sent on its own when the current turn ends"
-              onClick={queueLater}
-            >
-              Queue
-            </Button>
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              disabled={!draft.trim()}
-              trailing={<Kbd>⏎</Kbd>}
-              title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
-            >
-              Send
-            </Button>
-          </div>
+          <ComposerSettings
+            session={session}
+            projectRoot={projectRoot}
+            lastReportedMode={lastReportedMode}
+            turnRunning={liveTurn}
+            booting={booting}
+          />
         </div>
       </form>
     </div>

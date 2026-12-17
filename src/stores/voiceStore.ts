@@ -12,6 +12,8 @@ import { askAssistantAloud, runVoiceCommand } from "../voice/execute";
 import { turnAnnouncement } from "../voice/announce";
 import { describeTurnFailure } from "../lib/turnFailure";
 import { useTerminalsStore } from "./terminalsStore";
+import { usePromptQueueStore } from "./promptQueueStore";
+import { draftWithDictation } from "../voice/dictation";
 
 export { parseYesNo };
 
@@ -31,10 +33,14 @@ interface VoiceState {
   approvalStage: "speaking" | "listening" | null;
   error: string | null;
   toggle: () => Promise<void>;
-  /// Who the take in progress is for: the grammar (null) or, from its own
-  /// talk button, the console's assistant.
-  pttTarget: "assistant" | null;
-  pttStart: (to?: "assistant") => Promise<void>;
+  /// Who the take in progress is for: the grammar (null), the console's
+  /// assistant (its own talk button), or the prompt being written for a
+  /// session (the composer's microphone).
+  pttTarget: "assistant" | "composer" | null;
+  /// The session whose draft a composer take lands in: the one on screen
+  /// when the microphone was pressed, not the one on screen when it ends.
+  pttSession: string | null;
+  pttStart: (to?: "assistant" | "composer", sessionId?: string) => Promise<void>;
   pttStop: () => Promise<void>;
   /// Abort a hold without typing anything (e.g. window lost focus mid-hold).
   pttCancel: () => Promise<void>;
@@ -53,6 +59,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
   approvalStage: null,
   error: null,
   pttTarget: null,
+  pttSession: null,
 
   toggle: async () => {
     const { phase } = get();
@@ -72,20 +79,33 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       } catch {
         /* ignore */
       }
-      set({ phase: "off", progress: null, approvalStage: null, speaking: false });
+      set({
+        phase: "off",
+        progress: null,
+        approvalStage: null,
+        speaking: false,
+        pttTarget: null,
+        pttSession: null,
+      });
     }
   },
 
-  pttStart: async (to) => {
+  pttStart: async (to, sessionId) => {
     if (get().phase !== "ready" || get().approvalStage) return;
-    set({ phase: "listening", speaking: false, pttTarget: to ?? null });
+    if (to === "composer" && !sessionId) return;
+    set({
+      phase: "listening",
+      speaking: false,
+      pttTarget: to ?? null,
+      pttSession: to === "composer" ? (sessionId ?? null) : null,
+    });
     try {
       // The backend cuts off any speech before opening the mic (barge-in);
       // the cue tells the user the floor is theirs.
       await ipc.voiceEarcon("listen").catch(() => {});
       await ipc.voicePttStart();
     } catch (e) {
-      set({ phase: "ready", error: String(e) });
+      set({ phase: "ready", error: String(e), pttTarget: null, pttSession: null });
       useToastStore.getState().show(`Voice: ${String(e)}`, "error");
     }
   },
@@ -93,7 +113,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
   pttStop: async () => {
     if (get().phase !== "listening") return;
     const to = get().pttTarget;
-    set({ phase: "transcribing", pttTarget: null });
+    const draftFor = get().pttSession;
+    set({ phase: "transcribing" });
     try {
       const text = (await ipc.voicePttStop()).trim();
       // A command when it reads like one (keys, a panel, a session, yes/no to
@@ -104,7 +125,13 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         void ipc.voiceEarcon("done").catch(() => {});
         // The assistant's turn is not awaited: the mic is free meanwhile.
         if (to === "assistant") void askAssistantAloud(text);
-        else await runVoiceCommand(text);
+        else if (to === "composer" && draftFor) {
+          // The composer's microphone only writes: the words wait in the
+          // prompt for the human to read and send. Nothing is typed into the
+          // agent and no command is run from here.
+          const q = usePromptQueueStore.getState();
+          q.setDraft(draftFor, draftWithDictation(q.drafts[draftFor] ?? "", text));
+        } else await runVoiceCommand(text);
       } else {
         void ipc.voiceEarcon("error").catch(() => {});
         useToastStore
@@ -114,7 +141,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     } catch (e) {
       useToastStore.getState().show(`Voice: ${String(e)}`, "error");
     } finally {
-      set({ phase: "ready" });
+      set({ phase: "ready", pttTarget: null, pttSession: null });
     }
   },
 
@@ -125,7 +152,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     } catch {
       /* ignore */
     }
-    set({ phase: "ready" });
+    set({ phase: "ready", pttTarget: null, pttSession: null });
   },
 
   say: async (text) => {
