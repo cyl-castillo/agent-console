@@ -889,9 +889,14 @@ impl HooksRuntime {
             return Ok(());
         }
         let marker = self.script_path.with_file_name(".interrupt-autoinstalled");
+        // A Codex file that can't be written must not keep the Claude entry
+        // out: do both, then report the Codex error.
+        let mut codex_result = Ok(());
         if !marker.exists() && codex_available() {
-            self.install_codex(&[("Interrupt", &self.interrupt_script_path)])?;
-            let _ = fs::write(&marker, b"1");
+            codex_result = self.install_codex(&[("Interrupt", &self.interrupt_script_path)]);
+            if codex_result.is_ok() {
+                let _ = fs::write(&marker, b"1");
+            }
         }
         let claude_marker = self
             .script_path
@@ -911,7 +916,7 @@ impl HooksRuntime {
             write_settings_atomic(&settings_path, &settings)?;
             let _ = fs::write(&claude_marker, b"1");
         }
-        Ok(())
+        codex_result
     }
 
     /// Auto-install the PostToolUse (tool-result) observer for both engines,
@@ -3863,9 +3868,6 @@ mod tests {
         assert!(s.get("hooks").is_none());
     }
 
-    /// Interrupt is Codex-only and gets its OWN bridge mode for the same reason
-    /// PostModelSwitch does: the mode word is how install/uninstall recognize
-    /// our entry, and sharing `stop` would make removing one strip the other.
     #[test]
     fn interrupt_is_version_gated_for_claude_and_only_known_sources_are_kept() {
         assert!(!claude_event_supported("Interrupt", None));
@@ -3880,6 +3882,9 @@ mod tests {
         assert_eq!(interrupt_source(""), None);
     }
 
+    /// Interrupt gets its OWN bridge mode for the same reason
+    /// PostModelSwitch does: the mode word is how install/uninstall recognize
+    /// our entry, and sharing `stop` would make removing one strip the other.
     #[test]
     fn interrupt_has_its_own_bridge_mode_and_coexists_with_stop() {
         assert_eq!(bridge_mode("Interrupt"), "interrupt");

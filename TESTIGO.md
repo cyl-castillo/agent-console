@@ -223,6 +223,9 @@ ProofEvent {
 - **Quién cortó el turno (2026-12-11)**: un `turn_end` con `interrupted: true` lleva `interruptedBy`
   (`user` | `session` | `system`) cuando el engine lo dice — Claude ≥ 2.1.335 por su hook `Interrupt`;
   Codex no lo dice y el campo falta. Cualquier otro valor se descarta antes de llegar al ledger.
+  Es lo que dice el engine, no algo que la consola presenció: `user` cubre también un pedido de corte
+  sin remitente y el Esc que la propia consola escribe en la terminal (tope de presupuesto,
+  aprobación forjada), que quedan en sus propios eventos.
 - **Coste y cuota por turno (COMPETENCIA-2026-10 F2, 2026-10-23)**: cada `turn_end` lleva `usage`
   con los números del propio engine, nunca estimados por la consola: Claude desde el status line
   (`costUsd` acumulado de la sesión, `costDeltaUsd` del turno, tokens, `quota{fiveHourPct,

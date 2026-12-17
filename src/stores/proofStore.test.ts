@@ -305,8 +305,10 @@ describe("buildTimeline", () => {
         }),
       ])[0].interruptedBy;
     expect(by("session")).toBe("session");
-    expect(interruptedByLabel(by("session"))).toBe("Cut short by another session");
-    expect(interruptedByLabel(by("user"))).toBe("Cut short by you");
+    expect(interruptedByLabel(by("session"))).toBe("Cut short by another agent session");
+    expect(interruptedByLabel(by("user"))).toBe(
+      "Cut short from the session's own input (Esc or a stop request)",
+    );
     expect(by("root")).toBeUndefined();
 
     // A normal close, and a StopFailure close, stay unmarked.
