@@ -313,6 +313,27 @@ export const SessionsFocus = scenario({
 });
 /// F4: coming back — every session stopped, the last active one selected.
 export const SessionsAllStopped = scenario({ destination: "sessions", liveTerminal: false });
+/// The app as it opens after a restart: every session is stopped and the
+/// chat is folded (console first). The session's conversation must still
+/// show — a stopped terminal has nothing to put on the stage.
+export const SessionsStoppedConsoleFirst = scenario({
+  destination: "sessions",
+  liveTerminal: false,
+  consoleFirst: true,
+  threads: true,
+  after: () => {
+    const st = useTerminalsStore.getState();
+    if (st.sessions[0]) st.setActive(st.sessions[0].id);
+  },
+});
+/// Console first with the terminal hidden (Ctrl+`): the centre is never
+/// left empty, the conversation takes it.
+export const SessionsConsoleFirstDrawerClosed = scenario({
+  destination: "sessions",
+  consoleFirst: true,
+  // Set, not toggled: a toggle is saved and would follow into other stories.
+  after: () => useShellStore.setState({ drawerOpen: false }),
+});
 /// F4: first launch with nothing to decide lands in Sessions, not an empty Inbox.
 export const LandingFresh = scenario({
   landing: true,

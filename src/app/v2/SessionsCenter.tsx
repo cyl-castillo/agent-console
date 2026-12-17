@@ -7,7 +7,7 @@ import { useSessionStore } from "../../stores/sessionStore";
 import type { Project } from "../../types/domain";
 import type { TerminalSession } from "../../stores/terminalsStore";
 import { useChangesStore } from "../../stores/changesStore";
-import { useShellStore } from "../../stores/shellStore";
+import { chatFolded, useShellStore } from "../../stores/shellStore";
 import { cn } from "@/lib/cn";
 import { useUIStore, type CenterTab } from "../../stores/uiStore";
 import { Tabs } from "../../ui/Tabs";
@@ -38,7 +38,8 @@ export function SessionsCenter({
   const setTab = useUIStore((s) => s.setTab);
   const changes = useChangesStore((s) => s.status?.changes.length ?? 0);
   const tree = useSessionStore((s) => s.tree);
-  const chatCollapsed = useShellStore((s) => s.chatCollapsed || s.focus);
+  const terminalLive = activeTerminal?.status === "live";
+  const chatCollapsed = useShellStore((s) => chatFolded(s, terminalLive));
   const containerRef = useRef<HTMLDivElement>(null);
   return (
     <div ref={containerRef} className="flex h-full min-h-0 flex-col" data-testid="sessions-center">

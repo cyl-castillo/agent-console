@@ -68,6 +68,20 @@ interface ShellState {
 
 export type RightPanel = "threads" | "detail";
 
+/// Whether the chat is folded away right now. "Console first" is a
+/// preference for when there is a terminal to look at: with the active
+/// session stopped (every session, right after the app opens), none
+/// selected, or the drawer hidden, the terminal has nothing to show and the
+/// conversation keeps the centre — otherwise the centre is an empty pane and
+/// the sessions read as not loaded. Focus mode is the terminal alone, always.
+export function chatFolded(
+  s: Pick<ShellState, "chatCollapsed" | "focus" | "drawerOpen">,
+  terminalLive: boolean,
+): boolean {
+  if (s.focus) return true;
+  return s.chatCollapsed && s.drawerOpen && terminalLive;
+}
+
 export const COLUMN_DEFAULTS = { list: 288, inspector: 360 } as const;
 export const DRAWER_DEFAULT_PCT = 60;
 export const DRAWER_LIMITS = [25, 90] as const;

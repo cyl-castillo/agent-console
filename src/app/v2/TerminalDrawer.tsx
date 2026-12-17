@@ -2,7 +2,7 @@ import { useRef, useState, type PointerEvent as ReactPointerEvent, type RefObjec
 import { Maximize2, Minimize2, PanelBottomClose, PanelBottomOpen } from "lucide-react";
 import { Terminal } from "../../components/Terminal";
 import { cn } from "@/lib/cn";
-import { DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
+import { chatFolded, DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
 import { useUIStore } from "../../stores/uiStore";
 import { sessionWaiting } from "../../lib/attention";
@@ -39,7 +39,9 @@ export function TerminalDrawer({
   const pct = useShellStore((s) => s.drawerPct);
   const focus = useShellStore((s) => s.focus);
   const toggleFocus = useShellStore((s) => s.toggleFocus);
-  const chatCollapsed = useShellStore((s) => s.chatCollapsed || s.focus);
+  // Folded only while there is a running terminal to put on the stage.
+  const terminalLive = activeTerminal?.status === "live";
+  const chatCollapsed = useShellStore((s) => chatFolded(s, terminalLive));
   const toggleChat = useShellStore((s) => s.toggleChat);
   // The conversation carries its own Resume, but only its tab shows it: on
   // Changes or Preview, or with the chat folded away, this drawer's is the one.
@@ -138,13 +140,15 @@ export function TerminalDrawer({
           content={
             chatCollapsed
               ? "Show the conversation above the terminal"
-              : "Hide the conversation: the terminal takes the whole centre"
+              : terminalLive
+                ? "Hide the conversation: the terminal takes the whole centre"
+                : "The conversation stays while this terminal has nothing running"
           }
         >
           <Button
             size="sm"
             variant="ghost"
-            disabled={focus}
+            disabled={focus || !terminalLive}
             icon={chatCollapsed ? <PanelBottomClose size={14} /> : <PanelBottomOpen size={14} />}
             onClick={toggleChat}
             onPointerDown={(e) => e.stopPropagation()}

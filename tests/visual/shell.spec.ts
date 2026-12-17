@@ -2196,3 +2196,29 @@ test("U6b: the worktrees view lists every worktree and removes one only after it
     },
   ]);
 });
+
+// v0.103.0 shipped with the chat folded by default (console first) even when
+// the terminal had nothing to show: after a restart every session is stopped,
+// and the centre was an empty pane — the sessions read as not loaded.
+test("console first never leaves the centre empty", async ({ page }) => {
+  await page.route(/^(?!http:\/\/127\.0\.0\.1)/, (route) => void route.abort());
+  const conversation = page.getByRole("tab", { name: "Conversation" });
+
+  // A stopped session: its conversation and a way to resume it.
+  await page.goto("/iframe.html?id=app-v2--sessions-stopped-console-first&viewMode=story");
+  await page.locator("body[data-story-ready='1']").waitFor({ timeout: 15_000 });
+  await expect(conversation).toBeVisible();
+  await expect(page.getByTestId("toggle-chat")).toBeDisabled();
+
+  // The terminal hidden: the conversation takes the centre.
+  await page.goto("/iframe.html?id=app-v2--sessions-console-first-drawer-closed&viewMode=story");
+  await page.locator("body[data-story-ready='1']").waitFor({ timeout: 15_000 });
+  await expect(conversation).toBeVisible();
+
+  // A running terminal still takes the whole centre, the chat one click away.
+  await page.goto("/iframe.html?id=app-v2--sessions-console-first&viewMode=story");
+  await page.locator("body[data-story-ready='1']").waitFor({ timeout: 15_000 });
+  await expect(conversation).toBeHidden();
+  await page.getByTestId("toggle-chat").click();
+  await expect(conversation).toBeVisible();
+});
