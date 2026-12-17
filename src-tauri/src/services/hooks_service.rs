@@ -133,6 +133,14 @@ pub struct HooksRuntime {
     /// wrote is a forged approval (something running as the user — the
     /// agent's own shell — wrote the file) and is denied and interrupted.
     answered: Mutex<HashMap<String, String>>,
+    /// Answers `respond` took back because the request was gone once the
+    /// answer was in place, by request id: the decision, the nonce that
+    /// answer carried, and when. Gone usually means the
+    /// hook gave up; it can also mean the hook read that answer and cleaned
+    /// up inside that instant, and the files alone do not say which. The
+    /// hook's pickup report does: see `report_pickup`. Locked after
+    /// `answered`, never before it.
+    withdrawn: Mutex<HashMap<String, Withdrawn>>,
     /// Every pending request as this console FIRST read it, by request id,
     /// with the SHA-256 of the file's bytes. The request file stays on disk
     /// where anything running as the user can rewrite it, so what is shown,
@@ -140,6 +148,30 @@ pub struct HooksRuntime {
     /// hook honours an allow only for the request it actually made.
     first_seen: Mutex<HashMap<String, SeenRequest>>,
 }
+
+/// What `report_pickup` makes of the answer the hook says it read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pickup {
+    /// The answer this console wrote and delivered.
+    Ours,
+    /// The answer this console wrote and then took back, telling whoever
+    /// answered that the request was no longer pending: the hook read it in
+    /// the instant between. Not forged, and not a decision the console
+    /// stands behind either: it must not be confirmed as an allow.
+    Withdrawn,
+    /// Not what this console wrote; holds what it did write, or "nothing".
+    Forged(String),
+}
+
+struct Withdrawn {
+    decision: String,
+    nonce: String,
+    at: Instant,
+}
+
+/// How long a withdrawn answer is remembered. The hook reports a pickup
+/// right after it reads the file, within `PICKUP_BUDGET_MS` (400 ms) of it.
+const WITHDRAWN_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct SeenRequest {
@@ -252,6 +284,7 @@ impl HooksRuntime {
             watcher_started: Mutex::new(false),
             approvals_watcher_started: Mutex::new(false),
             answered: Mutex::new(HashMap::new()),
+            withdrawn: Mutex::new(HashMap::new()),
             first_seen: Mutex::new(HashMap::new()),
         })
     }
@@ -1271,11 +1304,16 @@ impl HooksRuntime {
             ));
         }
         let path = dir.join(format!("{id}.res.json"));
+        // Minted per answer; the hook sends it back with its pickup report.
+        // It tells the answer written here from another one with the same
+        // decision at the same name (see `report_pickup`).
+        let nonce = uuid::Uuid::new_v4().to_string();
         let body = json!({
             "id": id,
             "decision": decision,
             "reason": reason,
             "requestSha256": seen.sha256,
+            "nonce": nonce,
         });
         // Write to a temp file, then LINK it into place: the hook never reads
         // a partial JSON, and a second answer (keyboard vs device racing
@@ -1301,8 +1339,14 @@ impl HooksRuntime {
         }
         // The hook may have timed out between our check and the link: then
         // the request is gone and our answer must not linger as an orphan.
+        // The hook may also have read the answer and cleaned up in that same
+        // instant, and the files do not tell the two apart. The caller is
+        // told the answer was not delivered either way; what was written is
+        // remembered for a moment so that a pickup report for it is not
+        // taken for a forged approval (`report_pickup`).
         if !req_path.exists() {
             let _ = fs::remove_file(&path);
+            self.note_withdrawn(id, decision, &nonce);
             return Err(AppError::InvalidArgument(
                 "that request is no longer pending (the hook gave up)".into(),
             ));
@@ -1311,15 +1355,45 @@ impl HooksRuntime {
         Ok(())
     }
 
-    /// The hook tells us what it picked up for `id`. `None` = genuine (we
-    /// wrote exactly that); `Some(expected)` = forged — we never answered,
-    /// or answered differently (`expected` is what we wrote, or "nothing").
-    pub fn report_pickup(&self, id: &str, decision: &str) -> Option<String> {
+    /// Remember an answer `respond` took back. Called with `answered` held.
+    fn note_withdrawn(&self, id: &str, decision: &str, nonce: &str) {
+        let now = Instant::now();
+        let mut withdrawn = self.withdrawn.lock();
+        withdrawn.retain(|_, w| now.duration_since(w.at) < WITHDRAWN_TTL);
+        withdrawn.insert(
+            id.to_string(),
+            Withdrawn {
+                decision: decision.to_string(),
+                nonce: nonce.to_string(),
+                at: now,
+            },
+        );
+    }
+
+    /// The hook tells us what it picked up for `id`: the answer we wrote and
+    /// delivered, the answer we wrote and took back because the request was
+    /// gone (the hook read it in that instant), or neither, which is a
+    /// forged approval. Each answer is reported once: a second report for
+    /// the same id is forged.
+    ///
+    /// A withdrawn answer is recognised by the nonce it carried, for
+    /// `WITHDRAWN_TTL`. The decision alone is not enough: whatever removed
+    /// the request to force the withdrawal could then write an answer of
+    /// its own with the same decision, and that one is forged. A report
+    /// without the nonce (a hook older than this) is forged, as it was.
+    pub fn report_pickup(&self, id: &str, decision: &str, nonce: Option<&str>) -> Pickup {
         let mut map = self.answered.lock();
         match map.remove(id) {
-            Some(ours) if ours == decision => None,
-            Some(ours) => Some(ours),
-            None => Some("nothing".into()),
+            Some(ours) if ours == decision => Pickup::Ours,
+            Some(ours) => Pickup::Forged(ours),
+            None => match self.withdrawn.lock().remove(id) {
+                Some(w) if w.at.elapsed() >= WITHDRAWN_TTL => Pickup::Forged("nothing".into()),
+                Some(w) if w.decision == decision && nonce == Some(w.nonce.as_str()) => {
+                    Pickup::Withdrawn
+                }
+                Some(w) => Pickup::Forged(w.decision),
+                None => Pickup::Forged("nothing".into()),
+            },
         }
     }
 
@@ -2850,6 +2924,38 @@ pub fn on_forged_approval(app: &AppHandle, id: &str, seen: &str, expected: &str)
         let _ = state.terminals.write_by_key(t, b"\x1b");
     }
     let _ = app.emit("approval://forged", &payload);
+}
+
+/// The hook read an answer this console wrote and then took back (see
+/// `Pickup::Withdrawn`). Whoever answered was told the request was no longer
+/// pending, so no `approval_decision` was written for it from the console
+/// card. An allow is not confirmed to the hook, which then reports the
+/// request as deferred and that closes it in the ledger. A deny is honoured
+/// by the hook without asking: this is the line that says so.
+pub fn on_withdrawn_pickup(app: &AppHandle, id: &str, decision: &str) {
+    if decision != "deny" {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let project = state.inner.lock().project.clone();
+    // The ledger files the line under the root of the request it closes;
+    // the open project is only the fallback for a request it does not hold.
+    let Some(p) = project else {
+        tracing::warn!("no open project: a withdrawn deny for {id} has no ledger line");
+        return;
+    };
+    if let Err(e) = state.testigo.on_approval_decision(
+        p.root.to_string_lossy().as_ref(),
+        now_ms_i64(),
+        id,
+        "external",
+        Some(
+            "a deny written in the console was read by the hook while the console was taking it back (the request was closing) — the tool call was denied",
+        ),
+        None,
+    ) {
+        tracing::warn!("ledger line for a withdrawn deny failed: {e}");
+    }
 }
 
 fn now_ms_i64() -> i64 {
@@ -4596,7 +4702,11 @@ mod tests {
         // the watcher gets to ask about the file it listed.
         std::fs::remove_file(req_path(&id)).unwrap();
         std::fs::remove_file(res_path(&id)).unwrap();
-        assert_eq!(hooks.report_pickup(&id, "allow"), None, "a genuine pickup");
+        assert_eq!(
+            hooks.report_pickup(&id, "allow", None),
+            Pickup::Ours,
+            "a genuine pickup"
+        );
         assert!(!hooks.wrote_answer(&id), "the report closed the entry");
         assert_eq!(
             hooks.foreign_answer(&id),
@@ -4637,6 +4747,207 @@ mod tests {
         std::fs::create_dir(res_path(&dir)).unwrap();
         assert_eq!(hooks.foreign_answer(&dir).as_deref(), Some("?"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `respond` checks that the request is still there after it links the
+    /// answer, and takes the answer back when it is not ("the hook gave
+    /// up"). The hook can read the answer and clean up inside that instant;
+    /// its pickup report then found nothing recorded and the console took
+    /// its own answer for a forged one. Here a stand-in for the hook polls
+    /// without sleeping while requests are answered, and reports every
+    /// answer it reads: none may come back forged. An answer `respond`
+    /// reported as delivered is `Ours`; one it took back is `Withdrawn`.
+    /// The window is a few microseconds, so this needs two cores to catch a
+    /// regression; on one core it passes either way.
+    #[test]
+    fn an_answer_the_hook_read_while_it_was_being_withdrawn_is_not_forged() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _env = crate::test_support::lock_env();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("ac-withdrawn-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        std::env::set_var("XDG_CACHE_HOME", base.join("cache"));
+        let hooks = HooksRuntime::new().unwrap();
+        let approvals = hooks.session_dir().join("approvals");
+        std::fs::create_dir_all(&approvals).unwrap();
+
+        const ROUNDS: usize = 3000;
+        let ids: Vec<String> = (0..ROUNDS)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        let turn = std::sync::atomic::AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        // Stops the stand-in even when a line below panics: otherwise the
+        // scope never joins and the test hangs holding the env lock.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (delivered, results) = thread::scope(|s| {
+            // What the hook does (`await_decision`, then `confirm_pickup`):
+            // poll for the answer, read it, remove the request and then the
+            // answer, and report what it read.
+            let hook = s.spawn(|| {
+                let mut results: Vec<Pickup> = Vec::with_capacity(ROUNDS);
+                for (n, id) in ids.iter().enumerate() {
+                    while turn.load(Ordering::Acquire) < n + 1 {
+                        if failed.load(Ordering::Relaxed) {
+                            return results;
+                        }
+                        thread::yield_now();
+                    }
+                    let req = approvals.join(format!("{id}.req.json"));
+                    let res = approvals.join(format!("{id}.res.json"));
+                    let decision = loop {
+                        if failed.load(Ordering::Relaxed) {
+                            return results;
+                        }
+                        if let Some(v) = std::fs::read_to_string(&res)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                            .filter(|v| v["decision"].is_string())
+                        {
+                            break v;
+                        }
+                        std::hint::spin_loop();
+                    };
+                    let _ = std::fs::remove_file(&req);
+                    let _ = std::fs::remove_file(&res);
+                    results.push(hooks.report_pickup(
+                        id,
+                        decision["decision"].as_str().unwrap_or(""),
+                        decision["nonce"].as_str(),
+                    ));
+                    turn.store(n + 1 + ROUNDS, Ordering::Release);
+                }
+                results
+            });
+            let stop = Stop(&failed);
+            let mut delivered: Vec<bool> = Vec::with_capacity(ROUNDS);
+            for (n, id) in ids.iter().enumerate() {
+                std::fs::write(
+                    approvals.join(format!("{id}.req.json")),
+                    json!({ "id": id, "ts": n, "tool": "Bash", "input": { "command": "ls" } })
+                        .to_string(),
+                )
+                .unwrap();
+                turn.store(n + 1, Ordering::Release);
+                match hooks.respond(id, "allow", None) {
+                    Ok(()) => delivered.push(true),
+                    Err(e) => {
+                        assert!(e.to_string().contains("the hook gave up"), "{e}");
+                        delivered.push(false);
+                    }
+                }
+                // The hook has reported this one before the next begins.
+                while turn.load(Ordering::Acquire) != n + 1 + ROUNDS {
+                    thread::yield_now();
+                }
+            }
+            std::mem::forget(stop);
+            (delivered, hook.join().unwrap())
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(results.len(), ROUNDS);
+        let withdrawn = delivered.iter().filter(|d| !**d).count();
+        for (n, (ok, pickup)) in delivered.iter().zip(&results).enumerate() {
+            let want = if *ok { Pickup::Ours } else { Pickup::Withdrawn };
+            assert_eq!(
+                *pickup, want,
+                "answer {n} of {ROUNDS} ({withdrawn} were taken back as the hook read them)"
+            );
+        }
+    }
+
+    /// A withdrawn answer is remembered only as what it was: once, for the
+    /// decision that was written, and for a short while. Anything else the
+    /// hook reports for that id is forged, as before.
+    #[test]
+    fn a_withdrawn_answer_counts_once_for_its_own_decision_and_expires() {
+        let _env = crate::test_support::lock_env();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("ac-withdrawn-once-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        std::env::set_var("XDG_CACHE_HOME", base.join("cache"));
+        let hooks = HooksRuntime::new().unwrap();
+        let id = || uuid::Uuid::new_v4().to_string();
+
+        let a = id();
+        hooks.note_withdrawn(&a, "allow", "n-a");
+        assert!(
+            !hooks.wrote_answer(&a),
+            "a withdrawn answer is not an answer of ours on disk: a file at that name is foreign"
+        );
+        assert_eq!(
+            hooks.report_pickup(&a, "allow", Some("n-a")),
+            Pickup::Withdrawn
+        );
+        assert_eq!(
+            hooks.report_pickup(&a, "allow", Some("n-a")),
+            Pickup::Forged("nothing".into()),
+            "one answer, one pickup"
+        );
+
+        let b = id();
+        hooks.note_withdrawn(&b, "deny", "n-b");
+        assert_eq!(
+            hooks.report_pickup(&b, "allow", Some("n-b")),
+            Pickup::Forged("deny".into()),
+            "we wrote deny and took it back; the hook saw allow"
+        );
+        assert_eq!(
+            hooks.report_pickup(&b, "deny", Some("n-b")),
+            Pickup::Forged("nothing".into()),
+            "a mismatch closes the entry too"
+        );
+
+        // Same decision, not the answer we wrote: whatever removed the
+        // request to force the withdrawal put its own answer there.
+        for nonce in [Some("guessed"), None] {
+            let e = id();
+            hooks.note_withdrawn(&e, "allow", "n-e");
+            assert_eq!(
+                hooks.report_pickup(&e, "allow", nonce),
+                Pickup::Forged("allow".into()),
+                "an allow with nonce {nonce:?} is not the one we took back"
+            );
+        }
+
+        let old = Instant::now()
+            .checked_sub(WITHDRAWN_TTL + Duration::from_secs(1))
+            .expect("the machine has been up for more than the TTL");
+        let stale = || Withdrawn {
+            decision: "allow".into(),
+            nonce: "n-old".into(),
+            at: old,
+        };
+        let c = id();
+        hooks.withdrawn.lock().insert(c.clone(), stale());
+        assert_eq!(
+            hooks.report_pickup(&c, "allow", Some("n-old")),
+            Pickup::Forged("nothing".into()),
+            "too late to be the hook reading it as it was withdrawn"
+        );
+        let d = id();
+        hooks.withdrawn.lock().insert(d.clone(), stale());
+        hooks.note_withdrawn(&id(), "deny", "n-f");
+        assert!(
+            !hooks.withdrawn.lock().contains_key(&d),
+            "stale entries are dropped when the next one is noted"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4710,22 +5021,22 @@ mod tests {
 
         // The hook reports what it read: ours → genuine; anything else → forged.
         assert!(hooks.wrote_answer(&id));
-        assert_eq!(hooks.report_pickup(&id, "deny"), None);
+        assert_eq!(hooks.report_pickup(&id, "deny", None), Pickup::Ours);
         assert!(
             !hooks.wrote_answer(&id),
             "a genuine pickup closes the entry"
         );
         assert_eq!(
-            hooks.report_pickup(&id, "allow").as_deref(),
-            Some("nothing"),
+            hooks.report_pickup(&id, "allow", None),
+            Pickup::Forged("nothing".into()),
             "we never answered this (again)"
         );
         let other = uuid::Uuid::new_v4().to_string();
         write_req(&other);
         hooks.respond(&other, "deny", None).unwrap();
         assert_eq!(
-            hooks.report_pickup(&other, "allow").as_deref(),
-            Some("deny"),
+            hooks.report_pickup(&other, "allow", None),
+            Pickup::Forged("deny".into()),
             "we wrote deny, the hook saw allow: forged"
         );
         // U4a: a plan is never approved from here — whoever asks. It can be

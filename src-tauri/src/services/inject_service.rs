@@ -767,9 +767,14 @@ fn serve_console(stream: &mut TcpStream, app: &tauri::AppHandle, body: &str) {
     respond_json(stream, &answer.to_string());
 }
 
-/// `{"id","decision"}` from the hook → `{"ok":true,"forged":bool}`. On a
+/// `{"id","decision","nonce"}` from the hook → `{"ok":true,"forged":bool}`. On a
 /// forged answer the console records, interrupts and tells the hook to
 /// deny instead.
+///
+/// An answer the console wrote and then took back gets
+/// `{"ok":true,"withdrawn":true}`, with no `forged` member: the hook
+/// honours an allow only on `"forged": false`, so that allow is not
+/// honoured and the CLI asks in its own prompt. Nothing is interrupted.
 fn serve_approval_pickup(stream: &mut TcpStream, app: &tauri::AppHandle, body: &str) {
     let v: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -780,14 +785,24 @@ fn serve_approval_pickup(stream: &mut TcpStream, app: &tauri::AppHandle, body: &
     };
     let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
     let decision = v.get("decision").and_then(|x| x.as_str()).unwrap_or("");
-    let forged = app.state::<AppState>().hooks.report_pickup(id, decision);
-    if let Some(expected) = &forged {
-        crate::services::hooks_service::on_forged_approval(app, id, decision, expected);
-    }
-    respond_json(
-        stream,
-        &serde_json::json!({ "ok": true, "forged": forged.is_some() }).to_string(),
-    );
+    use crate::services::hooks_service::{self, Pickup};
+    let nonce = v.get("nonce").and_then(|x| x.as_str());
+    let answer = match app
+        .state::<AppState>()
+        .hooks
+        .report_pickup(id, decision, nonce)
+    {
+        Pickup::Ours => serde_json::json!({ "ok": true, "forged": false }),
+        Pickup::Withdrawn => {
+            hooks_service::on_withdrawn_pickup(app, id, decision);
+            serde_json::json!({ "ok": true, "withdrawn": true })
+        }
+        Pickup::Forged(expected) => {
+            hooks_service::on_forged_approval(app, id, decision, &expected);
+            serde_json::json!({ "ok": true, "forged": true })
+        }
+    };
+    respond_json(stream, &answer.to_string());
 }
 
 fn serve_connection(stream: &mut TcpStream, app: &tauri::AppHandle) {
