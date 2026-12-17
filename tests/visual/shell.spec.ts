@@ -1755,7 +1755,55 @@ test("explain simply: a switch per session in the composer, by keyboard, that ty
   await expect(page.getByTestId("composer-explain")).toHaveAttribute("aria-pressed", "false");
 });
 
-test("composer: the bottom row fits the centre column — Send, Queue and Interrupt stay reachable at both list widths, for each engine", async ({
+test("composer: the microphone beside Send dictates into the prompt and never sends; the box grows with the text", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  const prompt = page.getByLabel("Prompt for the agent");
+  const mic = page.getByTestId("composer-mic");
+  // Voice is off until the human turns it on, and the control says so.
+  await expect(mic).toHaveAccessibleName("Turn on voice");
+  await page.evaluate(() => {
+    const w = window as unknown as { __termInputs: string[] };
+    w.__termInputs = [];
+    window.addEventListener("ac:term-input", (e) =>
+      w.__termInputs.push((e as CustomEvent<{ data: string }>).detail.data),
+    );
+  });
+  // By keyboard: on, then a take.
+  await mic.focus();
+  await page.keyboard.press("Enter");
+  await expect(mic).toHaveAccessibleName("Dictate the prompt");
+  await prompt.fill("Fix the retry test");
+  const oneLine = (await prompt.boundingBox())!.height;
+  await page.evaluate(() =>
+    (
+      window as unknown as { __fixtures: { setFixture: (c: string, v: unknown) => void } }
+    ).__fixtures.setFixture("voice_ptt_stop", "and send it"),
+  );
+  await mic.focus();
+  await page.keyboard.press("Enter");
+  await expect(mic).toHaveAccessibleName("Stop and write what I said");
+  await expect(page.getByTestId("composer-voice")).toContainText("Listening");
+  await page.keyboard.press("Enter");
+  // The words wait in the prompt: "send it" is text here, not a command.
+  await expect(prompt).toHaveValue("Fix the retry test and send it");
+  await expect(page.getByTestId("composer-voice")).toHaveCount(0);
+  await expect(mic).toHaveAccessibleName("Dictate the prompt");
+  expect(
+    await page.evaluate(() => (window as unknown as { __termInputs: string[] }).__termInputs),
+  ).toEqual([]);
+  // One line for a short prompt; more lines make the box taller, up to a cap.
+  expect(oneLine).toBeLessThanOrEqual(40);
+  await prompt.fill("one\ntwo\nthree");
+  await expect.poll(async () => (await prompt.boundingBox())!.height).toBeGreaterThan(oneLine + 20);
+  await prompt.fill(Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\n"));
+  await expect.poll(async () => (await prompt.boundingBox())!.height).toBeLessThanOrEqual(192);
+  await prompt.fill("");
+  await expect.poll(async () => (await prompt.boundingBox())!.height).toBe(oneLine);
+});
+
+test("composer: its rows fit the centre column — Send, Queue and Interrupt stay reachable at both list widths, for each engine", async ({
   page,
 }) => {
   await openV2(page, "app-v2--sessions");
@@ -1812,8 +1860,9 @@ test("composer: the bottom row fits the centre column — Send, Queue and Interr
   for (const list of [240, 288]) {
     await dragListTo(list);
     await expect(page.getByTestId("inspector")).toBeVisible();
-    // Claude, a turn running: terminal, attach, mode, model, effort,
-    // Interrupt, Queue, Send — the fullest row.
+    // Claude, a turn running: the prompt with the microphone, Interrupt,
+    // Queue and Send beside it — the fullest line — over terminal, attach,
+    // mode, model and effort.
     await page.getByTestId("session-sess-auth").click();
     await prompt.fill("next");
     await expect(page.getByTestId("interrupt")).toBeVisible();

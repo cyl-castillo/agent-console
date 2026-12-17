@@ -2230,6 +2230,14 @@ export const defaultFixtures: FixtureMap = {
   jobs_board: jobsBoard,
   // voice, feedback, misc
   voice_status: voice,
+  voice_enable: { ...voice, enabled: true },
+  voice_disable: null,
+  voice_ptt_start: null,
+  // What the take "heard": specs set it before closing the microphone.
+  voice_ptt_stop: "",
+  voice_earcon: null,
+  voice_speak: true,
+  voice_stop_speaking: null,
   feedback_dev_enabled: false,
   feedback_context: feedbackContext,
 };

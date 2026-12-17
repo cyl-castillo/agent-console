@@ -40,6 +40,7 @@ vi.mock("../permissions/rules", () => ({
 import { ipc } from "../ipc/tauri";
 import { askAssistantAloud, runVoiceCommand } from "../voice/execute";
 import { parseYesNo, speechFor, useVoiceStore } from "./voiceStore";
+import { usePromptQueueStore } from "./promptQueueStore";
 
 const mocked = vi.mocked(ipc);
 
@@ -169,6 +170,31 @@ describe("voiceStore state machine", () => {
     expect(runVoiceCommand).not.toHaveBeenCalled();
     // The next take is the grammar's again.
     expect(useVoiceStore.getState().pttTarget).toBeNull();
+  });
+
+  it("a take from the composer's microphone lands in that session's draft: nothing is run or typed", async () => {
+    usePromptQueueStore.setState({ drafts: { "sess-a": "Fix the test" } });
+    useVoiceStore.setState({ phase: "ready", approvalStage: null });
+    mocked.voicePttStart.mockResolvedValue(undefined as never);
+    await useVoiceStore.getState().pttStart("composer", "sess-a");
+    expect(useVoiceStore.getState().pttSession).toBe("sess-a");
+    // "mandá" is a command to the grammar; here it is only words.
+    mocked.voicePttStop.mockResolvedValue(" y mandá " as never);
+    await useVoiceStore.getState().pttStop();
+
+    expect(usePromptQueueStore.getState().drafts["sess-a"]).toBe("Fix the test y mandá");
+    expect(runVoiceCommand).not.toHaveBeenCalled();
+    expect(askAssistantAloud).not.toHaveBeenCalled();
+    expect(window.dispatchEvent).not.toHaveBeenCalled();
+    expect(useVoiceStore.getState().pttTarget).toBeNull();
+    expect(useVoiceStore.getState().pttSession).toBeNull();
+  });
+
+  it("the composer's microphone does not open without a session to write for", async () => {
+    useVoiceStore.setState({ phase: "ready", approvalStage: null });
+    await useVoiceStore.getState().pttStart("composer");
+    expect(mocked.voicePttStart).not.toHaveBeenCalled();
+    expect(useVoiceStore.getState().phase).toBe("ready");
   });
 
   it("pttStop with an empty transcript routes nothing", async () => {

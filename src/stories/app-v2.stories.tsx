@@ -40,6 +40,8 @@ import { defaultDisabled, useModulesStore } from "../stores/modulesStore";
 import { useWatchStore } from "../stores/watchStore";
 import { useAssistantStore } from "../stores/assistantStore";
 import { useRoundtableStore } from "../stores/roundtableStore";
+import { useVoiceStore } from "../stores/voiceStore";
+import { usePromptQueueStore } from "../stores/promptQueueStore";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../lib/workbenchTabs";
 import { destinationForTab } from "../app/v2/destinations";
 import type { Destination } from "../app/v2/destinations";
@@ -84,6 +86,13 @@ function scenario(opts: Opts = {}): StoryObj {
           rightPanel: opts.threads ? "threads" : "detail",
         });
         useApprovalStore.setState({ queue: [] });
+        useVoiceStore.setState({
+          phase: "off",
+          speaking: false,
+          approvalStage: null,
+          pttTarget: null,
+          pttSession: null,
+        });
         usePaletteStore.getState().close();
         useToastStore.setState({ toasts: [] });
         const profile = opts.newInstall ? "core" : "full";
@@ -228,6 +237,22 @@ export const SessionsDrawerOpen = scenario({
   destination: "sessions",
   after: () => {
     if (!useShellStore.getState().drawerOpen) useShellStore.getState().toggleDrawer();
+  },
+});
+/// Dictating: the microphone beside Send is open for this session's prompt,
+/// the composer says so, and the box has grown with what is already written.
+export const SessionsDictating = scenario({
+  destination: "sessions",
+  after: () => {
+    const id = useTerminalsStore.getState().activeId;
+    if (!id) return;
+    usePromptQueueStore
+      .getState()
+      .setDraft(
+        id,
+        "Make the backoff configurable:\n- read it from retry.config.ts\n- keep 3 as the default",
+      );
+    useVoiceStore.setState({ phase: "listening", pttTarget: "composer", pttSession: id });
   },
 });
 /// The terminal as the whole stage: chat folded away.
