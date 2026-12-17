@@ -31,6 +31,9 @@ const DETAILS_MAX: usize = 1000;
 /// Model names reach the resume command (`claude --model <m>`), so the reader
 /// validates them; this cap only keeps a hostile payload out of events.jsonl.
 const MODEL_MAX: usize = 128;
+/// Largest context window believed from a hook, in tokens (today's largest
+/// is 1–2 million; the ledger never stores a number an engine made up).
+const CONTEXT_WINDOW_MAX: u64 = 100_000_000;
 const MIN_PROMPT_CHARS: usize = 12;
 const INJECT_TIMEOUT_MS: u64 = 2500;
 const APPROVAL_POLL_MS: u64 = 80;
@@ -830,6 +833,42 @@ fn approval_timeout_ms() -> u64 {
         .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_MS)
 }
 
+/// The model the engine says is running when it asks (`model`: Claude ≥
+/// 2.1.345 on tool and permission hooks, per its changelog; Codex on the
+/// hooks we hold fixtures for, PostToolUse and Stop). The
+/// hooks reference does not give its shape for these events, so both shapes
+/// the CLIs use elsewhere are read: a plain id, or the status line's
+/// `{"id": …}`. It is the engine's word and ends up in the ledger, so only
+/// what a model id is made of gets through; anything else is dropped, never
+/// trimmed into something the engine did not say.
+fn reported_model(input: &Value) -> Option<&str> {
+    let m = input.get("model")?;
+    m.as_str()
+        .or_else(|| m.get("id").and_then(|v| v.as_str()))
+        .filter(|id| is_model_id(id))
+}
+
+/// A model id as the engines and their gateways write one: `claude-opus-5`,
+/// `claude-opus-5[1m]`, `gpt-5.6-terra`, `provider/model`, a Bedrock ARN.
+fn is_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MODEL_MAX
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:/@[]".contains(&b))
+}
+
+/// The size of that model's context window, in tokens
+/// (`context_window.context_window_size`, Claude ≥ 2.1.345). A whole number
+/// in a believable range, or nothing.
+fn reported_context_window(input: &Value) -> Option<u64> {
+    input
+        .get("context_window")?
+        .get("context_window_size")?
+        .as_u64()
+        .filter(|n| (1..=CONTEXT_WINDOW_MAX).contains(n))
+}
+
 fn pretooluse_request(
     input: &Value,
     session_dir: &Path,
@@ -867,6 +906,12 @@ fn pretooluse_request(
     req.insert("timeoutMs".into(), json!(timeout_ms));
     if let Some(t) = term_id.filter(|t| !t.is_empty()) {
         req.insert("termId".into(), json!(t));
+    }
+    if let Some(m) = reported_model(input) {
+        req.insert("model".into(), json!(m));
+    }
+    if let Some(n) = reported_context_window(input) {
+        req.insert("contextWindow".into(), json!(n));
     }
     Value::Object(req)
 }
@@ -2583,6 +2628,52 @@ mod tests {
         .unwrap();
         assert!(codex["last_assistant_message"].is_null());
         assert!(codex.get("tool_name").is_none());
+    }
+
+    /// Novedades dic, ítem 4: the model that asked rides on the request, in
+    /// either shape an engine uses, and only when it reads as a model id.
+    #[test]
+    fn a_request_carries_the_model_and_window_the_engine_reported() {
+        let req_for = |input: Value| {
+            permissionrequest_request(&input, Path::new("/sess"), Some("t"), "id", 1, 10)
+        };
+        // Claude ≥ 2.1.345 (shape as the changelog names the fields).
+        let claude = req_for(json!({
+            "tool_name": "Bash", "tool_input": {"command": "git push"},
+            "model": "claude-opus-5-5[1m]",
+            "context_window": {"context_window_size": 1_000_000},
+        }));
+        assert_eq!(claude["model"], "claude-opus-5-5[1m]");
+        assert_eq!(claude["contextWindow"], 1_000_000);
+        // The status line's object shape, should the hooks use it too.
+        let object = req_for(json!({
+            "tool_name": "Bash",
+            "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
+        }));
+        assert_eq!(object["model"], "claude-opus-5-5");
+        assert!(object.get("contextWindow").is_none());
+        // Codex (real PostToolUse payload: the same common fields reach its
+        // PreToolUse mirror): a plain id, no window.
+        let codex: Value = serde_json::from_str(include_str!(
+            "../../fixtures/hooks/codex-0.163.0-posttooluse-bash-pass.json"
+        ))
+        .unwrap();
+        let mirrored = pretooluse_request(&codex, Path::new("/sess"), None, "id", 1, 10);
+        assert_eq!(mirrored["model"], "gpt-5.6-terra");
+        assert!(mirrored.get("contextWindow").is_none());
+        // Nothing reported (older CLIs), or not a model id / a whole number
+        // in range: no field, never a trimmed or made-up one.
+        for input in [
+            json!({"tool_name": "Read"}),
+            json!({"tool_name": "Read", "model": "opus\n$(x)", "context_window": {"context_window_size": 0}}),
+            json!({"tool_name": "Read", "model": "a".repeat(MODEL_MAX + 1), "context_window": {"context_window_size": 2.5}}),
+            json!({"tool_name": "Read", "model": "", "context_window": {"context_window_size": CONTEXT_WINDOW_MAX + 1}}),
+            json!({"tool_name": "Read", "model": {"providerID": "x"}, "context_window": "big"}),
+        ] {
+            let req = req_for(input);
+            assert!(req.get("model").is_none(), "{req}");
+            assert!(req.get("contextWindow").is_none(), "{req}");
+        }
     }
 
     #[test]

@@ -1935,12 +1935,38 @@ impl TestigoService {
 
     /// Record a PreToolUse approval request (the raw hook payload). Keeps an
     /// in-memory id→context map so the later decision can name the tool.
+    ///
+    /// `model` and `contextWindow` (additive) are the model the engine said
+    /// was asking and its context window in tokens, when the hook carried
+    /// them. They are the engine's claim, not something the console measured,
+    /// and they arrive through a request file, so they are checked again
+    /// here: absent unless a model id and a whole number in range.
     pub fn on_approval_request(&self, project_root: &str, v: &Value) -> AppResult<ProofEvent> {
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
         let tool = v.get("tool").and_then(|x| x.as_str()).map(String::from);
         let term_id = v.get("termId").and_then(|x| x.as_str()).map(String::from);
         let ts = v.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
         let input = bounded_input(v.get("input").cloned().unwrap_or(Value::Null));
+        let model = v
+            .get("model")
+            .and_then(|x| x.as_str())
+            .filter(|m| is_model_id(m));
+        let context_window = v
+            .get("contextWindow")
+            .and_then(|x| x.as_u64())
+            .filter(|n| (1..=CONTEXT_WINDOW_MAX).contains(n));
+        let mut payload = json!({
+            "approvalId": id,
+            "tool": tool,
+            "input": input,
+            "cwd": v.get("cwd").and_then(|x| x.as_str()),
+        });
+        if let Some(m) = model {
+            payload["model"] = json!(m);
+        }
+        if let Some(n) = context_window {
+            payload["contextWindow"] = json!(n);
+        }
 
         let mut inner = self.inner.lock();
         inner.approvals.insert(
@@ -1969,12 +1995,7 @@ impl TestigoService {
             term_id,
             None,
             "agent",
-            json!({
-                "approvalId": id,
-                "tool": tool,
-                "input": input,
-                "cwd": v.get("cwd").and_then(|x| x.as_str()),
-            }),
+            payload,
         )
     }
 
@@ -2549,6 +2570,21 @@ pub fn is_plan_tool(tool: &str) -> bool {
 /// from a newer CLI passes; anything else never reaches the ledger.
 pub fn is_mode_word(mode: &str) -> bool {
     !mode.is_empty() && mode.len() <= 32 && mode.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Largest context window believed from an engine, in tokens.
+const CONTEXT_WINDOW_MAX: u64 = 100_000_000;
+
+/// A model id as the engines and their gateways write one (`claude-opus-5`,
+/// `claude-opus-5[1m]`, `gpt-5.6-terra`, `provider/model`, a Bedrock ARN):
+/// at most 128 bytes of ASCII letters, digits and `-._:/@[]`. Anything else
+/// never reaches the ledger.
+pub fn is_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:/@[]".contains(&b))
 }
 
 /// Bound a tool input to MAX_INPUT_BYTES of serialized JSON, replacing it with
@@ -3982,6 +4018,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Novedades dic, ítem 4: the model the engine said was asking (and its
+    /// context window) rides on the approval request, and only when it reads
+    /// as one — the request file is not trusted.
+    #[test]
+    fn approval_request_carries_the_model_the_engine_reported() {
+        let _env = crate::test_support::lock_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "ac-testigo-model-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", &base);
+
+        let svc = TestigoService::new();
+        let root = "/proj/model";
+        let with_model = svc
+            .on_approval_request(
+                root,
+                &serde_json::json!({
+                    "id": "ap-m", "ts": 3, "tool": "Bash", "input": {}, "termId": "t1",
+                    "model": "claude-opus-5-5[1m]", "contextWindow": 1_000_000
+                }),
+            )
+            .unwrap();
+        assert_eq!(with_model.payload["model"], "claude-opus-5-5[1m]");
+        assert_eq!(with_model.payload["contextWindow"], 1_000_000);
+        let hostile = svc
+            .on_approval_request(
+                root,
+                &serde_json::json!({
+                    "id": "ap-h", "ts": 4, "tool": "Bash", "input": {}, "termId": "t1",
+                    "model": "opus; rm -rf /", "contextWindow": 2.5
+                }),
+            )
+            .unwrap();
+        assert!(hostile.payload.get("model").is_none());
+        assert!(hostile.payload.get("contextWindow").is_none());
+        assert_eq!(hostile.payload["tool"], "Bash");
+        let huge = svc
+            .on_approval_request(
+                root,
+                &serde_json::json!({
+                    "id": "ap-x", "ts": 5, "tool": "Bash", "input": {},
+                    "model": "m".repeat(129), "contextWindow": CONTEXT_WINDOW_MAX + 1
+                }),
+            )
+            .unwrap();
+        assert!(huge.payload.get("model").is_none());
+        assert!(huge.payload.get("contextWindow").is_none());
+        assert!(svc.verify(root).unwrap().ok);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// One test fn on purpose (mutates process-global XDG_DATA_HOME): exercises
     /// the full chain — prompt opens a turn, approvals attach to it, turn_end
     /// closes it, case_link rebinds, list filters, verify detects tampering
@@ -4022,6 +4117,9 @@ mod tests {
         });
         let r = svc.on_approval_request(root, &req).unwrap();
         assert_eq!(r.turn_id.as_deref(), Some(turn.as_str()));
+        // Nothing reported: no model on the line, never a guessed one.
+        assert!(r.payload.get("model").is_none());
+        assert!(r.payload.get("contextWindow").is_none());
         let d = svc
             .on_approval_decision(root, 4, "ap1", "allow", Some("looks safe"), None)
             .unwrap();

@@ -581,6 +581,21 @@ ProofEvent {
   el plan como mensaje, sin llamada a herramienta ni hook (fixture real del `Stop` de Codex,
   que no trae el plan). Export AAT: `decision` / `pre_execution`, `success` si `approved`,
   `denied` si no. Sin bump de formato.
+- **Modelo por pedido de aprobación (`approval_request.model`, aditivo)** 2026-12-17: el
+  `approval_request` suma `payload.model` (el modelo que el engine dijo que estaba pidiendo) y
+  `payload.contextWindow` (tamaño de su ventana de contexto, en tokens) cuando el hook los
+  trae. La decisión no los repite: se une por `approvalId`. Es lo que el engine afirma, no
+  algo que la consola midió; llega por el archivo de pedido, así que se valida en el sidecar,
+  en los hooks Node de respaldo y otra vez antes del ledger: un id de modelo de hasta 128
+  bytes ASCII (letras, dígitos y `-._:/@[]`) y un entero entre 1 y 100.000.000; cualquier
+  otra cosa deja el campo ausente, nunca recortado. Claude ≥ 2.1.345 manda `model` y
+  `context_window.context_window_size` en sus hooks de herramienta y permiso (changelog; la
+  referencia de hooks no documenta la forma, así que se aceptan el id plano y `{"id": …}`;
+  **falta un fixture real**). Codex manda `model` plano en `PostToolUse` y `Stop` (fixtures
+  0.163.0; su `PreToolUse` no tiene fixture) y no manda ventana. OpenCode no pasa por este puente de aprobaciones: sin campo. No sale
+  de la máquina por el canal de dispositivos emparejados (ese arma su pedido campo por
+  campo). Export AAT: sin cambio de mapeo; viajan dentro de `action_detail`. Sin bump de
+  formato.
 - **V2-E — Process context (spec v0.2, additive)** ✅ HECHO 2026-09-15 (working tree, sin
   commitear): `on_prompt` graba en el evento `prompt` los digests de los archivos de
   instrucciones presentes en el cwd al momento del prompt (`payload.context`, spec §1.7);

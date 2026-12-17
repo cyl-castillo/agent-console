@@ -60,6 +60,13 @@ process.stdin.on("end", () => {
   // session is blocked waiting on this approval.
   const termId = process.env.AGENT_CONSOLE_TERM_ID;
   if (typeof termId === "string" && termId.length > 0) req.termId = termId;
+  // The model the engine says is asking, and its context window (Claude >=
+  // 2.1.345, Codex): the engine's word, so only what a model id is made of
+  // and a whole number in range get through.
+  const model = typeof input.model === "string" ? input.model : input.model && input.model.id;
+  if (typeof model === "string" && /^[A-Za-z0-9._:\/@[\]-]{1,128}$/.test(model)) req.model = model;
+  const win = input.context_window && input.context_window.context_window_size;
+  if (Number.isInteger(win) && win >= 1 && win <= 100000000) req.contextWindow = win;
   if (typeof input.permission_mode === "string") req.permissionMode = input.permission_mode;
   if (Array.isArray(input.permission_suggestions) && input.permission_suggestions.length <= 16) {
     req.permissionSuggestions = input.permission_suggestions;
