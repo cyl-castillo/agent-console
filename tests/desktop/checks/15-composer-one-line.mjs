@@ -25,13 +25,22 @@ const BOX = `
   };
 `;
 
-/// Expects the seeded project open (any session selected, nothing running).
+/// Expects the seeded project open, any session selected, live or stopped.
 /// Selects a stopped session and writes in its composer; sends nothing, starts
 /// nothing, never presses the microphone (voice would download its model and
 /// open a real microphone). Leaves the prompt empty.
 export async function run(driver, ctx) {
   const { seed } = ctx;
   const { list, main } = await gotoSessions(driver);
+  // With a live session in the list (the ones before this leave one) the
+  // Stopped group is folded: open it, as a person looking for the session would.
+  const stopped = await list.byRole("button", /^Stopped/i);
+  if ((await stopped.attr("aria-expanded")) !== "true") {
+    await stopped.click();
+    await driver.waitFor(async () => (await stopped.attr("aria-expanded")) === "true", {
+      what: "the Stopped group to unfold",
+    });
+  }
   await selectStopped(driver, list, seed.finished.name);
   await assertConversationShown(driver, main, seed.finished.name, { latest: [MARK.answerTwo] });
   const before = (await agentProcesses(ctx.root)).length;
