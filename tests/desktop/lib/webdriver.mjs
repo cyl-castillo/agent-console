@@ -1,0 +1,300 @@
+// Minimal W3C WebDriver client for the desktop suite. No dependencies: fetch
+// against tauri-driver, which proxies to WebKitWebDriver. Elements are found
+// by role and accessible name wherever the app exposes them, so a check reads
+// like what a person (or a screen reader) would look for.
+
+import { writeFile } from "node:fs/promises";
+
+const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
+
+/// WebDriver key codes for `press()` chords and `type()`.
+export const Key = {
+  Control: "",
+  Shift: "",
+  Alt: "",
+  Enter: "",
+  Escape: "",
+  Tab: "",
+  ArrowDown: "",
+  ArrowUp: "",
+  Backspace: "",
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/// Runs in the page. Returns the visible elements with `role` whose
+/// accessible name matches `name` (a string is compared whole, after
+/// whitespace is collapsed; `{ re, flags }` is a regular expression; null
+/// matches any name), under `root` or the document.
+///
+/// The name is a practical subset of the accname algorithm: aria-labelledby,
+/// aria-label, a field's <label> or placeholder, the element's own text, then
+/// title. Enough for this app; not a general implementation.
+function queryByRole(role, name, root) {
+  const IMPLICIT = {
+    button: "button,summary,input[type=button],input[type=submit]",
+    link: "a[href]",
+    navigation: "nav",
+    main: "main",
+    heading: "h1,h2,h3,h4,h5,h6",
+    textbox: "input:not([type]),input[type=text],input[type=search],textarea",
+    dialog: "dialog",
+    list: "ul,ol",
+    listitem: "li",
+    region: "section[aria-label],section[aria-labelledby]",
+  };
+  const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
+  const accName = (el) => {
+    const by = el.getAttribute("aria-labelledby");
+    if (by) {
+      const text = by
+        .split(/\s+/)
+        .map((id) => document.getElementById(id))
+        .filter(Boolean)
+        .map((n) => n.textContent)
+        .join(" ");
+      if (clean(text)) return clean(text);
+    }
+    const label = el.getAttribute("aria-label");
+    if (clean(label)) return clean(label);
+    if (el.matches("input,textarea,select")) {
+      if (el.labels && el.labels.length) return clean(el.labels[0].textContent);
+      return clean(el.getAttribute("placeholder")) || clean(el.getAttribute("title"));
+    }
+    return clean(el.textContent) || clean(el.getAttribute("title"));
+  };
+  const visible = (el) => {
+    if (el.closest("[aria-hidden=true],[inert]")) return false;
+    if (el.getClientRects().length === 0) return false;
+    return getComputedStyle(el).visibility !== "hidden";
+  };
+  const matcher =
+    name === null || name === undefined
+      ? () => true
+      : typeof name === "string"
+        ? (n) => n === clean(name)
+        : (n) => new RegExp(name.re, name.flags || "").test(n);
+  const scope = root || document;
+  const selector = [`[role="${role}"]`, IMPLICIT[role]].filter(Boolean).join(",");
+  return Array.from(scope.querySelectorAll(selector)).filter((el) => {
+    const explicit = el.getAttribute("role");
+    if (explicit && explicit !== role) return false;
+    return visible(el) && matcher(accName(el));
+  });
+}
+
+const QUERY_BY_ROLE = `return (${queryByRole.toString()}).apply(null, arguments)`;
+
+const describeName = (name) =>
+  name === null || name === undefined
+    ? ""
+    : typeof name === "string"
+      ? ` "${name}"`
+      : ` /${name.re}/${name.flags ?? ""}`;
+
+/// A RegExp cannot cross the WebDriver wire; send its source.
+const wireName = (name) =>
+  name instanceof RegExp ? { re: name.source, flags: name.flags } : (name ?? null);
+
+export class WebDriverError extends Error {}
+
+class Element {
+  constructor(driver, id, label) {
+    this.driver = driver;
+    this.id = id;
+    this.label = label;
+  }
+  toJSON() {
+    return { [ELEMENT_KEY]: this.id };
+  }
+  path(rest) {
+    return `/element/${this.id}${rest}`;
+  }
+  click() {
+    return this.driver.call("POST", this.path("/click"), {});
+  }
+  text() {
+    return this.driver.call("GET", this.path("/text"));
+  }
+  attr(name) {
+    return this.driver.call("GET", this.path(`/attribute/${encodeURIComponent(name)}`));
+  }
+  displayed() {
+    return this.driver.call("GET", this.path("/displayed"));
+  }
+  /// Types into the element with real key events (React's onChange fires).
+  type(text) {
+    return this.driver.call("POST", this.path("/value"), { text });
+  }
+  focus() {
+    return this.driver.exec("arguments[0].focus()", this);
+  }
+  byRole(role, name, opts = {}) {
+    return this.driver.byRole(role, name, { ...opts, within: this });
+  }
+  queryRole(role, name) {
+    return this.driver.queryRole(role, name, this);
+  }
+}
+
+export class Driver {
+  constructor(base, sessionId) {
+    this.base = base;
+    this.sessionId = sessionId;
+  }
+
+  /// Waits for the driver to answer, then opens a session on `application`.
+  static async start({ base, application, readyTimeoutMs = 15000 }) {
+    const deadline = Date.now() + readyTimeoutMs;
+    for (;;) {
+      try {
+        await fetch(`${base}/status`);
+        break;
+      } catch (err) {
+        if (Date.now() > deadline) {
+          throw new WebDriverError(`tauri-driver did not answer at ${base}: ${err.message}`);
+        }
+        await sleep(150);
+      }
+    }
+    const res = await fetch(`${base}/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        capabilities: {
+          alwaysMatch: { browserName: "wry", "tauri:options": { application } },
+        },
+      }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      throw new WebDriverError(`could not open a session: ${JSON.stringify(body.value ?? body)}`);
+    }
+    return new Driver(base, body.value.sessionId);
+  }
+
+  async call(method, path, body) {
+    const res = await fetch(`${this.base}/session/${this.sessionId}${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const v = json.value ?? {};
+      throw new WebDriverError(`${method} ${path}: ${v.error ?? res.status} ${v.message ?? ""}`);
+    }
+    return json.value;
+  }
+
+  wrap(value, label) {
+    if (Array.isArray(value)) return value.map((v) => this.wrap(v, label));
+    if (value && typeof value === "object" && ELEMENT_KEY in value) {
+      return new Element(this, value[ELEMENT_KEY], label);
+    }
+    return value;
+  }
+
+  /// Runs `script` in the page (a function body; `arguments` holds `args`).
+  async exec(script, ...args) {
+    return this.wrap(await this.call("POST", "/execute/sync", { script, args }));
+  }
+
+  title() {
+    return this.call("GET", "/title");
+  }
+
+  url() {
+    return this.call("GET", "/url");
+  }
+
+  /// Polls `fn` until it returns something truthy and returns that; throws
+  /// with `what` in the message when `timeoutMs` passes first.
+  async waitFor(fn, { timeoutMs = 8000, what = "condition", intervalMs = 120 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let lastError = null;
+    for (;;) {
+      try {
+        const value = await fn();
+        if (value) return value;
+        lastError = null;
+      } catch (err) {
+        lastError = err;
+      }
+      if (Date.now() > deadline) {
+        const detail = lastError ? ` (last error: ${lastError.message})` : "";
+        throw new WebDriverError(`timed out after ${timeoutMs} ms waiting for ${what}${detail}`);
+      }
+      await sleep(intervalMs);
+    }
+  }
+
+  /// Visible elements with this role and accessible name, right now.
+  async queryRole(role, name, within) {
+    const found = await this.exec(QUERY_BY_ROLE, role, wireName(name), within ?? null);
+    return found.map((el) => {
+      el.label = `${role}${describeName(wireName(name))}`;
+      return el;
+    });
+  }
+
+  /// The first visible element with this role and name; waits for it.
+  async byRole(role, name, { within, timeoutMs = 8000 } = {}) {
+    const what = `${role}${describeName(wireName(name))}`;
+    const found = await this.waitFor(
+      async () => {
+        const all = await this.queryRole(role, name, within);
+        return all.length > 0 ? all : null;
+      },
+      { timeoutMs, what },
+    );
+    return found[0];
+  }
+
+  /// Waits until no visible element has this role and name.
+  async gone(role, name, { within, timeoutMs = 8000 } = {}) {
+    const what = `${role}${describeName(wireName(name))} to go away`;
+    await this.waitFor(async () => (await this.queryRole(role, name, within)).length === 0, {
+      timeoutMs,
+      what,
+    });
+  }
+
+  /// CSS lookup, for the few places the app exposes no role or name.
+  async css(selector, { timeoutMs = 8000 } = {}) {
+    const value = await this.waitFor(
+      () => this.call("POST", "/element", { using: "css selector", value: selector }),
+      { timeoutMs, what: `element ${selector}` },
+    );
+    return this.wrap(value, selector);
+  }
+
+  async cssAll(selector) {
+    const value = await this.call("POST", "/elements", { using: "css selector", value: selector });
+    return this.wrap(value, selector);
+  }
+
+  /// Presses a chord: every key goes down in order and comes up in reverse,
+  /// e.g. `press(Key.Control, "p")`. Sent to whatever has focus.
+  async press(...keys) {
+    const actions = [
+      ...keys.map((value) => ({ type: "keyDown", value })),
+      ...[...keys].reverse().map((value) => ({ type: "keyUp", value })),
+    ];
+    await this.call("POST", "/actions", {
+      actions: [{ type: "key", id: "keyboard", actions }],
+    });
+    await this.call("DELETE", "/actions");
+  }
+
+  async screenshot(path) {
+    const png = await this.call("GET", "/screenshot");
+    await writeFile(path, Buffer.from(png, "base64"));
+    return path;
+  }
+
+  /// Ends the session; tauri-driver closes the application with it.
+  async close() {
+    await this.call("DELETE", "");
+  }
+}

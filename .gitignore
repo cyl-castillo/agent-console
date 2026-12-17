@@ -60,5 +60,8 @@ tests/visual/out/
 tests/visual/*-snapshots/
 screenshots/
 
+# Desktop suite: reports and screenshots of the last run
+tests/desktop/out/
+
 # Generated in CI by the Windows code-signing step (release.yml)
 src-tauri/azure-signing.conf.json
