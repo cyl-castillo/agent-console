@@ -12,7 +12,13 @@ Object.defineProperty(globalThis, "localStorage", {
   },
 });
 
-import { COLUMN_DEFAULTS, COLUMN_LIMITS, loadShellState, useShellStore } from "./shellStore";
+import {
+  chatFolded,
+  COLUMN_DEFAULTS,
+  COLUMN_LIMITS,
+  loadShellState,
+  useShellStore,
+} from "./shellStore";
 
 describe("shellStore column widths", () => {
   beforeEach(() => {
@@ -40,6 +46,30 @@ describe("shellStore column widths", () => {
     useShellStore.getState().setWidth("inspector", 500);
     useShellStore.getState().setWidth("inspector", null);
     expect(useShellStore.getState().inspectorWidth).toBe(COLUMN_DEFAULTS.inspector);
+  });
+});
+
+describe("chatFolded", () => {
+  const base = { chatCollapsed: true, focus: false, drawerOpen: true };
+
+  it("folds the chat when a running terminal takes the stage", () => {
+    expect(chatFolded(base, true)).toBe(true);
+  });
+
+  it("keeps the chat when the active session is stopped or none is selected", () => {
+    expect(chatFolded(base, false)).toBe(false);
+  });
+
+  it("keeps the chat when the terminal drawer is hidden", () => {
+    expect(chatFolded({ ...base, drawerOpen: false }, true)).toBe(false);
+  });
+
+  it("never folds a chat the person asked to see", () => {
+    expect(chatFolded({ ...base, chatCollapsed: false }, true)).toBe(false);
+  });
+
+  it("focus mode is the terminal alone", () => {
+    expect(chatFolded({ ...base, chatCollapsed: false, focus: true }, false)).toBe(true);
   });
 });
 

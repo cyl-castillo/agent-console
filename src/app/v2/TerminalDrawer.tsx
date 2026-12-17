@@ -2,7 +2,7 @@ import { useRef, useState, type PointerEvent as ReactPointerEvent, type RefObjec
 import { Maximize2, Minimize2, PanelBottomClose, PanelBottomOpen } from "lucide-react";
 import { Terminal } from "../../components/Terminal";
 import { cn } from "@/lib/cn";
-import { DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
+import { chatFolded, DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
 import { useUIStore } from "../../stores/uiStore";
 import { sessionWaiting } from "../../lib/attention";
@@ -39,7 +39,9 @@ export function TerminalDrawer({
   const pct = useShellStore((s) => s.drawerPct);
   const focus = useShellStore((s) => s.focus);
   const toggleFocus = useShellStore((s) => s.toggleFocus);
-  const chatCollapsed = useShellStore((s) => s.chatCollapsed || s.focus);
+  // Folded only while there is a running terminal to put on the stage.
+  const terminalLive = activeTerminal?.status === "live";
+  const chatCollapsed = useShellStore((s) => chatFolded(s, terminalLive));
   const toggleChat = useShellStore((s) => s.toggleChat);
   // The conversation carries its own Resume, but only its tab shows it: on
   // Changes or Preview, or with the chat folded away, this drawer's is the one.
@@ -55,7 +57,7 @@ export function TerminalDrawer({
   const sectionRef = useRef<HTMLElement>(null);
 
   const startDrag = (e: ReactPointerEvent<HTMLElement>) => {
-    if (chatCollapsed) return;
+    if (chatCollapsed || !terminalLive) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
@@ -87,6 +89,9 @@ export function TerminalDrawer({
     trustNeeded: trustNeedsDecision(trustStatus),
   });
   const full = chatCollapsed;
+  // A stopped session (or none) has no terminal to show: the drawer is its
+  // strip and the "exited" line, and the conversation keeps the rest.
+  const sized = open && !full && terminalLive;
   return (
     <section
       ref={sectionRef}
@@ -98,30 +103,30 @@ export function TerminalDrawer({
         "flex shrink-0 flex-col overflow-hidden border-t border-border bg-background",
         !open && "h-0 border-t-0",
         open && full && "min-h-0 flex-1",
-        open && !full && "min-h-40",
+        sized && "min-h-40",
       )}
-      style={open && !full ? { height: `${pct}%` } : undefined}
+      style={sized ? { height: `${pct}%` } : undefined}
     >
       <div
         className={cn(
           "flex h-7 shrink-0 select-none items-center gap-2 border-b border-border bg-surface-1 px-2 font-sans text-caption text-muted-foreground",
-          !full && "cursor-row-resize",
+          sized && "cursor-row-resize",
           dragging && "bg-[var(--hover)]",
         )}
         data-testid="drawer-strip"
         onPointerDown={startDrag}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
-        onDoubleClick={() => !full && setDrawerPct(null)}
-        title={full ? undefined : "Drag to resize · double-click to reset"}
+        onDoubleClick={() => sized && setDrawerPct(null)}
+        title={sized ? "Drag to resize · double-click to reset" : undefined}
       >
         {/* The grip is the separator; the buttons are its neighbours, not
             its children (a separator may not contain focusable content). */}
         <div
           className="flex min-w-0 flex-1 items-center gap-2 self-stretch"
-          role={full ? undefined : "separator"}
-          aria-orientation={full ? undefined : "horizontal"}
-          aria-label={full ? undefined : "Resize the terminal"}
+          role={sized ? "separator" : undefined}
+          aria-orientation={sized ? "horizontal" : undefined}
+          aria-label={sized ? "Resize the terminal" : undefined}
         >
           <span className="font-medium text-foreground">Terminal</span>
           {activeTerminal && <span className="truncate">{activeTerminal.name}</span>}
@@ -138,13 +143,15 @@ export function TerminalDrawer({
           content={
             chatCollapsed
               ? "Show the conversation above the terminal"
-              : "Hide the conversation: the terminal takes the whole centre"
+              : terminalLive
+                ? "Hide the conversation: the terminal takes the whole centre"
+                : "The conversation stays while this terminal has nothing running"
           }
         >
           <Button
             size="sm"
             variant="ghost"
-            disabled={focus}
+            disabled={focus || !terminalLive}
             icon={chatCollapsed ? <PanelBottomClose size={14} /> : <PanelBottomOpen size={14} />}
             onClick={toggleChat}
             onPointerDown={(e) => e.stopPropagation()}
