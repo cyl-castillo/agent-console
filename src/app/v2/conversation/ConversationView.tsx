@@ -775,7 +775,8 @@ export function ConversationView() {
             ))}
           </ul>
         )}
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Boxless controls carry their own padding: no gap between them. */}
+        <div className="-mx-1 flex flex-wrap items-center">
           <Tooltip
             content={drawerOpen ? "Hide the terminal (Ctrl+`)" : "Show the terminal (Ctrl+`)"}
           >

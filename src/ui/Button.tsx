@@ -16,7 +16,10 @@ export const buttonVariants = cva(
         primary: "bg-primary text-background hover:brightness-110 active:brightness-95",
         secondary:
           "bg-surface-2 text-foreground border border-border hover:bg-[var(--hover)] hover:border-[var(--hover-border)]",
-        ghost: "text-muted-foreground hover:text-foreground hover:bg-[var(--hover)]",
+        // Really a ghost: no box until hovered. The bare <button> rule of
+        // the legacy stylesheet would otherwise paint a border and a fill.
+        ghost:
+          "border border-transparent bg-transparent text-muted-foreground hover:text-foreground hover:bg-[var(--hover)]",
         danger: "bg-destructive text-background hover:brightness-110 active:brightness-95",
       },
       size: {
