@@ -667,8 +667,9 @@ export function ConversationView() {
         {/* The prompt and its actions share a line: the box starts one line
             tall and grows with the text, so a short prompt leaves the room to
             the thread. Send is always at the box's bottom right, the
-            microphone and Interrupt beside it. */}
-        <div className="flex items-end gap-2">
+            microphone and Interrupt beside it. In a column too narrow for
+            both, the actions drop under the box instead of squeezing it. */}
+        <div className="flex flex-wrap items-end justify-end gap-2">
           <Textarea
             ref={draftRef}
             aria-label="Prompt for the agent"
@@ -693,7 +694,7 @@ export function ConversationView() {
             onSelect={(e) => suggest.onCaret(e.currentTarget.selectionStart)}
             onPaste={pasteImage}
             rows={1}
-            className="max-h-48 min-h-8 flex-1 resize-none"
+            className="max-h-48 min-h-8 min-w-56 flex-1 resize-none placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap"
             onKeyDown={(e) => {
               if (suggest.onKeyDown(e)) return;
               if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
