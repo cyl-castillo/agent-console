@@ -34,7 +34,8 @@ export async function run(driver, ctx) {
   const { list, main } = await gotoSessions(driver);
   // With a live session in the list (the ones before this leave one) the
   // Stopped group is folded: open it, as a person looking for the session would.
-  const stopped = await list.byRole("button", /^Stopped/i);
+  // By test id: the header's name starts with its glyph and ends with a count.
+  const stopped = await driver.css('[data-testid="sessions-stopped-toggle"]');
   if ((await stopped.attr("aria-expanded")) !== "true") {
     await stopped.click();
     await driver.waitFor(async () => (await stopped.attr("aria-expanded")) === "true", {
