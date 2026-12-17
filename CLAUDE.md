@@ -95,7 +95,25 @@ A change to one side without the others is a bug even when everything compiles.
 - Stage files by name. Never `git add -A` or `git add .`: the root holds
   untracked personal notes (`*-2026-*.md`, `reports/`, `research_notes/`).
 - One change per PR; a second bug found on the way is a second PR.
-- Never merge, tag or release on your own. Open the PR and report.
+- Never tag or release on your own. Never merge on your own either: open the
+  PR and report. The one exception is the low-risk auto-merge below.
+- **Low-risk auto-merge** (policy set by the owner on 2026-12-17). A scheduled
+  maintenance agent may merge a PR it opened itself when every line holds:
+  - the diff touches only documentation (`*.md`, `docs/` prose), tests, or
+    internal code with no change in behaviour a user, an agent or an
+    integrator can observe;
+  - it touches none of: `src/app/`, `src/ui/`, `src/styles/`, `tokens/`,
+    anything about secrets, trust, permits, approvals, listeners, pairing or
+    the ledger (`vault_service`, `trust_service`, `path_guard`, `redact`,
+    `TestigoService`, `aat_export`, `TESTIGO.md`), a `#[tauri::command]`, an
+    action id, a dependency or lockfile, `.github/`, `scripts/`, `.claude/`,
+    or this file and `AGENTS.md`;
+  - every CI check on the PR's head commit is green, and no review comment
+    is open;
+  - the PR body says "Auto-merge: low risk" and why each line above holds.
+  When in doubt it is not low risk: leave the PR for the owner. A merge made
+  this way is reported the same day. At most three agent PRs are open at a
+  time.
 - Pin a third-party GitHub Action you add or move by commit SHA
   (`uses: owner/repo@<sha> # vN`). Today only the winget releaser is; the
   actions still on a tag in `ci.yml` and `release.yml` predate this rule.
