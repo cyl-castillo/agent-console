@@ -162,6 +162,12 @@ const COLLECT_ERRORS = `
   return window.__desktopSuiteErrors.splice(0);
 `;
 
+/// One verdict for the exit code and the saved report: a run with a suite
+/// error, a failed check or no checks at all did not succeed.
+function succeeded(report) {
+  return !report.fatal && report.failed === 0 && report.checks.length > 0;
+}
+
 function markdown(report) {
   const esc = (s) =>
     String(s ?? "")
@@ -170,7 +176,7 @@ function markdown(report) {
   const lines = [
     "# Desktop suite report",
     "",
-    `- Result: **${report.failed === 0 ? "passed" : "FAILED"}** (${report.passed} passed, ${report.failed} failed)`,
+    `- Result: **${succeeded(report) ? "passed" : "FAILED"}** (${report.passed} passed, ${report.failed} failed)`,
     `- Application: version ${report.app.version ?? "unknown"}, commit ${report.app.commit ?? "unknown"}`,
     `- Checkout: ${report.commit ?? "unknown"}`,
     `- Binary: \`${report.application}\``,
@@ -296,8 +302,7 @@ async function main() {
   console.log(
     `${report.passed} passed, ${report.failed} failed in ${(report.durationMs / 1000).toFixed(1)} s — ${join(outDir, "report.md")}`,
   );
-  // A run with no checks, a failed check or a suite error is a failure.
-  return report.fatal || report.failed > 0 || report.checks.length === 0 ? 1 : 0;
+  return succeeded(report) ? 0 : 1;
 }
 
 const watchdog = setTimeout(() => {
