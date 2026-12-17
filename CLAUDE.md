@@ -114,6 +114,30 @@ A change to one side without the others is a bug even when everything compiles.
   When in doubt it is not low risk: leave the PR for the owner. A merge made
   this way is reported the same day. At most three agent PRs are open at a
   time.
+- **Interface auto-merge with a green desktop run** (policy set by the owner
+  on 2026-12-17). A scheduled maintenance agent may also merge a PR it opened
+  itself that changes the interface (`src/app/`, `src/ui/`, `src/styles/`,
+  `tokens/`, stores and lib code behind them) when every line holds:
+  - `tests/desktop/` is on main and the PR adds or updates a desktop check
+    that exercises what the PR changes;
+  - the desktop agent ran the whole desktop suite on the PR's head commit on
+    a real build and every check passed, and its comment on the PR names
+    that exact commit; a later push needs a new run;
+  - every CI check on the head commit is green, including `visual`, and no
+    review comment is open;
+  - it touches none of the excluded areas of the low-risk rule other than
+    the interface paths above: nothing about secrets, trust, permits,
+    approvals, listeners, pairing or the ledger, no `#[tauri::command]`, no
+    action id, no dependency or lockfile, no `.github/`, `scripts/`,
+    `.claude/`, nor this file and `AGENTS.md`;
+  - the PR body says "Auto-merge: interface, desktop green" and lists what
+    the suite does not cover for this change (tray, notifications, native
+    dialogs, native Wayland, real agent sessions) as "needs a human GUI
+    check".
+  When in doubt, leave the PR for the owner. A merge made this way is
+  reported the same day.
+- **No release without a green desktop run**: before proposing a tag, the
+  desktop suite must have passed on the exact commit to be tagged.
 - Pin a third-party GitHub Action you add or move by commit SHA
   (`uses: owner/repo@<sha> # vN`). Today only the winget releaser is; the
   actions still on a tag in `ci.yml` and `release.yml` predate this rule.
