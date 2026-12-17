@@ -57,7 +57,7 @@ export function TerminalDrawer({
   const sectionRef = useRef<HTMLElement>(null);
 
   const startDrag = (e: ReactPointerEvent<HTMLElement>) => {
-    if (chatCollapsed) return;
+    if (chatCollapsed || !terminalLive) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
@@ -89,6 +89,9 @@ export function TerminalDrawer({
     trustNeeded: trustNeedsDecision(trustStatus),
   });
   const full = chatCollapsed;
+  // A stopped session (or none) has no terminal to show: the drawer is its
+  // strip and the "exited" line, and the conversation keeps the rest.
+  const sized = open && !full && terminalLive;
   return (
     <section
       ref={sectionRef}
@@ -100,30 +103,30 @@ export function TerminalDrawer({
         "flex shrink-0 flex-col overflow-hidden border-t border-border bg-background",
         !open && "h-0 border-t-0",
         open && full && "min-h-0 flex-1",
-        open && !full && "min-h-40",
+        sized && "min-h-40",
       )}
-      style={open && !full ? { height: `${pct}%` } : undefined}
+      style={sized ? { height: `${pct}%` } : undefined}
     >
       <div
         className={cn(
           "flex h-7 shrink-0 select-none items-center gap-2 border-b border-border bg-surface-1 px-2 font-sans text-caption text-muted-foreground",
-          !full && "cursor-row-resize",
+          sized && "cursor-row-resize",
           dragging && "bg-[var(--hover)]",
         )}
         data-testid="drawer-strip"
         onPointerDown={startDrag}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
-        onDoubleClick={() => !full && setDrawerPct(null)}
-        title={full ? undefined : "Drag to resize · double-click to reset"}
+        onDoubleClick={() => sized && setDrawerPct(null)}
+        title={sized ? "Drag to resize · double-click to reset" : undefined}
       >
         {/* The grip is the separator; the buttons are its neighbours, not
             its children (a separator may not contain focusable content). */}
         <div
           className="flex min-w-0 flex-1 items-center gap-2 self-stretch"
-          role={full ? undefined : "separator"}
-          aria-orientation={full ? undefined : "horizontal"}
-          aria-label={full ? undefined : "Resize the terminal"}
+          role={sized ? "separator" : undefined}
+          aria-orientation={sized ? "horizontal" : undefined}
+          aria-label={sized ? "Resize the terminal" : undefined}
         >
           <span className="font-medium text-foreground">Terminal</span>
           {activeTerminal && <span className="truncate">{activeTerminal.name}</span>}
