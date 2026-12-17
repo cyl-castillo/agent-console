@@ -139,6 +139,9 @@ export async function assertConversationShown(driver, main, name, { latest, earl
     );
   await readable(latest, "as it opens");
   if (earlier.length === 0) return;
+  // A conversation tall enough shows every turn at once: nothing to scroll.
+  const text = (await visibleText(driver, main)).join("\n");
+  if (earlier.every((m) => text.includes(m))) return;
   // The turns are a virtual list in a scrolling box with no role or name.
   const scrolled = await driver.exec(
     `let el = arguments[0].querySelector('[data-testid="turn"]');
