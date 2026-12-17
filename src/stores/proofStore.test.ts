@@ -25,7 +25,13 @@ vi.mock("./toastStore", () => ({
 }));
 
 import { ipc } from "../ipc/tauri";
-import { summarizeCases, buildTimeline, useProofStore, type TimelineTurn } from "./proofStore";
+import {
+  summarizeCases,
+  buildTimeline,
+  interruptedByLabel,
+  useProofStore,
+  type TimelineTurn,
+} from "./proofStore";
 import { useTerminalsStore, type TerminalSession } from "./terminalsStore";
 import type { ProofEvent } from "../types/domain";
 
@@ -283,6 +289,27 @@ describe("buildTimeline", () => {
     expect(turns[0].failed).toBe(false);
     expect(turns[0].endTs).toBe(13);
     expect(turns[0].files).toEqual([{ status: "M", path: "a.ts" }]);
+    expect(turns[0].interruptedBy).toBeUndefined();
+    expect(interruptedByLabel(turns[0].interruptedBy)).toBe("Cut short by Interrupt");
+
+    // Claude says who cut it; a value nobody defined is not shown.
+    const by = (interruptedBy: unknown) =>
+      buildTimeline([
+        ev({ seq: 1, ts: 10, kind: "prompt", turnId: "T3", payload: { prompt: "do it" } }),
+        ev({
+          seq: 2,
+          ts: 13,
+          kind: "turn_end",
+          turnId: "T3",
+          payload: { interrupted: true, interruptedBy },
+        }),
+      ])[0].interruptedBy;
+    expect(by("session")).toBe("session");
+    expect(interruptedByLabel(by("session"))).toBe("Cut short by another agent session");
+    expect(interruptedByLabel(by("user"))).toBe(
+      "Cut short from the session's own input (Esc or a stop request)",
+    );
+    expect(by("root")).toBeUndefined();
 
     // A normal close, and a StopFailure close, stay unmarked.
     const ok = buildTimeline([

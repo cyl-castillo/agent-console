@@ -104,9 +104,9 @@ pub fn run() {
             if let Err(e) = state.hooks.ensure_posttoolusefailure_autoinstalled() {
                 tracing::warn!("hooks: posttoolusefailure auto-install failed: {e}");
             }
-            // Turn-cut-short observer (Codex 0.150+ `Interrupt`, Codex only):
-            // the Codex twin of StopFailure — without it an interrupted turn
-            // never closes in the ledger.
+            // Turn-cut-short observer (`Interrupt`: Codex 0.150+, Claude
+            // 2.1.335+): without it an interrupted turn never closes in the
+            // ledger by itself.
             if let Err(e) = state.hooks.ensure_interrupt_autoinstalled() {
                 eprintln!("hooks: interrupt auto-install failed: {e}");
             }

@@ -561,10 +561,12 @@ fn stopfailure_event(input: &Value, term_id: Option<&str>, ts: u64) -> Value {
 
 // --- interrupt -------------------------------------------------------------
 
-/// Interrupt (Codex 0.150+) fires INSTEAD of Stop when the user cuts a
-/// top-level turn short, so the turn would otherwise never close — the Codex
-/// twin of StopFailure. No reason enum and no closing words ride this one: the
-/// payload only says which session, and where it ran.
+/// Interrupt (Codex 0.150+, Claude 2.1.335+) fires INSTEAD of Stop when a
+/// top-level turn is cut short, so the turn would otherwise never close. No
+/// reason enum and no closing words ride this one: the payload says which
+/// session, where it ran and — Claude only — who cut it (`by`: `user`,
+/// `session` or `system`, the values its matcher documents; any other value
+/// is dropped here and again in the app).
 fn interrupt_event(input: &Value, term_id: Option<&str>, ts: u64) -> Value {
     let mut e = Map::new();
     e.insert("type".into(), json!("turn_interrupted"));
@@ -581,6 +583,13 @@ fn interrupt_event(input: &Value, term_id: Option<&str>, ts: u64) -> Value {
         .filter(|s| !s.is_empty())
     {
         e.insert("cwd".into(), json!(cwd));
+    }
+    if let Some(by) = input
+        .get("source")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "user" | "session" | "system"))
+    {
+        e.insert("by".into(), json!(by));
     }
     Value::Object(e)
 }
@@ -2215,6 +2224,19 @@ mod tests {
         assert_eq!(e["cwd"], "/repo");
         assert!(e.get("error").is_none());
         assert!(e.get("summary").is_none());
+        assert!(e.get("by").is_none(), "Codex does not say who");
+        // Claude (2.1.335+) names who cut the turn; only its three documented
+        // values are passed on.
+        let by = |source: Value| {
+            interrupt_event(&json!({ "session_id": "s1", "source": source }), None, 1)
+                .get("by")
+                .cloned()
+        };
+        assert_eq!(by(json!("user")), Some(json!("user")));
+        assert_eq!(by(json!("session")), Some(json!("session")));
+        assert_eq!(by(json!("system")), Some(json!("system")));
+        assert_eq!(by(json!("anything else")), None);
+        assert_eq!(by(json!(7)), None);
         // Outside a bound terminal the event still closes the turn — just
         // without the binding, like every other bridge.
         let bare = interrupt_event(&json!({}), None, 1);

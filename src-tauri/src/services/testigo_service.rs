@@ -776,9 +776,9 @@ impl TestigoService {
         Self::ensure_tail(&mut inner, project_root)?;
         let turn_id = uuid::Uuid::new_v4().to_string();
         if let Some(t) = term_id {
-            // A turn still open on this terminal never got its Stop: Claude
-            // has no interrupt hook (Esc leaves the turn open), and a killed
-            // session fires nothing. Close it here, marked as cut short, so
+            // A turn still open on this terminal never got its close: Claude
+            // before 2.1.335 has no interrupt hook (Esc leaves the turn open),
+            // and a killed session fires nothing. Close it here, marked as cut short, so
             // the ledger never shows two live turns on one terminal and
             // nothing in the UI waits on a turn that will not end.
             if let Some(open) = inner.turns.remove(t) {

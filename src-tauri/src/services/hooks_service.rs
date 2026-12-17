@@ -45,13 +45,15 @@ const MIN_CLAUDE_PERMISSIONREQUEST_VERSION: (u64, u64, u64) = (2, 1, 248);
 /// Source: anthropics/claude-code CHANGELOG.md — PermissionRequest "Added"
 /// in 2.0.45; StopFailure "Added" in 2.1.78; PostModelSwitch "Added" in
 /// 2.1.251; PostToolUseFailure has no "Added" line, its earliest mention is
-/// 2.1.119 (`duration_ms` on its input), used here as the floor.
+/// 2.1.119 (`duration_ms` on its input), used here as the floor; Interrupt
+/// "Added" in 2.1.335 (Codex has had its own since 0.150, in its own file).
 /// Events absent from this table are the base set every CLI accepts.
 const CLAUDE_EVENT_FLOORS: &[(&str, (u64, u64, u64))] = &[
     ("PermissionRequest", (2, 0, 45)),
     ("StopFailure", (2, 1, 78)),
     ("PostToolUseFailure", (2, 1, 119)),
     ("PostModelSwitch", (2, 1, 251)),
+    ("Interrupt", (2, 1, 335)),
 ];
 
 /// How long we wait for `claude --version` before treating the version as
@@ -122,7 +124,7 @@ pub struct HooksRuntime {
     /// Claude-only PostToolUseFailure observer (T4b): failed tool runs —
     /// the test suite that exited non-zero — as `tool_failed` events.
     posttoolusefailure_script_path: PathBuf,
-    /// Codex-only (Interrupt, 0.150+) — never written into Claude's settings.
+    /// Interrupt: Codex 0.150+ and Claude 2.1.335+ (version-gated there).
     interrupt_script_path: PathBuf,
     watcher_started: Mutex<bool>,
     approvals_watcher_started: Mutex<bool>,
@@ -462,6 +464,16 @@ impl HooksRuntime {
                 self.binary_path.as_deref(),
             );
         }
+        // The turn cut short (Claude 2.1.335+): Stop does not run on an
+        // interrupt, so this is the only close such a turn gets.
+        if claude_event_supported("Interrupt", version) {
+            upsert_hook(
+                &mut settings,
+                "Interrupt",
+                &self.interrupt_script_path,
+                self.binary_path.as_deref(),
+            );
+        }
         // Anything of ours the CLI can't parse goes in the same pass.
         let pruned = prune_unsupported_hooks(&mut settings, version, &self.claude_gated_pairs());
         if !pruned.is_empty() {
@@ -476,8 +488,8 @@ impl HooksRuntime {
                 ("PreToolUse", &self.pretooluse_script_path),
                 ("Stop", &self.stop_script_path),
                 ("PostToolUse", &self.posttooluse_script_path),
-                // Codex-only (see `ensure_interrupt_autoinstalled`): the event
-                // is Codex's, and Claude has no turn-interrupted hook.
+                // Codex's own Interrupt (0.150+); Claude's is written above,
+                // version-gated (see `ensure_interrupt_autoinstalled`).
                 ("Interrupt", &self.interrupt_script_path),
             ])?;
         }
@@ -848,38 +860,63 @@ impl HooksRuntime {
         Ok(())
     }
 
-    /// Auto-install the Interrupt (turn-cut-short) observer, under its OWN
-    /// marker. CODEX ONLY: the event is Codex's (0.150+) — it fires INSTEAD of
-    /// Stop when the user interrupts a top-level turn — and Claude has no
-    /// equivalent, so writing it into settings.json would be an entry Claude
-    /// can't act on. The Codex twin of `ensure_stopfailure_autoinstalled`.
+    /// Auto-install the Interrupt (turn-cut-short) observer for both engines,
+    /// each under its OWN marker. The event fires INSTEAD of Stop when a
+    /// top-level turn is interrupted, so without it such a turn never closes
+    /// in the ledger by itself (the next prompt has to end it).
     ///
-    /// Two guards beyond the marker. The codex CLI must be present (same rule
-    /// as the other codex hooks: an installed hook triggers codex's one-time
-    /// trust prompt, noise for people who never use it) — and until it is, no
-    /// marker is written, so the observer lands on the launch that first finds
-    /// codex. And the Stop observer must be installed claude-side: it's the
-    /// turn-close bridge this event completes, and `uninstall()` clears it, so
-    /// a deliberate uninstall before codex existed never resurrects a lone
-    /// Interrupt hook later.
+    /// Both sides share one guard: the Stop observer must be installed
+    /// claude-side. It's the turn-close bridge this event completes, and
+    /// `uninstall()` clears it, so a deliberate uninstall never resurrects a
+    /// lone Interrupt hook later.
     ///
-    /// Observer-class (writes an event, changes no behavior). Codex ignores its
-    /// exit code and reads at most a `systemMessage` we never print. Older
-    /// Codex builds ignore the unknown event key entirely (their hooks table
-    /// deserializes with serde defaults, no `deny_unknown_fields`), so the
-    /// entry is inert there rather than a parse failure that would take the
-    /// other hooks down with it.
+    /// CODEX (0.150+): the codex CLI must be present (same rule as the other
+    /// codex hooks: an installed hook triggers codex's one-time trust prompt,
+    /// noise for people who never use it) — and until it is, no marker is
+    /// written, so the observer lands on the launch that first finds codex.
+    /// Older Codex builds ignore the unknown event key entirely (their hooks
+    /// table deserializes with serde defaults, no `deny_unknown_fields`).
+    ///
+    /// CLAUDE (2.1.335+): version-gated like StopFailure — a CLI that does
+    /// not know the event name can refuse to start on it. Below the floor, or
+    /// on an unknown version, nothing is written and no marker is left, so
+    /// the observer lands once the CLI is new enough.
+    ///
+    /// Observer-class (writes an event, changes no behavior): both CLIs
+    /// ignore its output and exit code.
     pub fn ensure_interrupt_autoinstalled(&self) -> AppResult<()> {
-        let marker = self.script_path.with_file_name(".interrupt-autoinstalled");
-        if marker.exists() || !codex_available() {
-            return Ok(());
-        }
         if !is_hook_installed(&settings_path(), "Stop", &self.stop_script_path).unwrap_or(false) {
             return Ok(());
         }
-        self.install_codex(&[("Interrupt", &self.interrupt_script_path)])?;
-        let _ = fs::write(&marker, b"1");
-        Ok(())
+        let marker = self.script_path.with_file_name(".interrupt-autoinstalled");
+        // A Codex file that can't be written must not keep the Claude entry
+        // out: do both, then report the Codex error.
+        let mut codex_result = Ok(());
+        if !marker.exists() && codex_available() {
+            codex_result = self.install_codex(&[("Interrupt", &self.interrupt_script_path)]);
+            if codex_result.is_ok() {
+                let _ = fs::write(&marker, b"1");
+            }
+        }
+        let claude_marker = self
+            .script_path
+            .with_file_name(".interrupt-claude-autoinstalled");
+        if !claude_marker.exists() && claude_supports("Interrupt") {
+            let settings_path = settings_path();
+            let mut settings: Value = load_settings_for_write(&settings_path)?;
+            if !settings.is_object() {
+                settings = json!({});
+            }
+            upsert_hook(
+                &mut settings,
+                "Interrupt",
+                &self.interrupt_script_path,
+                self.binary_path.as_deref(),
+            );
+            write_settings_atomic(&settings_path, &settings)?;
+            let _ = fs::write(&claude_marker, b"1");
+        }
+        codex_result
     }
 
     /// Auto-install the PostToolUse (tool-result) observer for both engines,
@@ -959,12 +996,13 @@ impl HooksRuntime {
     /// `prune_unsupported_claude_hooks` is allowed to touch. Base events
     /// (UserPromptSubmit, PreToolUse, PostToolUse, Notification, Stop) are
     /// deliberately absent — every CLI accepts them.
-    fn claude_gated_pairs(&self) -> [(&'static str, &PathBuf); 4] {
+    fn claude_gated_pairs(&self) -> [(&'static str, &PathBuf); 5] {
         [
             ("PermissionRequest", &self.permissionrequest_script_path),
             ("StopFailure", &self.stopfailure_script_path),
             ("PostToolUseFailure", &self.posttoolusefailure_script_path),
             ("PostModelSwitch", &self.modelswitch_script_path),
+            ("Interrupt", &self.interrupt_script_path),
         ]
     }
 
@@ -1095,7 +1133,7 @@ impl HooksRuntime {
                     ("PermissionRequest", &self.permissionrequest_script_path),
                     ("Notification", &self.notification_script_path),
                     ("PostToolUseFailure", &self.posttoolusefailure_script_path),
-                    // Codex-only, same reasoning in the other direction.
+                    // Both engines have one, each in its own file.
                     ("Interrupt", &self.interrupt_script_path),
                 ] {
                     if let Some(arr) = hooks.get_mut(key).and_then(|v| v.as_array_mut()) {
@@ -1462,6 +1500,18 @@ fn request_is_plan(request: &Value) -> bool {
         .get("tool")
         .and_then(Value::as_str)
         .is_some_and(crate::services::testigo_service::is_plan_tool)
+}
+
+/// Who cut a turn short, as Claude's Interrupt names it: a person (`user`),
+/// another session (`session`) or the CLI itself (`system`). Anything else
+/// is not recorded — the ledger never carries a value nobody defined.
+pub(crate) fn interrupt_source(raw: &str) -> Option<&'static str> {
+    match raw {
+        "user" => Some("user"),
+        "session" => Some("session"),
+        "system" => Some("system"),
+        _ => None,
+    }
 }
 
 /// Does the installed Claude CLI run PermissionRequest hooks? Version-gated
@@ -2238,10 +2288,11 @@ fn handle_event(v: &Value, app: &AppHandle) {
         // the reason attached, so the timeline reads "this turn died, and this
         // is what it had changed by then".
         //
-        // `turn_interrupted` (Codex's Interrupt, 0.150+) is the third door:
-        // Codex fires it instead of Stop when the user cuts the turn short.
-        // Same close, same diff, no reason — the turn wasn't refused, it was
-        // stopped — so the payload only marks it as cut short.
+        // `turn_interrupted` (Interrupt: Codex 0.150+, Claude 2.1.335+) is the
+        // third door: the CLI fires it instead of Stop when the turn is cut
+        // short. Same close, same diff, no reason — the turn wasn't refused,
+        // it was stopped — so the payload marks it as cut short and, when the
+        // CLI says so (Claude), by whom.
         let state = app.state::<AppState>();
         let project = state.inner.lock().project.clone();
         if let (Some(p), Some(root)) = (project, event_root(v, &state)) {
@@ -2281,6 +2332,9 @@ fn handle_event(v: &Value, app: &AppHandle) {
             }
             if kind == "turn_interrupted" {
                 payload["interrupted"] = json!(true);
+                if let Some(by) = str_field(v, "by").as_deref().and_then(interrupt_source) {
+                    payload["interruptedBy"] = json!(by);
+                }
             }
             // The agent's closing words, when the CLI sends them (Claude
             // 2.1.47+ `last_assistant_message`). The hook already capped it;
@@ -3814,7 +3868,21 @@ mod tests {
         assert!(s.get("hooks").is_none());
     }
 
-    /// Interrupt is Codex-only and gets its OWN bridge mode for the same reason
+    #[test]
+    fn interrupt_is_version_gated_for_claude_and_only_known_sources_are_kept() {
+        assert!(!claude_event_supported("Interrupt", None));
+        assert!(!claude_event_supported("Interrupt", Some((2, 1, 334))));
+        assert!(claude_event_supported("Interrupt", Some((2, 1, 335))));
+        assert!(claude_event_supported("Interrupt", Some((2, 2, 0))));
+        assert_eq!(interrupt_source("user"), Some("user"));
+        assert_eq!(interrupt_source("session"), Some("session"));
+        assert_eq!(interrupt_source("system"), Some("system"));
+        assert_eq!(interrupt_source("User"), None);
+        assert_eq!(interrupt_source("; rm -rf /"), None);
+        assert_eq!(interrupt_source(""), None);
+    }
+
+    /// Interrupt gets its OWN bridge mode for the same reason
     /// PostModelSwitch does: the mode word is how install/uninstall recognize
     /// our entry, and sharing `stop` would make removing one strip the other.
     #[test]
