@@ -22,7 +22,7 @@ export async function agentProcesses(root) {
       const names = argv.slice(0, 2).map((a) => basename(a));
       if (!names.some((n) => AGENT_CLIS.has(n))) continue;
       if (argv.includes("--version")) continue;
-      found.push({ pid: Number(pid), command: argv.join(" ").slice(0, 200) });
+      found.push({ pid: Number(pid), argv, command: argv.join(" ").slice(0, 200) });
     } catch {
       /* the process ended, or is not ours to read */
     }

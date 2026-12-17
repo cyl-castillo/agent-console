@@ -1,7 +1,11 @@
 // Desktop suite runner. Started by run.sh inside the isolated environment:
-// starts tauri-driver on free ports, opens one WebDriver session on the
-// application, runs every check in checks/ in file-name order, takes a
-// screenshot after each, and writes report.json and report.md.
+// runs every check in checks/ in file-name order, takes a screenshot after
+// each, and writes report.json and report.md.
+//
+// The checks run in stages. Each stage is one run of the application (its own
+// tauri-driver and WebDriver session) on the same isolated directories, so a
+// later stage starts the application on what an earlier one left on disk,
+// plus whatever the stage seeds while the application is closed.
 
 import { execFile, spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
@@ -11,6 +15,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import { SHELL_KEY, SHELL_STATE_V0_102, seedSessions } from "./lib/seed.mjs";
 import { Driver } from "./lib/webdriver.mjs";
 
 const run = promisify(execFile);
@@ -134,10 +139,41 @@ async function loadChecks() {
     for (const field of ["id", "title", "run"]) {
       if (!mod[field]) throw new Error(`checks/${file} does not export ${field}`);
     }
-    checks.push({ file, id: mod.id, title: mod.title, run: mod.run });
+    const stage = mod.stage ?? "fresh";
+    if (!STAGES[stage]) throw new Error(`checks/${file} names an unknown stage "${stage}"`);
+    checks.push({ file, id: mod.id, title: mod.title, run: mod.run, stage });
   }
   return checks;
 }
+
+/// The stages, in the order they run. A check picks one with
+/// `export const stage`; without it the check runs in "fresh".
+///
+/// - `fresh`: a new install. Nothing is on disk but the Recent list.
+/// - `seeded`: the application starts again on a history: the sessions
+///   lib/seed.mjs writes while it is closed, and the shell layout v0.102.0
+///   would have left, which the stage before plants in the webview's storage
+///   just before it closes (localStorage is not a file a seeder can write).
+const STAGES = {
+  fresh: {},
+  seeded: {
+    plantBefore: (driver) =>
+      driver.exec(
+        "localStorage.setItem(arguments[0], arguments[1]); return true;",
+        SHELL_KEY,
+        JSON.stringify(SHELL_STATE_V0_102),
+      ),
+    prepare: async (ctx) => {
+      ctx.seed = await seedSessions({ root: ctx.root, projectDir: ctx.projectDir });
+    },
+    /// What the shell's saved layout holds when the application has loaded
+    /// and nothing was clicked yet: the check that judges the migration
+    /// needs to know it started from the planted state.
+    onStart: async (driver, ctx) => {
+      ctx.shellAtStart = await driver.exec("return localStorage.getItem(arguments[0]);", SHELL_KEY);
+    },
+  },
+};
 
 const withTimeout = (promise, ms, what) =>
   Promise.race([
@@ -148,18 +184,30 @@ const withTimeout = (promise, ms, what) =>
     }),
   ]);
 
-/// Uncaught errors and rejected promises in the page, collected between
-/// checks. Reported next to the check they happened in; not a failure by
-/// themselves (the checks decide), so the report never hides one either.
+/// Uncaught errors, rejected promises and console.error calls in the page,
+/// collected between checks and reported next to the check they happened
+/// in. A check that raised any of them failed, whatever else it found.
+///
+/// Installed when a stage's session opens: what the page raised while it was
+/// still loading, before the first script could run, is not seen.
 const COLLECT_ERRORS = `
   if (!window.__desktopSuiteErrors) {
-    window.__desktopSuiteErrors = [];
-    window.addEventListener("error", (e) =>
-      window.__desktopSuiteErrors.push(String(e.message)));
+    const seen = (window.__desktopSuiteErrors = []);
+    const say = (v) => {
+      if (v instanceof Error) return v.stack || v.message;
+      if (typeof v === "string") return v;
+      try { return JSON.stringify(v); } catch { return String(v); }
+    };
+    window.addEventListener("error", (e) => seen.push("uncaught: " + String(e.message)));
     window.addEventListener("unhandledrejection", (e) =>
-      window.__desktopSuiteErrors.push("unhandled rejection: " + String(e.reason)));
+      seen.push("unhandled rejection: " + say(e.reason)));
+    const original = console.error;
+    console.error = function (...args) {
+      seen.push("console.error: " + args.map(say).join(" "));
+      return original.apply(this, args);
+    };
   }
-  return window.__desktopSuiteErrors.splice(0);
+  return window.__desktopSuiteErrors.splice(0).map((s) => s.slice(0, 600));
 `;
 
 /// One verdict for the exit code and the saved report: a run with a suite
@@ -182,12 +230,13 @@ function markdown(report) {
     `- Binary: \`${report.application}\``,
     `- Started: ${report.startedAt} · took ${(report.durationMs / 1000).toFixed(1)} s`,
     "",
-    "| Check | Title | Result | Time | Screenshot | Message |",
-    "| --- | --- | --- | --- | --- | --- |",
-    ...report.checks.map(
-      (c) =>
-        `| \`${c.id}\` | ${esc(c.title)} | ${c.passed ? "passed" : "**FAILED**"} | ${(c.durationMs / 1000).toFixed(1)} s | ${c.screenshot ? `[png](${c.screenshot})` : "none"} | ${esc(c.error)} |`,
-    ),
+    "| Check | Stage | Title | Result | Time | Screenshots | Message |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
+    ...report.checks.map((c) => {
+      const shots = [c.screenshot, ...c.moreScreenshots].filter(Boolean);
+      const links = shots.map((f, i) => `[${i === 0 ? "png" : f.slice(0, -4)}](${f})`).join(" ");
+      return `| \`${c.id}\` | ${c.stage} | ${esc(c.title)} | ${c.passed ? "passed" : "**FAILED**"} | ${(c.durationMs / 1000).toFixed(1)} s | ${links || "none"} | ${esc(c.error)} |`;
+    }),
     "",
   ];
   const noisy = report.checks.filter((c) => c.pageErrors.length > 0);
@@ -224,16 +273,12 @@ async function main() {
     fatal: null,
   };
 
-  let driverProcess = null;
-  let driver = null;
-  try {
-    const checks = await loadChecks();
-    const projectDir = await seedProject(root);
-    const ctx = { root, projectDir, projectName: PROJECT_NAME, hostTools: await hostTools() };
-
+  let stageRun = null;
+  /// One run of the application: a tauri-driver on free ports and a session.
+  const startStage = async (stage) => {
     const [port, nativePort] = [await freePort(), await freePort()];
-    const log = createWriteStream(join(outDir, "driver.log"));
-    driverProcess = spawn(
+    const log = createWriteStream(join(outDir, `driver-${stage}.log`));
+    const child = spawn(
       process.env.DESKTOP_TEST_TAURI_DRIVER ?? "tauri-driver",
       [
         "--port",
@@ -245,52 +290,109 @@ async function main() {
       ],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
-    driverProcess.stdout.pipe(log);
-    driverProcess.stderr.pipe(log);
+    child.stdout.pipe(log);
+    child.stderr.pipe(log);
+    stageRun = { child, driver: null };
+    stageRun.driver = await Driver.start({ base: `http://127.0.0.1:${port}`, application });
+    await stageRun.driver.exec(COLLECT_ERRORS);
+    return stageRun.driver;
+  };
+  /// Ends the session (tauri-driver closes the application with it) and
+  /// waits for the driver to be gone, so the next stage finds no window, no
+  /// lock and no half-written file of this one.
+  const endStage = async () => {
+    const run = stageRun;
+    stageRun = null;
+    if (!run) return;
+    if (run.driver) await run.driver.close().catch(() => {});
+    const exited = new Promise((resolve) => run.child.once("exit", resolve));
+    run.child.kill("SIGTERM");
+    await withTimeout(exited, 10_000, "tauri-driver to exit").catch(() =>
+      run.child.kill("SIGKILL"),
+    );
+  };
 
-    driver = await Driver.start({ base: `http://127.0.0.1:${port}`, application });
-    await driver.exec(COLLECT_ERRORS);
+  try {
+    const checks = await loadChecks();
+    const projectDir = await seedProject(root);
+    const ctx = {
+      root,
+      projectDir,
+      projectName: PROJECT_NAME,
+      hostTools: await hostTools(),
+      /// Where run.sh put the simulated agent CLIs (first in PATH).
+      stubBin: process.env.DESKTOP_TEST_STUB_BIN ?? null,
+      /// For a check that reloads the page: `watchErrors` returns what the
+      /// page raised so far and installs the collector when it is missing;
+      /// what the check puts in `carriedErrors` is reported with the rest.
+      watchErrors: (driver) => driver.exec(COLLECT_ERRORS),
+      carriedErrors: [],
+    };
+    const stages = Object.keys(STAGES).filter((name) => checks.some((c) => c.stage === name));
 
-    for (const [i, check] of checks.entries()) {
-      const began = Date.now();
-      const entry = {
-        id: check.id,
-        title: check.title,
-        passed: false,
-        error: null,
-        durationMs: 0,
-        screenshot: null,
-        pageErrors: [],
-      };
-      try {
-        await withTimeout(check.run(driver, ctx), CHECK_TIMEOUT_MS, `check ${check.id}`);
-        entry.passed = true;
-      } catch (err) {
-        entry.error = err?.message ?? String(err);
-      }
-      entry.durationMs = Date.now() - began;
-      try {
-        const shot = join(outDir, `${String(i + 1).padStart(2, "0")}-${check.id}.png`);
-        await driver.screenshot(shot);
-        entry.screenshot = relative(outDir, shot);
-        entry.pageErrors = await driver.exec(COLLECT_ERRORS);
-      } catch (err) {
-        if (entry.passed) {
-          entry.passed = false;
-          entry.error = `no screenshot: ${err.message}`;
+    let index = 0;
+    for (const [s, stage] of stages.entries()) {
+      const next = STAGES[stages[s + 1]];
+      await STAGES[stage].prepare?.(ctx);
+      const driver = await startStage(stage);
+      await STAGES[stage].onStart?.(driver, ctx);
+      for (const check of checks.filter((c) => c.stage === stage)) {
+        index += 1;
+        const began = Date.now();
+        const entry = {
+          id: check.id,
+          title: check.title,
+          stage,
+          passed: false,
+          error: null,
+          durationMs: 0,
+          screenshot: null,
+          moreScreenshots: [],
+          pageErrors: [],
+        };
+        ctx.carriedErrors = [];
+        const prefix = `${String(index).padStart(2, "0")}-${check.id}`;
+        /// Evidence of a state the check moves on from: `ctx.shot("label")`.
+        ctx.shot = async (label) => {
+          const file = `${prefix}-${label}.png`;
+          await driver.screenshot(join(outDir, file));
+          entry.moreScreenshots.push(file);
+        };
+        try {
+          await withTimeout(check.run(driver, ctx), CHECK_TIMEOUT_MS, `check ${check.id}`);
+          entry.passed = true;
+        } catch (err) {
+          entry.error = err?.message ?? String(err);
         }
+        entry.durationMs = Date.now() - began;
+        try {
+          const shot = join(outDir, `${prefix}.png`);
+          await driver.screenshot(shot);
+          entry.screenshot = relative(outDir, shot);
+          entry.pageErrors = [...ctx.carriedErrors, ...(await driver.exec(COLLECT_ERRORS))];
+        } catch (err) {
+          if (entry.passed) {
+            entry.passed = false;
+            entry.error = `no screenshot: ${err.message}`;
+          }
+        }
+        if (entry.passed && entry.pageErrors.length > 0) {
+          entry.passed = false;
+          entry.error = `the page raised ${entry.pageErrors.length} error(s): ${entry.pageErrors[0]}`;
+        }
+        report.checks.push(entry);
+        console.log(
+          `${entry.passed ? "ok  " : "FAIL"} ${check.id} (${entry.durationMs} ms)${entry.error ? ` — ${entry.error}` : ""}`,
+        );
       }
-      report.checks.push(entry);
-      console.log(
-        `${entry.passed ? "ok  " : "FAIL"} ${check.id} (${entry.durationMs} ms)${entry.error ? ` — ${entry.error}` : ""}`,
-      );
+      if (next?.plantBefore) await next.plantBefore(driver);
+      await endStage();
     }
   } catch (err) {
     report.fatal = err?.stack ?? String(err);
     console.error(`desktop suite: ${err?.message ?? err}`);
   } finally {
-    if (driver) await driver.close().catch(() => {});
-    if (driverProcess) driverProcess.kill("SIGTERM");
+    await endStage().catch(() => {});
   }
 
   report.app = await appIdentity();

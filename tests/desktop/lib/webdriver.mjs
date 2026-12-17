@@ -42,6 +42,7 @@ function queryByRole(role, name, root) {
     list: "ul,ol",
     listitem: "li",
     region: "section[aria-label],section[aria-labelledby]",
+    complementary: "aside",
   };
   const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
   const accName = (el) => {

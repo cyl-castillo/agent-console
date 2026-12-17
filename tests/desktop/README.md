@@ -10,7 +10,7 @@ not test").
 
 ```
 npm run tauri build -- --debug --no-bundle   # once, and after every change
-npm run test:desktop                         # about 10 seconds
+npm run test:desktop                         # about 15 seconds
 ```
 
 `tests/desktop/run.sh [binary] [output-dir]` takes another binary (default
@@ -20,8 +20,12 @@ when no check ran, or when the application could not be started.
 
 ## What it tests
 
-One WebDriver session, the checks in file-name order, each leaving the
-application where the next one starts:
+The checks run in file-name order, in two stages. A stage is one run of the
+application; the second starts it again on the same directories, so it reads
+what the first run and the seeder left on disk. Inside a stage each check
+leaves the application where the next one starts.
+
+**Stage `fresh`: a new install.**
 
 | Check                 | What has to be true                                                                                                                                                                                                           |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -32,10 +36,36 @@ application where the next one starts:
 | `command-palette`     | Ctrl+P opens the palette with focus in its field; typing narrows the list to the action asked for; a query nothing answers to says so; Escape closes it without running anything.                                             |
 | `theme-toggle`        | The theme button changes the theme, the saved choice and the colours the page is painted with, and changes them back.                                                                                                         |
 
-Each run writes `report.md`, `report.json` (id, title, passed, error,
-screenshot, time, errors the page raised, the checkout's commit, and the
+**Stage `seeded`: the application starts again on a saved history.** While it
+is closed, `lib/seed.mjs` writes sessions into `sessions.json` and two turns
+into the project's ledger, in the formats the application writes (the file
+says where each was read from): a finished session with a conversation, one
+in a worktree, a coordinator, a Codex one, an archived one, two in the shape
+written before `agentSessionId` existed (one old enough to be archived on
+load), and two that belong to another project. The session the first stage
+created itself is kept. The shell's layout is the webview's localStorage,
+which no seeder can write: the first stage plants the layout v0.102.0 saved
+just before it closes, so the second starts on it.
+
+| Check                                | What has to be true                                                                                                                                                                                                                                  |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessions-load`                      | Every saved session of the project is listed under its name, stopped, with its branch, role and engine; the counts match; archived ones are in History; the other project's are not listed; no error is shown.                                       |
+| `session-stopped-shows-conversation` | Started on the layout v0.102.0 saved: clicking a stopped session shows the Conversation tab with its saved turns, without another click, and the Threads panel lists the project's sessions. A session with no turns says so.                        |
+| `session-stopped-clean-profile`      | The same with no saved layout at all (it is removed and the page loaded again).                                                                                                                                                                      |
+| `center-never-blank`                 | With a stopped session selected, hiding the terminal drawer with Ctrl+\` leaves something readable in the centre.                                                                                                                                    |
+| `session-new-stub`                   | After trusting the folder through its Inbox card, a new Claude session opens a terminal that shows what the CLI printed, and the process behind it is the simulated `claude` (read from `/proc`). Show chat and Hide chat work over a live terminal. |
+| `center-never-blank-live`            | The same as `center-never-blank` with that live session; then the simulated `claude` ends on one line of input.                                                                                                                                      |
+
+A check also fails when the page raised an uncaught error, a rejected promise
+or a `console.error` while it ran; they are listed in the report. What the
+page raised while it was still loading, before the collector is installed,
+is not seen.
+
+Each run writes `report.md`, `report.json` (id, title, stage, passed, error,
+screenshots, time, errors the page raised, the checkout's commit, and the
 version and commit the binary logged on start-up), one screenshot per check
-and `driver.log`.
+(more where a check records a state it moves on from) and a
+`driver-<stage>.log` per stage.
 
 ## What it does not test
 
@@ -45,9 +75,14 @@ and `driver.log`.
 - **Native Wayland.** The window runs on X11 inside Xvfb. Behaviour that
   differs under a Wayland compositor (focus, clipboard, fractional scaling,
   drag and drop) still needs a person.
-- **Real agent sessions.** Nothing here trusts a folder, signs in or sends a
-  prompt, so no agent runs and no quota is spent. Turns, approvals and the
-  ledger are covered by the Rust and store tests.
+- **Real agent sessions.** `run.sh` puts simulated `claude`, `codex` and
+  `opencode` first in the run's PATH (scripts that answer `--version`, and on
+  a terminal print one line and wait for one), so no real agent runs, nobody
+  signs in and no quota is spent: the doctor reports the simulated versions,
+  and the one session a check starts runs the simulated `claude`. No prompt
+  is sent. Turns, approvals and the ledger as an agent writes them are
+  covered by the Rust and store tests; the conversation shown here is
+  rendered from seeded ledger lines.
 - **Windows and macOS.** `tauri-driver` has no macOS backend, and this
   wrapper is Linux-only.
 - **How it looks.** Screenshots are kept as evidence, not compared; that is
@@ -114,6 +149,14 @@ export async function run(driver, ctx) {
 - Never sleep for a fixed time to wait for the UI; wait for the condition.
 - Leave the application in a state the next check can start from, and say in
   a comment what state the check expects.
+- `export const stage = "seeded"` runs the check in the second stage; without
+  it the check runs on the new install.
 - `ctx` carries `root` (the temporary directory), `projectDir`,
-  `projectName` and `hostTools`.
-- Do not trust the folder, sign in or send a prompt: that starts a real agent.
+  `projectName`, `hostTools`, `stubBin` (where the simulated CLIs are),
+  `seed` (what the seeder wrote, in the seeded stage) and `shot(label)` for
+  an extra screenshot.
+- Before anything that starts a session, check that `claude` resolves to the
+  simulated one (`session-new-stub` shows how). Never sign in or send a prompt.
+- `DESKTOP_TEST_KEEP=1` keeps the temporary directory after the run, to look
+  at what the application wrote; `DESKTOP_TEST_SCREEN=1920x1080` changes the
+  virtual screen.

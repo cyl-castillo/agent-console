@@ -69,7 +69,9 @@ cleanup() {
     done
     kill -KILL -- "-$RUN_PID" 2>/dev/null || true
   fi
-  if [[ -n "$ROOT" && -d "$ROOT" && "$ROOT" == "${TMPDIR:-/tmp}"/agent-console-desktop.* ]]; then
+  if [[ -n "${DESKTOP_TEST_KEEP:-}" ]]; then
+    printf 'desktop tests: kept %s (DESKTOP_TEST_KEEP is set)\n' "$ROOT" >&2
+  elif [[ -n "$ROOT" && -d "$ROOT" && "$ROOT" == "${TMPDIR:-/tmp}"/agent-console-desktop.* ]]; then
     rm -rf -- "$ROOT"
   fi
   exit "$code"
@@ -78,8 +80,34 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$ROOT/home" "$ROOT/data" "$ROOT/config" "$ROOT/cache" "$ROOT/run"
+mkdir -p "$ROOT/home" "$ROOT/data" "$ROOT/config" "$ROOT/cache" "$ROOT/run" "$ROOT/bin"
 chmod 700 "$ROOT/run"
+
+# Simulated agent CLIs, first in the run's PATH: the suite never runs the
+# real claude, codex or opencode, not even for the probes the application
+# makes on its own (`codex login status`). They are not agents: each answers
+# --version, and on a terminal prints one line, waits for one line and exits.
+# Anything else (a status or login probe, with no terminal) is refused at
+# once, so nothing waits on it.
+for name in claude codex opencode; do
+  cat >"$ROOT/bin/$name" <<'STUB'
+#!/usr/bin/env bash
+name="$(basename "$0")"
+if [[ "${1:-}" == "--version" ]]; then
+  echo "0.0.0 (desktop suite stub of $name)"
+  exit 0
+fi
+if [[ ! -t 0 ]]; then
+  echo "desktop suite stub: not a real $name" >&2
+  exit 1
+fi
+printf 'DESKTOP-SUITE-STUB-%s ready\n' "${name^^}"
+IFS= read -r _ || true
+printf 'DESKTOP-SUITE-STUB-%s bye\n' "${name^^}"
+exit 0
+STUB
+  chmod 755 "$ROOT/bin/$name"
+done
 
 # A clean environment for the run: nothing of the real desktop session (its
 # bus, its Wayland socket, its display) is inherited.
@@ -95,12 +123,14 @@ setsid env \
   WEBKIT_DISABLE_DMABUF_RENDERER=1 \
   LIBGL_ALWAYS_SOFTWARE=1 \
   NO_AT_BRIDGE=1 \
+  PATH="$ROOT/bin:$PATH" \
   DESKTOP_TEST_ROOT="$ROOT" \
+  DESKTOP_TEST_STUB_BIN="$ROOT/bin" \
   DESKTOP_TEST_REPO="$REPO" \
   DESKTOP_TEST_TAURI_DRIVER="$TAURI_DRIVER" \
   DESKTOP_TEST_NATIVE_DRIVER="$NATIVE_DRIVER" \
   dbus-run-session -- \
-  xvfb-run --auto-servernum --server-args="-screen 0 1440x900x24" \
+  xvfb-run --auto-servernum --server-args="-screen 0 ${DESKTOP_TEST_SCREEN:-1440x900}x24" \
   bash "$HERE/run.sh" --inner "$APP" "$OUT" &
 RUN_PID=$!
 
