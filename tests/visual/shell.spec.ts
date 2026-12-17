@@ -1846,6 +1846,12 @@ test("composer: its rows fit the centre column — Send, Queue and Interrupt sta
     });
     expect(report.count, what).toBeGreaterThanOrEqual(5);
     expect(report.problems, what).toEqual([]);
+    // The box keeps room to write in, and its hint stays on one line: in a
+    // narrow column the actions drop under it instead of squeezing it.
+    const box = (await prompt.boundingBox())!;
+    expect(box.width, `${what}: prompt width`).toBeGreaterThanOrEqual(200);
+    if ((await prompt.inputValue()) === "")
+      expect(box.height, `${what}: empty prompt height`).toBeLessThanOrEqual(40);
   };
   const dragListTo = async (px: number) => {
     const handle = (await page.getByTestId("resize-list").boundingBox())!;
