@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Scale,
 } from "lucide-react";
+import type React from "react";
 import { Menu, type MenuItemDef } from "../../../ui/Menu";
 import { cn } from "@/lib/cn";
 import { interruptedByLabel } from "../../../stores/proofStore";
@@ -42,48 +43,70 @@ const fmtDuration = (ms: number) => {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
 };
 
-/// Tool calls, collapsed by default: the count and the last three are the
-/// glance; opening shows every call with its command and exit.
+/// The distinct tools of a turn in the order they first ran: "Read, Edit".
+/// Exported for tests — pure.
+export function toolNames(tools: { tool: string }[], max = 3): string {
+  const names: string[] = [];
+  for (const t of tools) if (!names.includes(t.tool)) names.push(t.tool);
+  if (names.length <= max) return names.join(", ");
+  return `${names.slice(0, max).join(", ")} +${names.length - max}`;
+}
+
+/// Tool calls, folded to one quiet line: how many and which tools. Opening
+/// shows every call with its command and exit. The words are the turn; the
+/// machinery is one click away (and whole in the Inspector).
 export function ToolCallBlock({ tools, total }: { tools: TimelineTool[]; total: number }) {
   const [open, setOpen] = useState(false);
   if (total === 0) return null;
-  const shown = open ? tools : tools.slice(-3);
+  const failed = tools.filter((t) => t.failed).length;
+  const names = toolNames(tools);
   return (
-    <div className="rounded-2 border border-border bg-surface-1" data-testid="tool-block">
+    <div className="flex flex-col gap-1" data-testid="tool-block">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
         aria-expanded={open}
-        className="unbutton flex h-7 w-full items-center gap-1.5 px-2 text-left font-sans text-small text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        className="unbutton -ml-1 inline-flex h-6 items-center gap-1 self-start rounded-1 px-1 text-left font-sans text-small text-muted-foreground hover:bg-[var(--hover)] hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
       >
         <ChevronRight
           size={14}
-          className={cn("transition-transform dur-1", open && "rotate-90")}
+          className={cn("shrink-0 transition-transform dur-1", open && "rotate-90")}
           aria-hidden
         />
         <span>
           {total} tool call{total === 1 ? "" : "s"}
         </span>
-        {!open && tools.length > 3 && <span className="text-faint-foreground">· last 3</span>}
+        {names && <span className="text-faint-foreground">· {names}</span>}
+        {failed > 0 && <span className="text-danger">· {failed} failed</span>}
       </button>
-      <ul className="m-0 list-none border-t border-border p-0">
-        {shown.map((t, i) => (
-          <li key={i} className="flex items-baseline gap-2 px-2 py-1 font-code text-small">
-            <span
-              className={cn("w-12 shrink-0", t.failed ? "text-danger" : "text-muted-foreground")}
-            >
-              {t.tool}
-            </span>
-            <span className="min-w-0 flex-1 truncate text-foreground">
-              {t.command ?? t.excerpt ?? ""}
-            </span>
-            {t.agentId && <Chip mono>subagent</Chip>}
-            {t.exitCode !== undefined && t.exitCode !== 0 && (
-              <Chip tone="danger" mono>{`exit ${t.exitCode}`}</Chip>
-            )}
-          </li>
-        ))}
-      </ul>
+      {open && (
+        <ul className="m-0 ml-1.5 list-none border-l border-border p-0 pl-3">
+          {tools.map((t, i) => (
+            <li key={i} className="flex items-baseline gap-2 py-0.5 font-code text-small">
+              <span
+                className={cn("w-12 shrink-0", t.failed ? "text-danger" : "text-muted-foreground")}
+              >
+                {t.tool}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-foreground">
+                {t.command ?? t.excerpt ?? ""}
+              </span>
+              {t.agentId && <Chip mono>subagent</Chip>}
+              {t.exitCode !== undefined && t.exitCode !== 0 && (
+                <Chip tone="danger" mono>{`exit ${t.exitCode}`}</Chip>
+              )}
+            </li>
+          ))}
+          {total > tools.length && (
+            <li className="py-0.5 font-sans text-caption text-faint-foreground">
+              and {total - tools.length} more — the whole list is in the terminal
+            </li>
+          )}
+        </ul>
+      )}
     </div>
   );
 }
@@ -124,21 +147,19 @@ export function DiffBlock({
   );
 }
 
-/// What the ledger holds for the turn: checks, commits, the fact that it is
-/// witnessed. Actions: copy the summary, re-run the prompt, open the ledger.
+/// The turn's closing line, quiet under the words: how it ended and when,
+/// then what the ledger holds for it (checks, commits, review). Copy is the
+/// one action at hand; the rest (details, re-run, review, ledger) is in "…".
 export function ProofBlock({
   turn,
   onCopy,
-  onRerun,
-  onLedger,
-  onReview,
   menu,
+  when,
 }: {
   turn: TimelineTurn;
   onCopy: () => void;
-  onRerun: () => void;
-  onLedger: () => void;
-  onReview?: () => void;
+  /// How the turn ended, when, and how long it took.
+  when: React.ReactNode;
   /// F6: the same actions (and more) behind one tab stop.
   menu?: MenuItemDef[];
 }) {
@@ -146,9 +167,10 @@ export function ProofBlock({
   const memories = turn.injected.filter((d) => !d.startsWith("mode:"));
   return (
     <div
-      className="flex flex-wrap items-center gap-2 border-t border-border pt-2 text-caption text-muted-foreground"
+      className="flex flex-wrap items-center gap-2 font-sans text-caption text-faint-foreground"
       data-testid="proof-block"
     >
+      {when}
       {turn.checks.map((c, i) => (
         <Chip key={i} tone={checkTone(c.status)} mono title={checkTitle(c.status)}>
           check {checkGlyph(c.status)} {c.command}
@@ -207,41 +229,12 @@ export function ProofBlock({
         </Chip>
       )}
       <span className="ml-auto inline-flex items-center gap-0.5">
-        {onReview && (
-          <Tooltip content="Ask the reviewer agent (a different identity) to review this turn">
-            <IconButton
-              size="sm"
-              label="Review this turn"
-              icon={<Scale size={14} />}
-              onClick={onReview}
-              tabIndex={-1}
-            />
-          </Tooltip>
-        )}
         <Tooltip content="Copy the agent's summary">
           <IconButton
             size="sm"
             label="Copy summary"
             icon={<Copy size={14} />}
             onClick={onCopy}
-            tabIndex={-1}
-          />
-        </Tooltip>
-        <Tooltip content="Type this prompt again into the terminal">
-          <IconButton
-            size="sm"
-            label="Re-run prompt"
-            icon={<RotateCw size={14} />}
-            onClick={onRerun}
-            tabIndex={-1}
-          />
-        </Tooltip>
-        <Tooltip content="Open this turn in the ledger">
-          <IconButton
-            size="sm"
-            label="Open in ledger"
-            icon={<ShieldCheck size={14} />}
-            onClick={onLedger}
             tabIndex={-1}
           />
         </Tooltip>
@@ -263,13 +256,10 @@ export function ProofBlock({
   );
 }
 
-/// Who is speaking: "You" over the prompt, "Agent" over the reply.
+/// Who is speaking, for a screen reader. The eye tells by shape: the prompt
+/// is a bubble at the right, the reply is the text of the page.
 function SpeakerLabel({ children }: { children: string }) {
-  return (
-    <span className="font-sans text-caption font-medium uppercase tracking-wide text-faint-foreground">
-      {children}
-    </span>
-  );
+  return <span className="sr-only">{children}: </span>;
 }
 
 /// One turn: the prompt, what the agent did, what it changed, what it said,
@@ -326,10 +316,43 @@ export const TurnBlock = memo(function TurnBlock({
   ];
   const state = turn.failed ? "failed" : turn.interrupted ? "stopped" : live ? "working" : "done";
   const duration = turn.endTs ? turn.endTs - turn.ts : now - turn.ts;
+  const when = (
+    <span className="inline-flex items-center gap-1.5" data-testid="turn-when">
+      <StatusGlyph state={state} />
+      <span className="tabular-nums">{fmtTime(turn.ts, now)}</span>
+      <span aria-hidden>·</span>
+      <span className="tabular-nums">{fmtDuration(duration)}</span>
+    </span>
+  );
+  const flags = (
+    <>
+      {turn.model && <Chip mono>{turn.model}</Chip>}
+      {turn.skill && <Chip tone="accent" mono>{`/${turn.skill}`}</Chip>}
+      {turn.interrupted && (
+        <Tooltip
+          content={
+            turn.superseded
+              ? "Never closed on its own — the next prompt ended it"
+              : interruptedByLabel(turn.interruptedBy)
+          }
+        >
+          <span>
+            <Chip tone="warn">interrupted</Chip>
+          </span>
+        </Tooltip>
+      )}
+      {turn.rewound && <Chip tone="warn">rewound here</Chip>}
+      {turn.approvals.length > 0 && (
+        <span>
+          {turn.approvals.length} approval{turn.approvals.length === 1 ? "" : "s"}
+        </span>
+      )}
+    </>
+  );
   return (
     <article
       className={cn(
-        "flex flex-col gap-2 border-l-2 px-4 py-3",
+        "flex flex-col gap-3 border-l-2 px-5 py-4",
         selected ? "border-primary" : "border-transparent",
       )}
       data-testid="turn"
@@ -337,47 +360,21 @@ export const TurnBlock = memo(function TurnBlock({
       data-selected={selected || undefined}
       onClick={onSelect ? () => onSelect(turn) : undefined}
     >
-      <header className="flex items-center gap-2 font-sans text-caption text-faint-foreground">
-        <StatusGlyph state={state} />
-        <span className="font-code tabular-nums">{fmtTime(turn.ts, now)}</span>
-        <span>·</span>
-        <span className="font-code tabular-nums">{fmtDuration(duration)}</span>
-        {turn.model && <Chip mono>{turn.model}</Chip>}
-        {turn.skill && <Chip tone="accent" mono>{`/${turn.skill}`}</Chip>}
-        {turn.interrupted && (
-          <Tooltip
-            content={
-              turn.superseded
-                ? "Never closed on its own — the next prompt ended it"
-                : interruptedByLabel(turn.interruptedBy)
-            }
-          >
-            <span>
-              <Chip tone="warn">interrupted</Chip>
-            </span>
-          </Tooltip>
-        )}
-        {turn.rewound && <Chip tone="warn">rewound here</Chip>}
-        {turn.approvals.length > 0 && (
-          <span className="ml-auto">
-            {turn.approvals.length} approval{turn.approvals.length === 1 ? "" : "s"}
-          </span>
-        )}
-      </header>
-      <div className="flex flex-col gap-1" data-testid="you-block">
+      <div
+        className="max-w-[85%] self-end whitespace-pre-wrap break-words rounded-3 bg-surface-2 px-3 py-2 font-sans text-body text-foreground"
+        data-testid="you-block"
+      >
         <SpeakerLabel>You</SpeakerLabel>
-        <div className="whitespace-pre-wrap break-words rounded-2 bg-surface-2 px-3 py-2 font-sans text-body text-foreground">
-          {turn.prompt || "(no prompt recorded)"}
-        </div>
+        {turn.prompt || "(no prompt recorded)"}
       </div>
       <ToolCallBlock tools={turn.tools} total={turn.toolResults} />
-      <DiffBlock files={turn.files} truncated={turn.filesTruncated} onOpenFile={onOpenFile} />
       {said && (
-        <div className="flex flex-col gap-1" data-testid="agent-block">
+        <div className="max-w-[80ch]" data-testid="agent-block">
           <SpeakerLabel>Agent</SpeakerLabel>
           <MarkdownText text={said} onOpenFile={onOpenFile} onCopy={onCopyText} />
         </div>
       )}
+      <DiffBlock files={turn.files} truncated={turn.filesTruncated} onOpenFile={onOpenFile} />
       {turn.summaryTruncated && stream.texts.length === 0 && (
         <button
           type="button"
@@ -400,11 +397,15 @@ export const TurnBlock = memo(function TurnBlock({
         </div>
       )}
       {live && (
-        <div className="font-sans text-small text-muted-foreground" data-testid="live-status">
+        <div
+          className="flex flex-wrap items-center gap-2 font-sans text-small text-muted-foreground"
+          data-testid="live-status"
+        >
+          <StatusGlyph state={waitingApproval ? "needs-you" : "working"} />
           {waitingApproval ? (
             <span className="text-warn">Waiting for your approval below</span>
           ) : stream.running ? (
-            <span className="inline-flex max-w-full items-baseline gap-1.5">
+            <span className="inline-flex min-w-0 max-w-full items-baseline gap-1.5">
               <span className="shrink-0">Running {stream.running.name}</span>
               {stream.running.input && (
                 <span className="min-w-0 truncate font-code text-caption text-faint-foreground">
@@ -413,21 +414,26 @@ export const TurnBlock = memo(function TurnBlock({
               )}
             </span>
           ) : (
-            <>
+            <span>
               Working… {Math.max(turn.toolResults, stream.toolUses)} tool call
               {Math.max(turn.toolResults, stream.toolUses) === 1 ? "" : "s"} so far
-            </>
+            </span>
           )}
+          <span className="tabular-nums text-faint-foreground">· {fmtDuration(duration)}</span>
+          {flags}
         </div>
       )}
       {!live && (
         <ProofBlock
           turn={turn}
           onCopy={() => onCopy(turn)}
-          onRerun={() => onRerun(turn)}
-          onLedger={() => onLedger(turn)}
-          onReview={onReview ? () => onReview(turn) : undefined}
           menu={menu}
+          when={
+            <>
+              {when}
+              {flags}
+            </>
+          }
         />
       )}
     </article>

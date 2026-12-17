@@ -131,3 +131,33 @@ test("F6: rename in place (double-click, F2), a menu per session, Remove with Un
   );
   expect(closed).toEqual([]);
 });
+
+test("a turn reads as a conversation: the prompt, the reply, one folded tools line and one closing line", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  await page.keyboard.press("Control+`");
+  const first = page.getByTestId("turn").first();
+  // Who speaks is told by shape for the eye and by name for a screen reader.
+  await expect(first.getByTestId("you-block")).toHaveText("You: Fix the failing user-auth test");
+  const you = (await first.getByTestId("you-block").boundingBox())!;
+  const agent = (await first.getByTestId("agent-block").boundingBox())!;
+  expect(you.x, "the prompt sits to the right of where the reply starts").toBeGreaterThan(agent.x);
+  // The tools are one line until asked for: how many and which.
+  const tools = first.getByTestId("tool-block");
+  const toggle = tools.getByRole("button");
+  await expect(toggle).toHaveText("4 tool calls· Read, Edit, Bash");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(tools.getByRole("listitem")).toHaveCount(0);
+  // Opening them by keyboard lists every call and does not select the turn.
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(tools.getByRole("listitem")).toHaveCount(4);
+  await expect(first).not.toHaveAttribute("data-selected", "true");
+  // The closing line: how it ended, when, and what the ledger holds.
+  const proof = first.getByTestId("proof-block");
+  await expect(proof.getByTestId("turn-when")).toContainText("5m 00s");
+  await expect(proof).toContainText("check");
+  await expect(proof.getByRole("button", { name: "Copy summary" })).toBeVisible();
+});

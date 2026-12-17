@@ -53,7 +53,7 @@ import { copyText } from "../../../lib/clipboard";
 /// Closer than this to the end counts as "reading the latest".
 const NEAR_BOTTOM_PX = 80;
 /// A turn's height before it is measured (prompt + a few tool calls).
-const TURN_ESTIMATE_PX = 220;
+const TURN_ESTIMATE_PX = 180;
 
 /// The conversation the app renders itself (F4): the session's turns from the
 /// ledger, newest at the bottom and kept in view, a composer that types into
@@ -540,10 +540,7 @@ export function ConversationView() {
                     key={vi.key}
                     data-index={i}
                     ref={virtualizer.measureElement}
-                    className={cn(
-                      "absolute left-0 top-0 w-full",
-                      i > 0 && "border-t border-border",
-                    )}
+                    className="absolute left-0 top-0 w-full"
                     style={{ transform: `translateY(${vi.start}px)` }}
                   >
                     <TurnBlock
@@ -571,13 +568,16 @@ export function ConversationView() {
           {pending.map((p) => (
             <div
               key={p.ts}
-              className="flex flex-col gap-1 border-t border-border px-3 py-2 font-sans text-body"
+              className="flex flex-col items-end gap-1 px-5 py-2 font-sans text-body"
               data-testid="pending-prompt"
               aria-live="polite"
             >
-              <div className="flex items-center gap-2 text-caption text-muted-foreground">
+              <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-3 bg-surface-2 px-3 py-2 text-foreground">
+                {p.text}
+              </div>
+              <div className="flex items-center gap-2 text-caption text-faint-foreground">
                 <StatusGlyph state="working" />
-                <span>you · sent to the terminal</span>
+                <span>sent to the terminal</span>
                 {now - p.ts > UNWITNESSED_GRACE_MS && (
                   <>
                     <span className="text-warn">· not witnessed yet</span>
@@ -592,7 +592,6 @@ export function ConversationView() {
                   </>
                 )}
               </div>
-              <div className="whitespace-pre-wrap text-foreground">{p.text}</div>
             </div>
           ))}
         </div>
