@@ -138,6 +138,14 @@ impl ConsoleMcp {
                 req.name
             ));
         }
+        // So is the project's coordinator: it reads and navigates, and
+        // starting work stays the human's gesture.
+        if !crate::services::coordinator_service::tool_allowed(&req.caller, &req.name) {
+            return Err(format!(
+                "{} is not available to the project coordinator",
+                req.name
+            ));
+        }
         if req.name == "invoke_action" {
             let id = arg_str(&req.arguments, "id").ok_or("Missing action id")?;
             if !action_allowed(id) {

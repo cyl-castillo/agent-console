@@ -4,10 +4,11 @@ import { useTerminalsStore } from "../stores/terminalsStore";
 import { useSessionStore } from "../stores/sessionStore";
 import { useToastStore } from "../stores/toastStore";
 import { useModelStore, isValidModel } from "../stores/modelStore";
-import { AGENT_PROFILES, type AgentKind } from "../agents/profiles";
+import { AGENT_PROFILES, profileFor, type AgentKind } from "../agents/profiles";
 import { useModelPresets } from "../agents/modelCatalog";
 import { ipc } from "../ipc/tauri";
 import type { BranchInfo, LinkedFolder } from "../types/domain";
+import { Checkbox } from "../ui/Switch";
 import { confirmDialog } from "../stores/confirmStore";
 import { samePath } from "../lib/sessionCheckout";
 
@@ -31,7 +32,13 @@ export function AgentModelChooser({
 }: {
   projectRoot: string;
   lastAgent: AgentKind;
-  onPick: (agent: AgentKind, model?: string, wt?: WorktreePick, folder?: LinkedFolder) => void;
+  onPick: (
+    agent: AgentKind,
+    model?: string,
+    wt?: WorktreePick,
+    folder?: LinkedFolder,
+    coordinator?: boolean,
+  ) => void;
   onCancel: () => void;
 }) {
   const defaultFor = useModelStore((s) => s.defaultFor);
@@ -83,6 +90,9 @@ export function AgentModelChooser({
   const [showCustom, setShowCustom] = useState(false);
   const [custom, setCustom] = useState("");
   const [wtOn, setWtOn] = useState(false);
+  // Open it as the project's coordinator: the same CLI, with the console's
+  // tools. It looks at the whole project, so it runs in its checkout.
+  const [coordOn, setCoordOn] = useState(false);
   const [wtName, setWtName] = useState("");
   const [wtBase, setWtBase] = useState("");
   const [branches, setBranches] = useState<BranchInfo[] | null>(null);
@@ -103,15 +113,17 @@ export function AgentModelChooser({
       .catch(() => setBranches([]));
   }, [wtOn, branches, wtBase]);
 
+  const coordUnsupported = profileFor(agent).coordinatorUnsupported;
+  const coordinator = coordOn && !folder && !coordUnsupported;
   const worktreePick = (): WorktreePick | undefined => {
-    if (!wtOn || folder) return undefined;
+    if (!wtOn || folder || coordinator) return undefined;
     const name = wtName.trim() || `session-${Date.now().toString(36)}`;
     return { name, base: wtBase };
   };
 
   const commitCustom = () => {
     const v = custom.trim();
-    if (isValidModel(v)) onPick(agent, v, worktreePick(), folder ?? undefined);
+    if (isValidModel(v)) onPick(agent, v, worktreePick(), folder ?? undefined, coordinator);
   };
 
   return (
@@ -174,7 +186,7 @@ export function AgentModelChooser({
         <button
           key={p.value}
           className={`model-chooser-item ${lastModel === p.value ? "last" : ""}`}
-          onClick={() => onPick(agent, p.value, worktreePick(), folder ?? undefined)}
+          onClick={() => onPick(agent, p.value, worktreePick(), folder ?? undefined, coordinator)}
           autoFocus={lastModel === p.value}
         >
           <span className="model-chooser-icon">{p.icon}</span>
@@ -191,6 +203,21 @@ export function AgentModelChooser({
       ))}
 
       {!folder && (
+        <div className="wt-opt" data-testid="coordinator-opt">
+          <Checkbox
+            checked={coordinator}
+            onCheckedChange={setCoordOn}
+            disabled={Boolean(coordUnsupported)}
+            label="Coordinator"
+          />
+          <span className="wt-opt-hint">
+            {coordUnsupported ??
+              "The same CLI in the terminal, with this console's tools: it sees the project's sessions and what each one did. It reads and navigates; it starts nothing."}
+          </span>
+        </div>
+      )}
+
+      {!folder && !coordinator && (
         <div className="wt-opt">
           <label className="wt-opt-toggle">
             <input type="checkbox" checked={wtOn} onChange={(e) => setWtOn(e.target.checked)} />
@@ -231,7 +258,7 @@ export function AgentModelChooser({
       <div className="model-chooser-foot">
         <button
           className="model-chooser-link btn btn-ghost"
-          onClick={() => onPick(agent, undefined, worktreePick(), folder ?? undefined)}
+          onClick={() => onPick(agent, undefined, worktreePick(), folder ?? undefined, coordinator)}
         >
           {agent === "codex" ? "Config default" : "Account default"}
         </button>

@@ -133,12 +133,19 @@ export const ipc = {
   readFileText: (path: string) => invoke<FileContent>("read_file_text", { path }),
   workspaceContext: () => invoke<WorkspaceContext>("workspace_context"),
 
-  termSpawn: (cwd: string, termKey?: string, agentId?: string, allowedHosts?: string[]) =>
+  termSpawn: (
+    cwd: string,
+    termKey?: string,
+    agentId?: string,
+    allowedHosts?: string[],
+    coordinator?: boolean,
+  ) =>
     invoke<string>("term_spawn", {
       cwd,
       termKey: termKey ?? null,
       agentId: agentId ?? null,
       allowedHosts: allowedHosts ?? null,
+      coordinator: coordinator ?? null,
     }),
   /// D14: mint, sign and witness a session's agent card.
   identityCard: (
