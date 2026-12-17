@@ -410,7 +410,7 @@ export function ConversationView() {
     const el = draftRef.current;
     if (!el) return;
     el.style.height = "auto";
-    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight + 2}px`;
+    if (el.scrollHeight > 0) el.style.height = `${el.scrollHeight}px`;
   }, []);
   useLayoutEffect(fitDraft, [fitDraft, draft, sessionKey]);
   useEffect(() => {
@@ -626,7 +626,7 @@ export function ConversationView() {
         </div>
       )}
       <form
-        className="flex shrink-0 flex-col gap-2 border-t border-border bg-surface-1 p-3"
+        className="flex shrink-0 flex-col gap-2 px-3 pb-3 pt-1"
         onSubmit={(e) => {
           e.preventDefault();
           void send();
@@ -664,87 +664,6 @@ export function ConversationView() {
               : "Writing what you said…"}
           </div>
         )}
-        {/* The prompt and its actions share a line: the box starts one line
-            tall and grows with the text, so a short prompt leaves the room to
-            the thread. Send is always at the box's bottom right, the
-            microphone and Interrupt beside it. In a column too narrow for
-            both, the actions drop under the box instead of squeezing it. */}
-        <div className="flex flex-wrap items-end justify-end gap-2">
-          <Textarea
-            ref={draftRef}
-            aria-label="Prompt for the agent"
-            aria-autocomplete="list"
-            aria-controls={suggest.open && suggest.items.length > 0 ? suggest.listId : undefined}
-            aria-activedescendant={suggest.activeId}
-            disabled={budgetPaused}
-            placeholder={
-              budgetPaused
-                ? "Budget reached — decide in the card above"
-                : !sessionLive
-                  ? "Stopped — Enter resumes the session and sends"
-                  : liveTurn
-                    ? "Queue the next prompt, or interrupt"
-                    : "Tell the agent what to do next…"
-            }
-            value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              suggest.onCaret(e.target.selectionStart);
-            }}
-            onSelect={(e) => suggest.onCaret(e.currentTarget.selectionStart)}
-            onPaste={pasteImage}
-            rows={1}
-            className="max-h-48 min-h-8 min-w-56 flex-1 resize-none placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap"
-            onKeyDown={(e) => {
-              if (suggest.onKeyDown(e)) return;
-              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-              // Enter sends, like the terminal it stands in for. Ctrl/Cmd+Enter
-              // queues for later (sent when the turn ends). Shift/Alt+Enter
-              // adds a line.
-              if (e.ctrlKey || e.metaKey) {
-                e.preventDefault();
-                queueLater();
-              } else if (!e.shiftKey && !e.altKey) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-          />
-          <div className="flex shrink-0 items-center gap-1">
-            <ComposerMic sessionId={session.id} disabled={budgetPaused} />
-            {liveTurn && (
-              <Button
-                size="sm"
-                variant="danger"
-                icon={<Square size={12} />}
-                onClick={interrupt}
-                disabled={!!stopping}
-                data-testid="interrupt"
-              >
-                {stopping ? "Stopping…" : "Interrupt"}
-              </Button>
-            )}
-            <Tooltip content="Queue for later (Ctrl+Enter): sent on its own when the current turn ends">
-              <IconButton
-                label="Queue for later"
-                icon={<Clock size={16} />}
-                disabled={!draft.trim()}
-                onClick={queueLater}
-                data-testid="composer-queue"
-              />
-            </Tooltip>
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              disabled={!draft.trim()}
-              trailing={<Kbd>⏎</Kbd>}
-              title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
-            >
-              Send
-            </Button>
-          </div>
-        </div>
         {queued.length > 0 && (
           <ul className="m-0 flex list-none flex-col gap-1 p-0" data-testid="prompt-queue">
             {queued.map((q, i) => (
@@ -775,35 +694,125 @@ export function ConversationView() {
             ))}
           </ul>
         )}
-        {/* Boxless controls carry their own padding: no gap between them. */}
-        <div className="-mx-1 flex flex-wrap items-center">
-          <Tooltip
-            content={drawerOpen ? "Hide the terminal (Ctrl+`)" : "Show the terminal (Ctrl+`)"}
-          >
-            <IconButton
-              label="Toggle terminal"
-              icon={<TerminalSquare size={16} />}
-              active={drawerOpen}
-              onClick={toggleDrawer}
-              data-testid="toggle-drawer"
-            />
-          </Tooltip>
-          <Tooltip content="Attach files — their paths go into the prompt. Type @ to find a project file, / for a skill or command">
-            <IconButton
-              label="Attach files"
-              icon={<Paperclip size={16} />}
-              onClick={() => void attach()}
+        {/* One box holds the prompt and everything that goes with it: the
+            text has no border of its own, the box takes the focus ring while
+            the caret is in it, and the settings sit under the text instead of
+            in a strip of their own. */}
+        <div
+          className="flex flex-col gap-1 rounded-3 border border-border bg-background px-2 py-1.5 transition-colors dur-2 hover:border-[var(--hover-border)] has-[textarea:focus]:border-primary has-[textarea:focus]:outline-2 has-[textarea:focus]:outline-offset-[-1px] has-[textarea:focus]:outline-ring"
+          data-testid="composer-box"
+        >
+          {/* The prompt and its actions share a line: the box starts one line
+              tall and grows with the text, so a short prompt leaves the room to
+              the thread. Send is always at the box's bottom right, the
+              microphone and Interrupt beside it. In a column too narrow for
+              both, the actions drop under the box instead of squeezing it. */}
+          <div className="flex flex-wrap items-end justify-end gap-2">
+            <Textarea
+              ref={draftRef}
+              aria-label="Prompt for the agent"
+              aria-autocomplete="list"
+              aria-controls={suggest.open && suggest.items.length > 0 ? suggest.listId : undefined}
+              aria-activedescendant={suggest.activeId}
               disabled={budgetPaused}
-              data-testid="composer-attach"
+              placeholder={
+                budgetPaused
+                  ? "Budget reached — decide in the card above"
+                  : !sessionLive
+                    ? "Stopped — Enter resumes the session and sends"
+                    : liveTurn
+                      ? "Queue the next prompt, or interrupt"
+                      : "Tell the agent what to do next…"
+              }
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                suggest.onCaret(e.target.selectionStart);
+              }}
+              onSelect={(e) => suggest.onCaret(e.currentTarget.selectionStart)}
+              onPaste={pasteImage}
+              rows={1}
+              className="max-h-48 min-h-8 min-w-56 flex-1 resize-none border-0 bg-transparent px-1 focus:outline-0 placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap"
+              onKeyDown={(e) => {
+                if (suggest.onKeyDown(e)) return;
+                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                // Enter sends, like the terminal it stands in for. Ctrl/Cmd+Enter
+                // queues for later (sent when the turn ends). Shift/Alt+Enter
+                // adds a line.
+                if (e.ctrlKey || e.metaKey) {
+                  e.preventDefault();
+                  queueLater();
+                } else if (!e.shiftKey && !e.altKey) {
+                  e.preventDefault();
+                  void send();
+                }
+              }}
             />
-          </Tooltip>
-          <ComposerSettings
-            session={session}
-            projectRoot={projectRoot}
-            lastReportedMode={lastReportedMode}
-            turnRunning={liveTurn}
-            booting={booting}
-          />
+            <div className="flex shrink-0 items-center gap-1">
+              <ComposerMic sessionId={session.id} disabled={budgetPaused} />
+              {liveTurn && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  icon={<Square size={12} />}
+                  onClick={interrupt}
+                  disabled={!!stopping}
+                  data-testid="interrupt"
+                >
+                  {stopping ? "Stopping…" : "Interrupt"}
+                </Button>
+              )}
+              <Tooltip content="Queue for later (Ctrl+Enter): sent on its own when the current turn ends">
+                <IconButton
+                  label="Queue for later"
+                  icon={<Clock size={16} />}
+                  disabled={!draft.trim()}
+                  onClick={queueLater}
+                  data-testid="composer-queue"
+                />
+              </Tooltip>
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={!draft.trim()}
+                trailing={<Kbd>⏎</Kbd>}
+                title="Enter sends · Ctrl+Enter queues for later · Shift+Enter adds a line"
+              >
+                Send
+              </Button>
+            </div>
+          </div>
+          {/* Boxless controls carry their own padding: no gap between them. */}
+          <div className="-mx-1 flex flex-wrap items-center">
+            <Tooltip
+              content={drawerOpen ? "Hide the terminal (Ctrl+`)" : "Show the terminal (Ctrl+`)"}
+            >
+              <IconButton
+                label="Toggle terminal"
+                icon={<TerminalSquare size={16} />}
+                active={drawerOpen}
+                onClick={toggleDrawer}
+                data-testid="toggle-drawer"
+              />
+            </Tooltip>
+            <Tooltip content="Attach files — their paths go into the prompt. Type @ to find a project file, / for a skill or command">
+              <IconButton
+                label="Attach files"
+                icon={<Paperclip size={16} />}
+                onClick={() => void attach()}
+                disabled={budgetPaused}
+                data-testid="composer-attach"
+              />
+            </Tooltip>
+            <ComposerSettings
+              session={session}
+              projectRoot={projectRoot}
+              lastReportedMode={lastReportedMode}
+              turnRunning={liveTurn}
+              booting={booting}
+            />
+          </div>
         </div>
       </form>
     </div>

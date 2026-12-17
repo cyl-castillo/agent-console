@@ -1755,6 +1755,38 @@ test("explain simply: a switch per session in the composer, by keyboard, that ty
   await expect(page.getByTestId("composer-explain")).toHaveAttribute("aria-pressed", "false");
 });
 
+test("composer: one box holds the prompt, its actions and its settings; the text has no border of its own and the box shows the focus", async ({
+  page,
+}) => {
+  await openV2(page, "app-v2--sessions");
+  const box = page.getByTestId("composer-box");
+  const prompt = page.getByLabel("Prompt for the agent");
+  for (const inside of [
+    prompt,
+    box.getByRole("button", { name: /^Send/ }),
+    box.getByTestId("composer-mode"),
+    box.getByTestId("composer-attach"),
+  ]) {
+    await expect(inside).toBeVisible();
+  }
+  const look = () =>
+    page.evaluate(() => {
+      const b = document.querySelector('[data-testid="composer-box"]')!;
+      const t = b.querySelector("textarea")!;
+      const cb = getComputedStyle(b);
+      const ct = getComputedStyle(t);
+      return {
+        textBorder: ct.borderTopWidth,
+        textOutline: ct.outlineStyle === "none" ? "0px" : ct.outlineWidth,
+        boxOutline: cb.outlineStyle === "none" ? "0px" : cb.outlineWidth,
+      };
+    });
+  await page.getByRole("tab", { name: "Conversation" }).focus();
+  expect(await look()).toEqual({ textBorder: "0px", textOutline: "0px", boxOutline: "0px" });
+  await prompt.focus();
+  expect(await look()).toEqual({ textBorder: "0px", textOutline: "0px", boxOutline: "2px" });
+});
+
 test("composer: the microphone beside Send dictates into the prompt and never sends; the box grows with the text", async ({
   page,
 }) => {
