@@ -1283,6 +1283,13 @@ impl HooksRuntime {
         // overwriting the first — one request, one answer.
         let tmp = dir.join(format!("{id}.{}.res.tmp", std::process::id()));
         write_private_file(&tmp, body.to_string().as_bytes())?;
+        // The answer becomes visible and is recorded as ours under one lock.
+        // The approvals watcher (`wrote_answer`) and the hook's pickup report
+        // (`report_pickup`) both ask this map, and the watcher wakes on the
+        // very link below: recorded after the link, they could look in
+        // between and take the console's own answer for a forged one (the
+        // request-gone path below still withdraws an answer unrecorded).
+        let mut answered = self.answered.lock();
         let linked = fs::hard_link(&tmp, &path);
         let _ = fs::remove_file(&tmp);
         if let Err(e) = linked {
@@ -1300,9 +1307,7 @@ impl HooksRuntime {
                 "that request is no longer pending (the hook gave up)".into(),
             ));
         }
-        self.answered
-            .lock()
-            .insert(id.to_string(), decision.to_string());
+        answered.insert(id.to_string(), decision.to_string());
         Ok(())
     }
 
@@ -4416,6 +4421,96 @@ mod tests {
         let events = fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
         assert_eq!(events.lines().count(), 4, "every run must log the prompt");
         assert!(events.contains("how do we cut a release"));
+    }
+
+    /// The approvals watcher wakes on the very link that publishes an answer
+    /// and asks `wrote_answer`. It must never find an answer of this console
+    /// on disk that the console does not yet know as its own: that reads as
+    /// a forged approval, and the console then withdraws its own answer and
+    /// interrupts the session (seen about 3 % of the time on a desktop,
+    /// 2026-12-17). `report_pickup` asks the same map under the same lock.
+    /// The window is a few microseconds, so this needs two cores to catch a
+    /// regression; on one core it passes either way.
+    #[test]
+    fn an_answer_on_disk_is_already_known_to_be_ours() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _env = crate::test_support::lock_env();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ac-ours-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        std::env::set_var("XDG_CACHE_HOME", base.join("cache"));
+        let hooks = HooksRuntime::new().unwrap();
+        let approvals = hooks.session_dir().join("approvals");
+        std::fs::create_dir_all(&approvals).unwrap();
+
+        let done = AtomicBool::new(false);
+        // Stops the stand-in even when a line below panics: otherwise the
+        // scope never joins and the test hangs holding the env lock.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (looks, disowned) = thread::scope(|s| {
+            // What the watcher does on every wake: list the directory and ask
+            // about each answer file it finds.
+            let watcher = s.spawn(|| {
+                let mut looks = 0u64;
+                let mut disowned = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    let Ok(entries) = std::fs::read_dir(&approvals) else {
+                        continue;
+                    };
+                    for e in entries.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if let Some(id) = name.strip_suffix(".res.json") {
+                            looks += 1;
+                            if !hooks.wrote_answer(id) {
+                                disowned.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+                (looks, disowned)
+            });
+            // The entries stay in the map (no pickup is reported), so the
+            // only moment an answer can be on disk and not known is inside
+            // `respond` itself.
+            let stop = Stop(&done);
+            for n in 0..3000 {
+                let id = uuid::Uuid::new_v4().to_string();
+                let req = approvals.join(format!("{id}.req.json"));
+                std::fs::write(
+                    &req,
+                    json!({ "id": id, "ts": n, "tool": "Bash", "input": { "command": "ls" } })
+                        .to_string(),
+                )
+                .unwrap();
+                hooks.respond(&id, "allow", None).unwrap();
+                // Leave it there for a moment, as the hook's poll does.
+                thread::yield_now();
+                let _ = std::fs::remove_file(&req);
+                let _ = std::fs::remove_file(approvals.join(format!("{id}.res.json")));
+            }
+            drop(stop);
+            watcher.join().unwrap()
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            looks > 0,
+            "the watcher stand-in never saw an answer file: this test proved nothing"
+        );
+        assert!(
+            disowned.is_empty(),
+            "{} of {looks} looks found an answer of ours on disk that the console did not know yet (first: {})",
+            disowned.len(),
+            disowned[0]
+        );
     }
 
     /// SEGURIDAD-MOVIL F2: one request, one answer, and only ours. A second
