@@ -1,4 +1,4 @@
-import { Check, Lightbulb, RotateCw } from "lucide-react";
+import { Check, Lightbulb, RotateCw, ChevronDown } from "lucide-react";
 import { profileFor, modelLabel as modelName } from "../../../agents/profiles";
 import { useModelPresets } from "../../../agents/modelCatalog";
 import { relaunchSession } from "../../../lib/relaunch";
@@ -151,6 +151,7 @@ export function ComposerSettings({
             title={modeTip}
             aria-label={`Mode: ${mode.label}`}
             data-testid="composer-mode"
+            trailing={<ChevronDown size={12} className="-ml-0.5 opacity-70" aria-hidden />}
           >
             {mode.label}
           </Button>
@@ -168,6 +169,7 @@ export function ComposerSettings({
             title={`${profile.modelNoun} — goes on the launch command; a change starts with the next launch.`}
             aria-label={`${profile.modelNoun}: ${modelName(session.model, profile.kind)}`}
             data-testid="composer-model"
+            trailing={<ChevronDown size={12} className="-ml-0.5 opacity-70" aria-hidden />}
           >
             {session.model
               ? modelName(session.model, profile.kind)
@@ -191,6 +193,7 @@ export function ComposerSettings({
               }
               aria-label={`Effort: ${session.effort ?? "default"}`}
               data-testid="composer-effort"
+              trailing={<ChevronDown size={12} className="-ml-0.5 opacity-70" aria-hidden />}
             >
               {profile.efforts.length === 0
                 ? "Effort: n/a"
