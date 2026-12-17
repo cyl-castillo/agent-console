@@ -1328,6 +1328,48 @@ impl HooksRuntime {
     pub fn wrote_answer(&self, id: &str) -> bool {
         self.answered.lock().contains_key(id)
     }
+
+    /// What the approvals watcher asks about an answer file it listed: the
+    /// decision of an answer that is on disk and is not this console's
+    /// ("?" when it is not a regular file, or cannot be read or parsed), or
+    /// `None`.
+    ///
+    /// `None` also when nothing is at that name by now. The watcher lists
+    /// the directory and asks afterwards, and an answer of ours leaves the
+    /// disk in between in two ordinary ways: the hook picked it up and
+    /// reported it (the report closes the entry in `answered`), or `respond`
+    /// withdrew it because the hook had given up. Asked only "did we write
+    /// it?", both read as forged. A name with nothing behind it approves
+    /// nothing; if the hook took a forged allow or deny in that instant, its
+    /// pickup report is the net (a forged "ask" is not reported: it only
+    /// sends the request to the CLI's own prompt).
+    ///
+    /// The name itself is what is asked, never what it points to: the
+    /// console's answers are regular files, so a symlink (dangling or not),
+    /// a directory or a FIFO there is foreign and is not opened.
+    pub fn foreign_answer(&self, id: &str) -> Option<String> {
+        if self.wrote_answer(id) {
+            return None;
+        }
+        let path = self
+            .session_dir
+            .join("approvals")
+            .join(format!("{id}.res.json"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Some("?".into()),
+        }
+        match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            read => Some(
+                read.ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v.get("decision").and_then(Value::as_str).map(String::from))
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        }
+    }
 }
 
 /// Make a directory private to the user (0700). Best effort; non-unix
@@ -2834,12 +2876,13 @@ fn approvals_watcher_loop(app: AppHandle, dir: PathBuf) {
             // the second net.
             if let Some(id) = name.strip_suffix(".res.json") {
                 let state = app.state::<AppState>();
-                if !state.hooks.wrote_answer(id) && seen.insert(format!("forged:{id}")) {
-                    let decision = fs::read_to_string(e.path())
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                        .and_then(|v| v.get("decision").and_then(Value::as_str).map(String::from))
-                        .unwrap_or_else(|| "?".into());
+                let key = format!("forged:{id}");
+                if seen.contains(&key) {
+                    continue;
+                }
+                // Listed is not the same as still there: see `foreign_answer`.
+                if let Some(decision) = state.hooks.foreign_answer(id) {
+                    seen.insert(key);
                     // Remove it before the hook's next poll when we can.
                     let _ = fs::remove_file(e.path());
                     on_forged_approval(&app, id, &decision, "nothing");
@@ -4511,6 +4554,90 @@ mod tests {
             disowned.len(),
             disowned[0]
         );
+    }
+
+    /// The watcher lists the approvals directory and asks about each answer
+    /// file afterwards. An answer of ours that left the disk in between (the
+    /// hook picked it up and reported it, or `respond` withdrew it) is not a
+    /// forged approval; an answer that is still there and is not ours is,
+    /// readable or not.
+    #[test]
+    fn an_answer_that_is_gone_when_the_watcher_asks_is_not_forged() {
+        let _env = crate::test_support::lock_env();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ac-gone-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", base.join("data"));
+        std::env::set_var("XDG_CACHE_HOME", base.join("cache"));
+        let hooks = HooksRuntime::new().unwrap();
+        let approvals = hooks.session_dir().join("approvals");
+        std::fs::create_dir_all(&approvals).unwrap();
+        let req_path = |id: &str| approvals.join(format!("{id}.req.json"));
+        let res_path = |id: &str| approvals.join(format!("{id}.res.json"));
+        let write_req = |id: &str| {
+            std::fs::write(
+                req_path(id),
+                json!({ "id": id, "ts": 1, "tool": "Bash", "input": { "command": "ls" } })
+                    .to_string(),
+            )
+            .unwrap();
+        };
+
+        // Ours and on disk: the watcher listed it and it is known.
+        let id = uuid::Uuid::new_v4().to_string();
+        write_req(&id);
+        hooks.respond(&id, "allow", None).unwrap();
+        assert_eq!(hooks.foreign_answer(&id), None);
+
+        // The hook picks it up (it deletes both files, then reports) before
+        // the watcher gets to ask about the file it listed.
+        std::fs::remove_file(req_path(&id)).unwrap();
+        std::fs::remove_file(res_path(&id)).unwrap();
+        assert_eq!(hooks.report_pickup(&id, "allow"), None, "a genuine pickup");
+        assert!(!hooks.wrote_answer(&id), "the report closed the entry");
+        assert_eq!(
+            hooks.foreign_answer(&id),
+            None,
+            "picked up and reported: nothing on disk, nothing forged"
+        );
+
+        // An answer `respond` withdrew (the hook gave up) leaves the same
+        // state behind: never recorded, nothing on disk.
+        let withdrawn = uuid::Uuid::new_v4().to_string();
+        assert_eq!(hooks.foreign_answer(&withdrawn), None);
+
+        // An answer the console did not write and that is still there is
+        // forged, whatever it says.
+        let forged = uuid::Uuid::new_v4().to_string();
+        write_req(&forged);
+        std::fs::write(
+            res_path(&forged),
+            json!({ "id": forged, "decision": "allow" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(hooks.foreign_answer(&forged).as_deref(), Some("allow"));
+        std::fs::write(res_path(&forged), "not json").unwrap();
+        assert_eq!(hooks.foreign_answer(&forged).as_deref(), Some("?"));
+
+        // A name that is not a regular file is foreign even when it points
+        // nowhere yet: the hook reads through a link, so a dangling one that
+        // read as "gone" could be filled in afterwards without the watcher
+        // ever being woken again.
+        #[cfg(unix)]
+        {
+            let linked = uuid::Uuid::new_v4().to_string();
+            write_req(&linked);
+            std::os::unix::fs::symlink(base.join("not-yet"), res_path(&linked)).unwrap();
+            assert_eq!(hooks.foreign_answer(&linked).as_deref(), Some("?"));
+        }
+        let dir = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir(res_path(&dir)).unwrap();
+        assert_eq!(hooks.foreign_answer(&dir).as_deref(), Some("?"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// SEGURIDAD-MOVIL F2: one request, one answer, and only ours. A second
