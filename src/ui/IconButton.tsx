@@ -22,7 +22,8 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
       aria-label={label}
       aria-pressed={active}
       className={cn(
-        "inline-flex items-center justify-center rounded-1 text-muted-foreground transition-colors dur-2",
+        // No box of its own: the icon is the control, the hover is its shape.
+        "inline-flex items-center justify-center rounded-1 border border-transparent bg-transparent p-0 text-muted-foreground transition-colors dur-2",
         "hover:bg-[var(--hover)] hover:text-foreground",
         "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
         "disabled:pointer-events-none disabled:opacity-50",
