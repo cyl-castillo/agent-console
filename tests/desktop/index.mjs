@@ -247,6 +247,14 @@ function markdown(report) {
     }
     lines.push("");
   }
+  const noted = report.checks.filter((c) => c.notes.length > 0);
+  if (noted.length > 0) {
+    lines.push("## What the checks measured and did not judge", "");
+    for (const c of noted) {
+      for (const n of c.notes) lines.push(`- \`${c.id}\`: ${esc(n)}`);
+    }
+    lines.push("");
+  }
   if (report.fatal) lines.push("## Suite error", "", "```", report.fatal, "```", "");
   return lines.join("\n");
 }
@@ -349,9 +357,15 @@ async function main() {
           screenshot: null,
           moreScreenshots: [],
           pageErrors: [],
+          notes: [],
         };
         ctx.carriedErrors = [];
         const prefix = `${String(index).padStart(2, "0")}-${check.id}`;
+        /// Something the check measured and does not judge: `ctx.note(text)`
+        /// puts it in the report next to the check, pass or fail.
+        ctx.note = (text) => {
+          entry.notes.push(String(text));
+        };
         /// Evidence of a state the check moves on from: `ctx.shot("label")`.
         ctx.shot = async (label) => {
           const file = `${prefix}-${label}.png`;

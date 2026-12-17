@@ -94,7 +94,14 @@ for name in claude codex opencode; do
 #!/usr/bin/env bash
 name="$(basename "$0")"
 if [[ "${1:-}" == "--version" ]]; then
-  echo "0.0.0 (desktop suite stub of $name)"
+  # The simulated claude says it is the oldest release that sends the model
+  # and the context window on its permission hook (2.1.345), so the
+  # application installs for it the hooks it installs for a real one of that
+  # age: the PermissionRequest approvals bridge among them, which a 0.0.0
+  # never gets. The other two stay at 0.0.0.
+  version="0.0.0"
+  [[ "$name" == "claude" ]] && version="2.1.345"
+  echo "$version (desktop suite stub of $name)"
   exit 0
 fi
 if [[ ! -t 0 ]]; then

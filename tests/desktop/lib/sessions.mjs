@@ -235,3 +235,63 @@ export async function reloadWithShellState(driver, ctx, state) {
   ctx.carriedErrors.push(...(await ctx.watchErrors(driver)));
   return driver.exec("return localStorage.getItem(arguments[0]);", SHELL_KEY);
 }
+
+/// Types one line into the terminal on screen under `region` and sends it:
+/// real key events on the field xterm reads its input from.
+export async function typeLine(driver, region, text) {
+  const input = await region.driver.exec(
+    `return Array.from(arguments[0].querySelectorAll(".xterm-helper-textarea")).find((t) => {
+       const x = t.closest(".xterm");
+       return x && x.getBoundingClientRect().height > 20;
+     }) || null;`,
+    region,
+  );
+  assert(input, "no terminal on screen to type into");
+  await input.focus();
+  if (text) await input.type(text);
+  await driver.press(Key.Enter);
+}
+
+/// The box of an element, in CSS pixels.
+export function box(driver, element) {
+  return driver.exec(
+    `const r = arguments[0].getBoundingClientRect();
+     return { top: r.top, bottom: r.bottom, width: r.width, height: r.height };`,
+    element,
+  );
+}
+
+/// What the shell's layout holds right now, as saved (localStorage).
+export async function savedShell(driver) {
+  const raw = await driver.exec("return localStorage.getItem(arguments[0]);", SHELL_KEY);
+  return raw ? JSON.parse(raw) : null;
+}
+
+/// Whether a person can read `words` under `element`: the words are in its
+/// text, and both ends of where they are drawn are painted by `element`
+/// (not cut away by a box that clips its overflow, not covered). Returns
+/// `{ present, readable }`.
+export function legible(driver, element, words) {
+  return driver.exec(
+    `const [root, words] = arguments;
+     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+       const at = node.nodeValue.indexOf(words);
+       if (at < 0) continue;
+       const range = document.createRange();
+       range.setStart(node, at);
+       range.setEnd(node, at + words.length);
+       const r = range.getBoundingClientRect();
+       if (r.width < 1 || r.height < 1) return { present: true, readable: false };
+       const y = r.top + r.height / 2;
+       const painted = (x) => {
+         const hit = document.elementFromPoint(x, y);
+         return Boolean(hit) && node.parentElement.contains(hit);
+       };
+       return { present: true, readable: painted(r.left + 1) && painted(r.right - 1) };
+     }
+     return { present: false, readable: false };`,
+    element,
+    words,
+  );
+}
