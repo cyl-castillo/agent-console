@@ -211,7 +211,8 @@ export class Driver {
 
   /// Polls `fn` until it returns something truthy and returns that; throws
   /// with `what` in the message when `timeoutMs` passes first.
-  async waitFor(fn, { timeoutMs = 8000, what = "condition", intervalMs = 120 } = {}) {
+  /// An error of the class `stopOn` thrown by `fn` ends the wait at once.
+  async waitFor(fn, { timeoutMs = 8000, what = "condition", intervalMs = 120, stopOn } = {}) {
     const deadline = Date.now() + timeoutMs;
     let lastError = null;
     for (;;) {
@@ -220,6 +221,7 @@ export class Driver {
         if (value) return value;
         lastError = null;
       } catch (err) {
+        if (stopOn && err instanceof stopOn) throw err;
         lastError = err;
       }
       if (Date.now() > deadline) {
@@ -284,6 +286,40 @@ export class Driver {
     ];
     await this.call("POST", "/actions", {
       actions: [{ type: "key", id: "keyboard", actions }],
+    });
+    await this.call("DELETE", "/actions");
+  }
+
+  /// Drags with the mouse: pressed at the centre of `element`, moved by
+  /// (dx, dy) in `steps` moves, released. Pointer actions, so the page gets
+  /// the pointer events a hand on the mouse gives it.
+  async dragBy(element, dx, dy, { steps = 6 } = {}) {
+    const moves = [];
+    for (let i = 1; i <= steps; i += 1) {
+      moves.push({
+        type: "pointerMove",
+        duration: 40,
+        origin: "pointer",
+        x: Math.round((dx * i) / steps) - Math.round((dx * (i - 1)) / steps),
+        y: Math.round((dy * i) / steps) - Math.round((dy * (i - 1)) / steps),
+      });
+    }
+    await this.call("POST", "/actions", {
+      actions: [
+        {
+          type: "pointer",
+          id: "mouse",
+          parameters: { pointerType: "mouse" },
+          actions: [
+            { type: "pointerMove", duration: 0, origin: element.toJSON(), x: 0, y: 0 },
+            { type: "pointerDown", button: 0 },
+            { type: "pause", duration: 60 },
+            ...moves,
+            { type: "pause", duration: 60 },
+            { type: "pointerUp", button: 0 },
+          ],
+        },
+      ],
     });
     await this.call("DELETE", "/actions");
   }

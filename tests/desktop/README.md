@@ -10,7 +10,7 @@ not test").
 
 ```
 npm run tauri build -- --debug --no-bundle   # once, and after every change
-npm run test:desktop                         # about 15 seconds
+npm run test:desktop                         # about 25 seconds
 ```
 
 `tests/desktop/run.sh [binary] [output-dir]` takes another binary (default
@@ -47,14 +47,40 @@ created itself is kept. The shell's layout is the webview's localStorage,
 which no seeder can write: the first stage plants the layout v0.102.0 saved
 just before it closes, so the second starts on it.
 
-| Check                                | What has to be true                                                                                                                                                                                                                                  |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sessions-load`                      | Every saved session of the project is listed under its name, stopped, with its branch, role and engine; the counts match; archived ones are in History; the other project's are not listed; no error is shown.                                       |
-| `session-stopped-shows-conversation` | Started on the layout v0.102.0 saved: clicking a stopped session shows the Conversation tab with its saved turns, without another click, and the Threads panel lists the project's sessions. A session with no turns says so.                        |
-| `session-stopped-clean-profile`      | The same with no saved layout at all (it is removed and the page loaded again).                                                                                                                                                                      |
-| `center-never-blank`                 | With a stopped session selected, hiding the terminal drawer with Ctrl+\` leaves something readable in the centre.                                                                                                                                    |
-| `session-new-stub`                   | After trusting the folder through its Inbox card, a new Claude session opens a terminal that shows what the CLI printed, and the process behind it is the simulated `claude` (read from `/proc`). Show chat and Hide chat work over a live terminal. |
-| `center-never-blank-live`            | The same as `center-never-blank` with that live session; then the simulated `claude` ends on one line of input.                                                                                                                                      |
+| Check                                | What has to be true                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessions-load`                      | Every saved session of the project is listed under its name, stopped, with its branch, role and engine; the counts match; archived ones are in History; the other project's are not listed; no error is shown.                                                                                                                                                                                                                                                         |
+| `session-stopped-shows-conversation` | Started on the layout v0.102.0 saved: clicking a stopped session shows the Conversation tab with its saved turns, without another click, and the Threads panel lists the project's sessions. A session with no turns says so.                                                                                                                                                                                                                                          |
+| `session-stopped-clean-profile`      | The same with no saved layout at all (it is removed and the page loaded again).                                                                                                                                                                                                                                                                                                                                                                                        |
+| `center-never-blank`                 | With a stopped session selected, hiding the terminal drawer with Ctrl+\` leaves something readable in the centre.                                                                                                                                                                                                                                                                                                                                                      |
+| `session-new-stub`                   | After trusting the folder through its Inbox card, a new Claude session opens a terminal that shows what the CLI printed, and the process behind it is the simulated `claude` (read from `/proc`). Show chat and Hide chat work over a live terminal.                                                                                                                                                                                                                   |
+| `center-never-blank-live`            | The same as `center-never-blank` with that live session; then the simulated `claude` ends on one line of input.                                                                                                                                                                                                                                                                                                                                                        |
+| `session-resume-restores-terminal`   | Started again on a planted layout (chat shown, drawer at 40 %): a stopped session shows its conversation and a one-line "exited" strip; "Resume session" starts the simulated `claude` with `--resume` and the terminal comes back at the saved height; dragging the separator with the mouse changes the height and the saved value, down to the minimum; ending the shell gives the centre back to the conversation.                                                 |
+| `approval-records-model`             | The `PermissionRequest` command the application installed in the run's `~/.claude/settings.json` is run as Claude runs it, with the session's own environment and a payload on stdin: the request shows in the Inbox, "Approve once" answers the hook with an allow, and the ledger on disk holds the request (with the model and context window the payload reported, or neither when it reported none) and the decision, in a chain that verifies here and in Proof. |
+
+The last two checks send no prompt and start no agent either, but they go
+further than a session that prints one line:
+
+- `session-resume-restores-terminal` writes an empty transcript for the seeded
+  session under the run's `~/.claude/projects/`, because the console only
+  passes `--resume` for a conversation Claude has on disk.
+- `approval-records-model` stands in for Claude at one point: it runs the hook
+  commands itself (`UserPromptSubmit` to open a turn, then `PermissionRequest`
+  twice). The commands are read from the settings the application wrote, the
+  environment from `/proc/<pid>/environ` of the simulated `claude` the
+  application started, and the payloads have the shape of the fixtures in
+  `src-tauri/fixtures/hooks/` plus `model` and
+  `context_window.context_window_size` as the tests of the hook bridge write
+  them. No payload captured from a real Claude 2.1.345 exists in the
+  repository, so the shape of those two fields is the one the code expects,
+  not one seen in the wild.
+
+For the application to install that hook at all, the simulated `claude`
+answers `--version` with 2.1.345; `codex` and `opencode` stay at 0.0.0.
+
+A check can also leave a note in the report (`ctx.note(text)`): something it
+measured and does not judge, such as whether a value Proof holds can be read
+at the width the column has.
 
 A check also fails when the page raised an uncaught error, a rejected promise
 or a `console.error` while it ran; they are listed in the report. What the
@@ -79,10 +105,11 @@ version and commit the binary logged on start-up), one screenshot per check
   `opencode` first in the run's PATH (scripts that answer `--version`, and on
   a terminal print one line and wait for one), so no real agent runs, nobody
   signs in and no quota is spent: the doctor reports the simulated versions,
-  and the one session a check starts runs the simulated `claude`. No prompt
-  is sent. Turns, approvals and the ledger as an agent writes them are
-  covered by the Rust and store tests; the conversation shown here is
-  rendered from seeded ledger lines.
+  and the sessions the checks start run the simulated `claude`. No prompt
+  is sent. Turns and the ledger as an agent writes them are covered by the
+  Rust and store tests; the conversation shown here is rendered from seeded
+  ledger lines, and the one approval path exercised is driven by hook
+  payloads the suite writes, not by an agent.
 - **Windows and macOS.** `tauri-driver` has no macOS backend, and this
   wrapper is Linux-only.
 - **How it looks.** Screenshots are kept as evidence, not compared; that is
@@ -153,8 +180,8 @@ export async function run(driver, ctx) {
   it the check runs on the new install.
 - `ctx` carries `root` (the temporary directory), `projectDir`,
   `projectName`, `hostTools`, `stubBin` (where the simulated CLIs are),
-  `seed` (what the seeder wrote, in the seeded stage) and `shot(label)` for
-  an extra screenshot.
+  `seed` (what the seeder wrote, in the seeded stage), `shot(label)` for
+  an extra screenshot and `note(text)` for a line in the report.
 - Before anything that starts a session, check that `claude` resolves to the
   simulated one (`session-new-stub` shows how). Never sign in or send a prompt.
 - `DESKTOP_TEST_KEEP=1` keeps the temporary directory after the run, to look
