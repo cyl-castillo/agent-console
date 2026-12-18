@@ -49,7 +49,9 @@ const step = (steps, title) => {
 /// verified. Sends no prompt and starts no agent. Leaves the app on Proof.
 export async function run(driver) {
   let dialog = await openGuide(driver);
-  const text = await dialog.text();
+  // The section labels are drawn in capitals by the stylesheet: read the
+  // words as written, not as rendered.
+  const text = await driver.exec("return arguments[0].textContent", dialog);
   assert(text.includes("Your first verified turn"), "the first section is not the verified turn");
 
   let steps = await driver.exec(STEPS, dialog);
