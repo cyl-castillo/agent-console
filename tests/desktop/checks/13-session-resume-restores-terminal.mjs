@@ -130,6 +130,18 @@ export async function run(driver, ctx) {
     timeoutMs: 20000,
     what: `"${READY}" in the terminal of the resumed session`,
   });
+  // What the session printed before is still there, above what it prints
+  // now: the replayed scrollback, then the "resumed" divider, then the CLI.
+  // (Nothing may be written on top of the old lines.)
+  {
+    const rows = await terminalLines(driver, terminal);
+    const at = (words) => rows.findIndex((line) => line.includes(words));
+    const [old, divider, ready] = [at(MARK.scrollback), at("── resumed ──"), at(READY)];
+    assert(
+      old >= 0 && divider > old && ready > divider,
+      `resumed: the terminal does not show the saved scrollback ("${MARK.scrollback}", row ${old}), then "── resumed ──" (row ${divider}), then "${READY}" (row ${ready}). Its rows: ${JSON.stringify(rows)}`,
+    );
+  }
   const running = await agentProcesses(ctx.root);
   assert(
     running.length === 1 && running[0].argv.slice(0, 2).includes(stub),
