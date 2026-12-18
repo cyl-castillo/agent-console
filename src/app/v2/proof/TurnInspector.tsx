@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { useProofStore } from "../../../stores/proofStore";
 import { useShellStore } from "../../../stores/shellStore";
 import { unreadableNewerFormatSeq } from "../../../lib/chainStatus";
@@ -13,8 +14,9 @@ const fmt = (ts: number) =>
   });
 
 /// The selected turn's events, as the ledger holds them: sequence, time,
-/// kind, actor, the hash link, and the payload keys. Enough to see what was
-/// recorded without leaving the map; the Ledger view below has the export.
+/// kind, actor, the hash link, and each payload key with its value (long
+/// values shortened, the pairs wrapping so none is cut off). Enough to see what
+/// was recorded without leaving the map; the Ledger view below has the export.
 export function TurnInspector() {
   const turnId = useShellStore((s) => s.selectedTurnId);
   const events = useProofStore((s) => s.events);
@@ -33,7 +35,15 @@ export function TurnInspector() {
   const first = mine[0];
   const last = mine[mine.length - 1];
   return (
-    <div className="flex flex-col gap-2 p-3 font-sans text-body" data-testid="turn-inspector">
+    // It scrolls by itself (the shell around it clips), and takes focus so
+    // the arrow keys scroll it: a long turn's last events stay in reach.
+    <div
+      className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3 font-sans text-body focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      data-testid="turn-inspector"
+      role="region"
+      aria-label={`Events of turn ${turnId}`}
+      tabIndex={0}
+    >
       <div className="flex flex-wrap items-center gap-1.5">
         <Chip mono>{turnId}</Chip>
         <Chip tone={report?.ok ? "ok" : report ? "danger" : "neutral"}>
@@ -73,21 +83,30 @@ export function TurnInspector() {
                 <span className="ml-auto font-code">{e.hash.slice(0, 8)}…</span>
               </div>
               {keys.length > 0 && (
-                <div className="mt-1 truncate font-code text-caption text-foreground">
-                  {keys
-                    .map((k) => {
-                      const v = (e.payload as Record<string, unknown>)[k];
-                      const text =
-                        typeof v === "string"
-                          ? v
-                          : Array.isArray(v)
-                            ? `[${v.length}]`
-                            : typeof v === "object" && v
-                              ? "{…}"
-                              : String(v);
-                      return `${k}: ${text.length > 60 ? `${text.slice(0, 60)}…` : text}`;
-                    })
-                    .join(" · ")}
+                // One pair per item, wrapping: a row cut at the column's edge
+                // hid whatever came after the first long value (the model of
+                // an approval request, behind its approvalId).
+                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-code text-caption text-foreground">
+                  {keys.map((k) => {
+                    const v = (e.payload as Record<string, unknown>)[k];
+                    const text =
+                      typeof v === "string"
+                        ? v
+                        : Array.isArray(v)
+                          ? `[${v.length}]`
+                          : typeof v === "object" && v
+                            ? "{…}"
+                            : String(v);
+                    // The space is not painted between flex items; it keeps
+                    // the pairs apart for whoever reads or copies the text.
+                    return (
+                      <Fragment key={k}>
+                        <span className="min-w-0 wrap-anywhere">
+                          {`${k}: ${text.length > 60 ? `${text.slice(0, 60)}…` : text}`}
+                        </span>{" "}
+                      </Fragment>
+                    );
+                  })}
                 </div>
               )}
             </li>

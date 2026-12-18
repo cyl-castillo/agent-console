@@ -323,6 +323,30 @@ test("v2 proof: the ledger map selects a turn into the inspector", async ({ page
   await expect(page.getByTestId("inspector")).toContainText("Turn");
   await expect(page.getByTestId("turn-inspector")).toContainText("turn-002");
   await expect(page.getByTestId("turn-inspector")).toContainText("commit");
+  // No event's payload is cut at the column's edge: the pairs wrap.
+  const cut = await page
+    .getByTestId("turn-inspector")
+    .evaluate(
+      (root) =>
+        Array.from(root.querySelectorAll("li > div")).filter(
+          (el) => el.scrollWidth > el.clientWidth + 1,
+        ).length,
+    );
+  expect(cut).toBe(0);
+  // In a short window the panel scrolls by itself: the last event is reached
+  // with the keyboard, not clipped by the shell.
+  await page.setViewportSize({ width: 1280, height: 420 });
+  const panel = page.getByTestId("turn-inspector");
+  await panel.focus();
+  await page.keyboard.press("End");
+  await expect
+    .poll(() =>
+      panel.evaluate(
+        (el) => el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1,
+      ),
+    )
+    .toBe(true);
+  await expect(panel.locator("ol > li").last()).toBeInViewport();
 });
 
 test("v2 sessions list: grouped by attention, WIP visible, files under Preview", async ({
