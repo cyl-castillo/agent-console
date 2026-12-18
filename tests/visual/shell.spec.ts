@@ -1520,6 +1520,21 @@ test("the setup wizard steps aside for the install terminal and comes back", asy
   await expect(page.getByRole("dialog")).toHaveCount(1);
 });
 
+test("the guide's first path ends at a verified turn and its proof", async ({ page }) => {
+  await openV2(page, "app-v2--sessions");
+  await fire(page, "ac:open-getting-started");
+  const guide = page.getByRole("dialog");
+  await expect(guide).toContainText("Your first verified turn");
+  // The verdict comes before permissions; the Advisor and skills are no
+  // longer on the way to it.
+  const text = (await guide.textContent()) ?? "";
+  const at = (label: string) => text.indexOf(label);
+  expect(at("Get a turn verified")).toBeGreaterThan(at("Send your first prompt"));
+  expect(at("See the proof behind it")).toBeGreaterThan(at("Get a turn verified"));
+  expect(at("Review your permissions")).toBeGreaterThan(at("See the proof behind it"));
+  expect(at("Generate skills with the Advisor")).toBeGreaterThan(at("Optional next steps"));
+});
+
 test("the guide closes when its doctor opens an install terminal", async ({ page }) => {
   await openV2(page, "app-v2--sessions");
   await withMissing(page, "codex", "npm install -g @openai/codex");
