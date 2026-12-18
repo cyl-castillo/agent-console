@@ -49,9 +49,7 @@ function Section({
 }) {
   return (
     <section className="flex flex-col gap-1" data-testid={testId}>
-      <h3 className="m-0 font-sans text-caption font-semibold uppercase tracking-wide text-faint-foreground">
-        {title}
-      </h3>
+      <h3 className="m-0 font-sans text-small font-medium text-muted-foreground">{title}</h3>
       {children}
     </section>
   );
@@ -119,11 +117,11 @@ export function TurnDetail() {
     );
   const ctx = live && (live.contextUsed ?? 0) > 0 ? fmtTokens(live.contextUsed ?? 0) : null;
   return (
-    <div className="flex flex-col gap-3 p-3 font-sans text-body" data-testid="turn-detail">
+    <div className="flex flex-col gap-4 p-3 font-sans text-body" data-testid="turn-detail">
       <div className="flex flex-wrap items-center gap-1.5 text-caption text-muted-foreground">
-        <span className="font-code tabular-nums">{fmtTime(turn.ts)}</span>
+        <span className="tabular-nums">{fmtTime(turn.ts)}</span>
         <span>·</span>
-        <span className="font-code tabular-nums">
+        <span className="tabular-nums">
           {isLive ? "working…" : fmtDuration((turn.endTs ?? turn.ts) - turn.ts)}
         </span>
         {turn.model && <Chip mono>{turn.model}</Chip>}
@@ -357,10 +355,7 @@ export function TurnDetail() {
           </div>
         </Section>
       )}
-      <div
-        className="flex flex-wrap gap-1 border-t border-border pt-2"
-        data-testid="detail-actions"
-      >
+      <div className="-mx-1 flex flex-wrap" data-testid="detail-actions">
         <Button
           size="sm"
           variant="ghost"
