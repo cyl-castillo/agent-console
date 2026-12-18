@@ -1533,6 +1533,11 @@ test("the guide's first path ends at a verified turn and its proof", async ({ pa
   expect(at("See the proof behind it")).toBeGreaterThan(at("Get a turn verified"));
   expect(at("Review your permissions")).toBeGreaterThan(at("See the proof behind it"));
   expect(at("Generate skills with the Advisor")).toBeGreaterThan(at("Optional next steps"));
+  // From Sessions, with Turns already the remembered tab, the button still
+  // has to take the shell to Proof.
+  await guide.getByRole("button", { name: /^Open Proof/ }).click();
+  await expect(guide).toBeHidden();
+  await expect(page.getByTestId("rail-proof")).toHaveAttribute("aria-current", "page");
 });
 
 test("the guide closes when its doctor opens an install terminal", async ({ page }) => {

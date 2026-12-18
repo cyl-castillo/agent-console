@@ -131,6 +131,9 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
           onClick: () => {
             onboarding.markVisitedProof();
             onJumpToTab("turns");
+            // Turns is the tab a project starts on: setting it again changes
+            // nothing, so the shell would stay where it was. Go there.
+            useShellStore.getState().goTo("proof");
             onClose();
           },
         },
