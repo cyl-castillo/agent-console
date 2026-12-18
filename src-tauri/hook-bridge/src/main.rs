@@ -1188,6 +1188,10 @@ fn record_if_deferred(
 /// contradict it. Removing `inject-port.json` used to be enough to get a
 /// forged allow honoured.
 ///
+/// An answer the console wrote and took back because the request was closing
+/// (`"withdrawn": true`, no `forged` member) is one of those: whoever
+/// answered was told it was not delivered, so an allow is not honoured.
+///
 /// A `deny` needs no confirmation: honouring one nobody wrote blocks a tool,
 /// it never runs one. Whoever can read the port file can also stand in for
 /// the console; that is the engine sandbox's job to prevent, not this check's.
@@ -1197,7 +1201,14 @@ fn confirm_pickup(decision: Option<Value>, id: &str) -> Option<Value> {
     if d != "allow" && d != "deny" {
         return Some(res);
     }
-    let body = json!({ "id": id, "decision": d }).to_string();
+    // The nonce is the one the answer carried: it lets the console tell the
+    // answer it wrote and took back as the request was closing from another
+    // one put at that name.
+    let mut body = json!({ "id": id, "decision": d });
+    if let Some(nonce) = res.get("nonce").and_then(|v| v.as_str()) {
+        body["nonce"] = json!(nonce);
+    }
+    let body = body.to_string();
     let reply = inject_target().and_then(|(port, token)| {
         post_loopback(
             "/approval/pickup",
@@ -3182,6 +3193,15 @@ mod tests {
             confirm_pickup(Some(allow.clone()), "x").unwrap(),
             unconfirmed
         );
+        // The console wrote it and took it back as the request was closing:
+        // not forged, and not confirmed either.
+        write_port_file_for_test(&dir, server(r#"{"ok":true,"withdrawn":true}"#), "sekrit");
+        assert_eq!(
+            confirm_pickup(Some(allow.clone()), "x").unwrap(),
+            unconfirmed
+        );
+        write_port_file_for_test(&dir, server(r#"{"ok":true,"withdrawn":true}"#), "sekrit");
+        assert_eq!(confirm_pickup(Some(deny.clone()), "x").unwrap(), deny);
         write_port_file_for_test(&dir, server(r#"{"ok":false}"#), "sekrit");
         assert_eq!(
             confirm_pickup(Some(allow.clone()), "x").unwrap(),
