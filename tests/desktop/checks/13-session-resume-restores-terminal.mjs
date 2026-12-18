@@ -130,6 +130,18 @@ export async function run(driver, ctx) {
     timeoutMs: 20000,
     what: `"${READY}" in the terminal of the resumed session`,
   });
+  // What the session printed before is still there, above what it prints
+  // now: the replayed scrollback, then the "resumed" divider, then the CLI.
+  // (Nothing may be written on top of the old lines.)
+  {
+    const rows = await terminalLines(driver, terminal);
+    const at = (words) => rows.findIndex((line) => line.includes(words));
+    const [old, divider, ready] = [at(MARK.scrollback), at("── resumed ──"), at(READY)];
+    assert(
+      old >= 0 && divider > old && ready > divider,
+      `resumed: the terminal does not show the saved scrollback ("${MARK.scrollback}", row ${old}), then "── resumed ──" (row ${divider}), then "${READY}" (row ${ready}). Its rows: ${JSON.stringify(rows)}`,
+    );
+  }
   const running = await agentProcesses(ctx.root);
   assert(
     running.length === 1 && running[0].argv.slice(0, 2).includes(stub),
@@ -233,10 +245,16 @@ export async function run(driver, ctx) {
     floor.now >= MIN_PX - 1,
     `dragged past the bottom: the drawer is ${floor.now} px tall, under its ${MIN_PX} px minimum`,
   );
-  assert(
-    await shows(driver, terminal, READY),
-    "at its minimum height the terminal no longer shows what the CLI printed",
-  );
+  // The terminal fits its rows to the new height 800 ms after the drag ends
+  // (`scheduleFit` in Terminal.tsx), and only then scrolls its last lines
+  // back into view: what the CLI printed is under the saved scrollback, not
+  // on the first rows. The fit is skipped while the window has no focus, so
+  // a failure says whether it had.
+  const focused = await driver.exec("return document.hasFocus();");
+  await driver.waitFor(() => shows(driver, terminal, READY), {
+    timeoutMs: 5000,
+    what: `the terminal at its minimum height to show what the CLI printed, once it has fitted its rows (window focused: ${focused})`,
+  });
   await ctx.shot("dragged-to-minimum");
 
   // ---- Stop: the simulated claude ends on a line, then the shell on `exit`.
