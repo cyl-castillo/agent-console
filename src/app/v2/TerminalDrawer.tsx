@@ -1,7 +1,15 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import {
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
 import { Maximize2, Minimize2, PanelBottomClose, PanelBottomOpen } from "lucide-react";
 import { Terminal } from "../../components/Terminal";
 import { cn } from "@/lib/cn";
+import { DRAG_SLOP_PX, pctFromKey, pctFromPointer } from "../../lib/drawerResize";
 import { chatFolded, DRAWER_LIMITS, useShellStore } from "../../stores/shellStore";
 import { useTerminalsStore, type TerminalSession } from "../../stores/terminalsStore";
 import { useUIStore } from "../../stores/uiStore";
@@ -18,7 +26,8 @@ import { Tooltip } from "../../ui/Tooltip";
 /// The PTYs, mounted once and for the session's whole life (a closed drawer
 /// only hides them). The terminal is the stage: it takes the whole centre
 /// by default, and the rendered conversation is the companion one click
-/// away ("Show chat"), above it. Drag the strip to resize; Ctrl+` hides.
+/// away ("Show chat"), above it. Drag the strip to resize, or use the arrow
+/// keys on its separator; Ctrl+` hides.
 export function TerminalDrawer({
   liveTerminals,
   activeTerminal,
@@ -54,7 +63,11 @@ export function TerminalDrawer({
   const resume = useTerminalsStore((s) => s.resume);
   const [dragging, setDragging] = useState(false);
   const pending = useRef<number | null>(null);
+  // Where the strip was pressed: the pointer's y, and how far that is below
+  // the drawer's top edge. The edge follows the pointer from there.
+  const grab = useRef<{ y: number; offset: number } | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const stackId = useId();
 
   const startDrag = (e: ReactPointerEvent<HTMLElement>) => {
     if (chatCollapsed || !terminalLive) return;
@@ -62,13 +75,19 @@ export function TerminalDrawer({
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     pending.current = null;
+    const top = sectionRef.current?.getBoundingClientRect().top ?? e.clientY;
+    grab.current = { y: e.clientY, offset: e.clientY - top };
   };
   const moveDrag = (e: ReactPointerEvent<HTMLElement>) => {
-    if (!dragging) return;
+    if (!dragging || !grab.current) return;
+    // No button held: the press ended somewhere this strip did not hear of.
+    if (e.buttons === 0) return cancelDrag();
+    // A press that has not travelled is a click, not a drag: nothing moves.
+    if (pending.current === null && Math.abs(e.clientY - grab.current.y) < DRAG_SLOP_PX) return;
     const box = containerRef?.current?.getBoundingClientRect();
-    if (!box || box.height === 0) return;
-    const [min, max] = DRAWER_LIMITS;
-    const p = Math.max(min, Math.min(max, ((box.bottom - e.clientY) / box.height) * 100));
+    if (!box) return;
+    const p = pctFromPointer(e.clientY, grab.current.offset, box, DRAWER_LIMITS);
+    if (p === null) return;
     pending.current = p;
     if (sectionRef.current) sectionRef.current.style.height = `${p}%`;
   };
@@ -76,9 +95,57 @@ export function TerminalDrawer({
     if (!dragging) return;
     e.currentTarget.releasePointerCapture?.(e.pointerId);
     setDragging(false);
-    if (sectionRef.current) sectionRef.current.style.removeProperty("height");
-    if (pending.current !== null) setDrawerPct(pending.current);
+    // Only a drag wrote the height by hand; a click left it alone. Leave what
+    // React will render for the saved value: when a drag ends on the height it
+    // started from nothing re-renders, and a removed height would stay removed.
+    if (pending.current !== null) {
+      setDrawerPct(pending.current);
+      restoreHeight();
+    }
     pending.current = null;
+    grab.current = null;
+  };
+  // The height a drag wrote by hand goes back to what React renders: the
+  // saved percentage while the drawer still resizes, none once it does not
+  // (the session ended or the drawer was hidden with the strip held).
+  const restoreHeight = () => {
+    const el = sectionRef.current;
+    if (!el) return;
+    const s = useShellStore.getState();
+    if (s.drawerOpen && !chatFolded(s, terminalLive) && terminalLive) {
+      el.style.height = `${s.drawerPct}%`;
+    } else el.style.removeProperty("height");
+  };
+  // A press the system took away (pointercancel) saves nothing.
+  const cancelDrag = () => {
+    setDragging(false);
+    if (pending.current !== null) restoreHeight();
+    pending.current = null;
+    grab.current = null;
+  };
+  // The smallest percentage that still changes the height: under it the
+  // drawer's minimum in px (`min-h-40`) is what shows.
+  const floorPct = () => {
+    const h = containerRef?.current?.getBoundingClientRect().height ?? 0;
+    return h > 0
+      ? Math.min(DRAWER_LIMITS[1], Math.max(DRAWER_LIMITS[0], Math.ceil((160 / h) * 100)))
+      : DRAWER_LIMITS[0];
+  };
+  // The same resize without a mouse: the separator takes focus, the arrows
+  // move its edge a step, Home and End go to the limits, Enter resets (what
+  // a double-click does).
+  const keyResize = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      setDrawerPct(null);
+      return;
+    }
+    const floor = floorPct();
+    const next = pctFromKey(e.key, Math.max(pct, floor), [floor, DRAWER_LIMITS[1]]);
+    if (next === null) return;
+    e.preventDefault();
+    setDrawerPct(next);
   };
 
   const waiting = sessionWaiting({
@@ -117,16 +184,30 @@ export function TerminalDrawer({
         onPointerDown={startDrag}
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
+        onPointerCancel={cancelDrag}
         onDoubleClick={() => sized && setDrawerPct(null)}
-        title={sized ? "Drag to resize · double-click to reset" : undefined}
+        title={
+          sized
+            ? "Drag or use the arrow keys to resize · double-click or Enter to reset"
+            : undefined
+        }
       >
         {/* The grip is the separator; the buttons are its neighbours, not
-            its children (a separator may not contain focusable content). */}
+            its children (a separator may not contain focusable content).
+            While it resizes it takes focus and says where it is. */}
         <div
-          className="flex min-w-0 flex-1 items-center gap-2 self-stretch"
+          className="flex min-w-0 flex-1 items-center gap-2 self-stretch focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
           role={sized ? "separator" : undefined}
           aria-orientation={sized ? "horizontal" : undefined}
           aria-label={sized ? "Resize the terminal" : undefined}
+          aria-controls={sized ? stackId : undefined}
+          aria-valuenow={sized ? pct : undefined}
+          aria-valuemin={sized ? DRAWER_LIMITS[0] : undefined}
+          aria-valuemax={sized ? DRAWER_LIMITS[1] : undefined}
+          aria-valuetext={sized ? `Terminal ${pct}% of the height` : undefined}
+          tabIndex={sized ? 0 : undefined}
+          onKeyDown={sized ? keyResize : undefined}
+          data-testid="drawer-separator"
         >
           <span className="font-medium text-foreground">Terminal</span>
           {activeTerminal && <span className="truncate">{activeTerminal.name}</span>}
@@ -206,7 +287,11 @@ export function TerminalDrawer({
           )}
         </div>
       )}
-      <div className="terminals-stack" style={{ display: activeStopped ? "none" : undefined }}>
+      <div
+        id={stackId}
+        className="terminals-stack"
+        style={{ display: activeStopped ? "none" : undefined }}
+      >
         {liveTerminals.map((s) => (
           <Terminal key={s.id} session={s} visible={shown && open && s.id === activeId} />
         ))}
