@@ -15,7 +15,7 @@ import {
 
 export const id = "approval-records-model";
 export const title =
-  "A permission request reaches the Inbox, is approved there, and the ledger records the model and context window the engine reported, or none when it reported none";
+  "A permission request reaches the Inbox, is approved there, the ledger records the model and context window the engine reported, or none when it reported none, and Proof shows both where they can be read";
 export const stage = "seeded";
 
 const READY = "DESKTOP-SUITE-STUB-CLAUDE ready";
@@ -268,8 +268,10 @@ export async function run(driver, ctx) {
       `Proof shows a model or a window for seq ${event.seq} (${event.kind}), whose ledger line has none: ${text}`,
     );
   }
-  // The row is one line, cut where the column ends. Whether a person can
-  // read the two values there is measured and reported, not judged here.
+  // The row wraps its pairs: both values have to be painted where a person
+  // can read them, at the width the Inspector has (it used to be one line
+  // cut where the column ends, with the model past the cut).
+  await driver.exec('arguments[0].scrollIntoView({ block: "center" });', shown.row);
   const readable = {
     model: (await legible(driver, shown.row, `model: ${MODEL}`)).readable,
     window: (await legible(driver, shown.row, `contextWindow: ${WINDOW}`)).readable,
@@ -278,8 +280,9 @@ export async function run(driver, ctx) {
     "return Math.round(arguments[0].getBoundingClientRect().width);",
     inspector,
   );
-  ctx.note(
-    `Proof, Inspector (${column} px wide), row of the approval request: the model is ${readable.model ? "readable" : "in the row but cut off, not readable"}; the context window is ${readable.window ? "readable" : "in the row but cut off, not readable"}. The row has no tooltip and does not wrap.`,
+  assert(
+    readable.model && readable.window,
+    `Proof, Inspector (${column} px wide), row of the approval request: the model is ${readable.model ? "readable" : "in the row but cut off, not readable"}; the context window is ${readable.window ? "readable" : "in the row but cut off, not readable"}`,
   );
   await ctx.shot("proof-turn");
   // The Turns view names the tool and the decision of each, not the model.
