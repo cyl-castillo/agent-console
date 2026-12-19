@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { assert } from "../lib/assert.mjs";
 import { agentProcesses } from "../lib/processes.mjs";
 import { MARK } from "../lib/seed.mjs";
+import { Key } from "../lib/webdriver.mjs";
 import {
   assertConversationShown,
   assertNoAlert,
@@ -21,7 +22,7 @@ import {
 
 export const id = "session-resume-restores-terminal";
 export const title =
-  "Resuming a stopped session brings its terminal back at the saved height; the separator resizes it; stopping gives the centre back to the conversation";
+  "Resuming a stopped session brings its terminal back at the saved height; the separator resizes it with the mouse and with the keyboard; stopping gives the centre back to the conversation";
 export const stage = "seeded";
 
 const READY = "DESKTOP-SUITE-STUB-CLAUDE ready";
@@ -47,6 +48,8 @@ const PLANTED = {
 const [MIN_PCT, MAX_PCT] = [25, 90];
 const MIN_PX = 160;
 const DRAG = 120;
+/// `KEY_STEP_PCT` in src/lib/drawerResize.ts: one arrow key on the separator.
+const KEY_STEP = 5;
 
 const near = (a, b, tolerance) => Math.abs(a - b) <= tolerance;
 /// The line is looked for inside the rows: on a resume the shell's echo of
@@ -175,16 +178,22 @@ export async function run(driver, ctx) {
   // ---- The separator, dragged with the mouse.
   const pctOf = (px) => Math.round((px / H) * 100);
   const heightOf = (pct) => Math.max(MIN_PX, (H * pct) / 100);
-  // The drawer's top edge goes to where the pointer is, not to where the
-  // pointer is minus where the strip was grabbed: pressing in the middle of
-  // the strip already costs half its height. Measured, and reported as found.
+  // The drawer's top edge follows the pointer from where the strip was
+  // pressed: a drag of N px changes the height by N px, and a press that does
+  // not travel changes nothing (it used to cost half the strip's height).
   const strip = await driver.css('[data-testid="drawer-strip"]');
-  const grab = (await box(driver, strip)).height / 2;
+  await driver.dragBy(separator, 0, 0);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const pressed = (await box(driver, terminal)).height;
+  assert(
+    near(pressed, resumed, 1) && (await savedShell(driver)).drawerPct === PLANTED_PCT,
+    `pressing the separator without moving: the drawer went from ${resumed} to ${pressed} px (saved ${(await savedShell(driver)).drawerPct}%)`,
+  );
   const drag = async (dy, what) => {
     const from = (await box(driver, terminal)).height;
     const fromPct = (await savedShell(driver)).drawerPct;
     await driver.dragBy(separator, 0, dy);
-    const wantPct = Math.max(MIN_PCT, Math.min(MAX_PCT, pctOf(from - dy - grab)));
+    const wantPct = Math.max(MIN_PCT, Math.min(MAX_PCT, pctOf(from - dy)));
     const saved = await driver.waitFor(
       async () => {
         const s = await savedShell(driver);
@@ -209,12 +218,41 @@ export async function run(driver, ctx) {
     );
     return { from, now, pct: saved.drawerPct };
   };
+  // ---- The separator, with the keyboard: it takes focus, says where it is,
+  // and the arrows move its edge one step each way.
   const focusable = await driver.exec(
     "arguments[0].focus(); return document.activeElement === arguments[0];",
     separator,
   );
-  ctx.note(
-    `The separator "Resize the terminal" ${focusable ? "takes focus" : "cannot take focus: there is no keyboard way to resize the terminal, only the mouse"}. Pressing it moves the drawer's top edge to the pointer: a press in the middle of the strip already shrinks the drawer by ${grab} px before any movement.`,
+  assert(
+    focusable,
+    'the separator "Resize the terminal" cannot take focus: there is no keyboard way to resize the terminal',
+  );
+  assert(
+    (await separator.attr("aria-valuenow")) === String(PLANTED_PCT),
+    `the focused separator says ${await separator.attr("aria-valuenow")}, the drawer is at ${PLANTED_PCT}%`,
+  );
+  const key = async (name, wantPct) => {
+    await driver.press(name);
+    await driver.waitFor(async () => (await savedShell(driver)).drawerPct === wantPct, {
+      timeoutMs: 4000,
+      what: `the saved drawer height to be ${wantPct}% after the key on the separator (window focused: ${await driver.exec("return document.hasFocus();")})`,
+    });
+    await driver.waitFor(
+      async () => near((await box(driver, terminal)).height, heightOf(wantPct), 2),
+      { timeoutMs: 4000, what: `the drawer to be the ${heightOf(wantPct)} px of ${wantPct}%` },
+    );
+    assert(
+      (await separator.attr("aria-valuenow")) === String(wantPct),
+      `after the key the separator says ${await separator.attr("aria-valuenow")}, the drawer is at ${wantPct}%`,
+    );
+  };
+  await key(Key.ArrowUp, PLANTED_PCT + KEY_STEP);
+  await ctx.shot("keyboard-up");
+  await key(Key.ArrowDown, PLANTED_PCT);
+  assert(
+    await driver.exec("return document.activeElement === arguments[0];", separator),
+    "the separator lost focus after resizing with the keyboard",
   );
   const up = await drag(-DRAG, "dragged up");
   assert(
@@ -228,8 +266,8 @@ export async function run(driver, ctx) {
     `dragged ${DRAG} px down: the drawer went from ${down.from} to ${down.now} px`,
   );
   assert(
-    near(down.now, resumed - 2 * grab, H / 50 + 2),
-    `up and down by the same ${DRAG} px: started at ${resumed} px, ended at ${down.now} px (two grabs of ${grab} px expected)`,
+    near(down.now, resumed, H / 50 + 2),
+    `up and down by the same ${DRAG} px: started at ${resumed} px, ended at ${down.now} px`,
   );
   // Far past the bottom: it stops at the minimum instead of closing.
   // (As far as the window goes: WebDriver refuses a move outside it.)
