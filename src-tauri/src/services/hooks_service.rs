@@ -2968,12 +2968,15 @@ fn now_ms_i64() -> i64 {
 fn approvals_watcher_loop(app: AppHandle, dir: PathBuf) {
     let (watcher, rx, interval) = dir_wake_source(&dir, Duration::from_millis(100));
     let mut seen: HashSet<String> = HashSet::new();
+    // Foreign answers reported so far: id → the decision that was reported.
+    let mut forged: HashMap<String, String> = HashMap::new();
     loop {
         await_wake(&rx, interval, watcher.is_some());
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         let mut current: HashSet<String> = HashSet::new();
+        let mut answers: HashSet<String> = HashSet::new();
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             // SEGURIDAD-MOVIL F2: an answer file this console did not write
@@ -2982,16 +2985,14 @@ fn approvals_watcher_loop(app: AppHandle, dir: PathBuf) {
             // the second net.
             if let Some(id) = name.strip_suffix(".res.json") {
                 let state = app.state::<AppState>();
-                let key = format!("forged:{id}");
-                if seen.contains(&key) {
-                    continue;
-                }
+                answers.insert(id.to_string());
                 // Listed is not the same as still there: see `foreign_answer`.
                 if let Some(decision) = state.hooks.foreign_answer(id) {
-                    seen.insert(key);
                     // Remove it before the hook's next poll when we can.
                     let _ = fs::remove_file(e.path());
-                    on_forged_approval(&app, id, &decision, "nothing");
+                    if first_report_of(&mut forged, id, &decision) {
+                        on_forged_approval(&app, id, &decision, "nothing");
+                    }
                 }
                 continue;
             }
@@ -3041,7 +3042,27 @@ fn approvals_watcher_loop(app: AppHandle, dir: PathBuf) {
                 || n.strip_prefix("rewritten:")
                     .is_some_and(|id| current.contains(&format!("{id}.req.json")))
         });
+        // A report is remembered for as long as that answer's name is
+        // listed, so the next forgery under the same id is new again.
+        forged.retain(|id, _| answers.contains(id));
     }
+}
+
+/// Is this the first time the approvals watcher reports `decision` as a
+/// foreign answer for `id`? `reported` holds what it reported for the answer
+/// names that are still listed.
+///
+/// An answer the console cannot remove (a directory with that name) is
+/// listed again on every wake. Reported each time, it wrote an
+/// `approval_forged` line to the ledger and sent an Escape to the session
+/// on every pass. It is one forgery and is reported once. A different
+/// decision under the same name is another forgery and is reported.
+fn first_report_of(reported: &mut HashMap<String, String>, id: &str, decision: &str) -> bool {
+    if reported.get(id).is_some_and(|d| d == decision) {
+        return false;
+    }
+    reported.insert(id.to_string(), decision.to_string());
+    true
 }
 
 #[cfg(test)]
@@ -4660,6 +4681,32 @@ mod tests {
             disowned.len(),
             disowned[0]
         );
+    }
+
+    /// A foreign answer the console cannot remove (a directory with that
+    /// name, which `foreign_answer` reads as "?" on every look) is listed
+    /// pass after pass. It is reported once, not on every wake; what is
+    /// written there changing is a new forgery.
+    #[test]
+    fn a_foreign_answer_that_stays_listed_is_reported_once() {
+        let mut reported: HashMap<String, String> = HashMap::new();
+        assert!(first_report_of(&mut reported, "a", "?"));
+        for _ in 0..3 {
+            assert!(!first_report_of(&mut reported, "a", "?"));
+        }
+        // Swapped for something that says allow: reported, once.
+        assert!(first_report_of(&mut reported, "a", "allow"));
+        assert!(!first_report_of(&mut reported, "a", "allow"));
+        // Another id is its own report.
+        assert!(first_report_of(&mut reported, "b", "allow"));
+
+        // The watcher forgets a report when the name is no longer listed
+        // (`forged.retain` at the end of a pass): the same forgery written
+        // again later is reported again.
+        let listed: HashSet<String> = ["b".to_string()].into_iter().collect();
+        reported.retain(|id, _| listed.contains(id));
+        assert!(first_report_of(&mut reported, "a", "allow"));
+        assert!(!first_report_of(&mut reported, "b", "allow"));
     }
 
     /// The watcher lists the approvals directory and asks about each answer
