@@ -51,6 +51,149 @@ function ev(partial: Partial<ProofEvent>): ProofEvent {
   };
 }
 
+describe("buildTimeline: the model that asked for each approval", () => {
+  it("joins the request's model and window onto the decision that answers it", () => {
+    const [t] = buildTimeline([
+      ev({ seq: 1, ts: 10, kind: "prompt", turnId: "T1", payload: { prompt: "run it" } }),
+      ev({
+        seq: 2,
+        ts: 11,
+        kind: "approval_request",
+        actor: "agent",
+        turnId: "T1",
+        payload: {
+          approvalId: "a1",
+          tool: "Bash",
+          model: "claude-opus-5-5[1m]",
+          contextWindow: 1_000_000,
+        },
+      }),
+      ev({
+        seq: 3,
+        ts: 12,
+        kind: "approval_request",
+        actor: "agent",
+        turnId: "T1",
+        payload: { approvalId: "a2", tool: "Bash" },
+      }),
+      ev({
+        seq: 4,
+        ts: 13,
+        kind: "approval_decision",
+        turnId: "T1",
+        payload: { approvalId: "a2", tool: "Bash", decision: "allow", reason: "approved once" },
+      }),
+      ev({
+        seq: 5,
+        ts: 14,
+        kind: "approval_decision",
+        turnId: "T1",
+        payload: { approvalId: "a1", tool: "Bash", decision: "deny", reason: "no" },
+      }),
+    ]);
+    expect(t.approvals).toEqual([
+      { tool: "Bash", decision: "allow", reason: "approved once" },
+      {
+        tool: "Bash",
+        decision: "deny",
+        reason: "no",
+        model: "claude-opus-5-5[1m]",
+        contextWindow: 1_000_000,
+      },
+    ]);
+  });
+
+  it("joins a plan's decision too, and a request that reports nothing clears its id", () => {
+    const [t] = buildTimeline([
+      ev({ seq: 1, ts: 10, kind: "prompt", turnId: "T1", payload: { prompt: "plan it" } }),
+      ev({
+        seq: 2,
+        ts: 11,
+        kind: "approval_request",
+        actor: "agent",
+        turnId: "T1",
+        payload: { approvalId: "p1", tool: "ExitPlanMode", model: "claude-opus-5-5" },
+      }),
+      ev({
+        seq: 3,
+        ts: 12,
+        kind: "plan_decision",
+        turnId: "T1",
+        payload: { approvalId: "p1", decision: "refused", where: "console" },
+      }),
+      ev({
+        seq: 4,
+        ts: 13,
+        kind: "approval_request",
+        actor: "agent",
+        turnId: "T1",
+        payload: { approvalId: "p1", tool: "Bash" },
+      }),
+      ev({
+        seq: 5,
+        ts: 14,
+        kind: "approval_decision",
+        turnId: "T1",
+        payload: { approvalId: "p1", tool: "Bash", decision: "allow" },
+      }),
+      // An empty id joins nothing.
+      ev({
+        seq: 6,
+        ts: 15,
+        kind: "approval_request",
+        actor: "agent",
+        turnId: "T1",
+        payload: { approvalId: "", tool: "Bash", model: "claude-opus-5-5" },
+      }),
+      ev({
+        seq: 7,
+        ts: 16,
+        kind: "approval_decision",
+        turnId: "T1",
+        payload: { approvalId: "", tool: "Bash", decision: "allow" },
+      }),
+    ]);
+    expect(t.approvals).toEqual([
+      { tool: "plan", decision: "refused", reason: "in the console", model: "claude-opus-5-5" },
+      { tool: "Bash", decision: "allow", reason: undefined },
+      { tool: "Bash", decision: "allow", reason: undefined },
+    ]);
+  });
+
+  it("shows no model for a decision whose request is not among the events", () => {
+    const [t] = buildTimeline([
+      ev({ seq: 7, ts: 10, kind: "prompt", turnId: "T1", payload: { prompt: "tail" } }),
+      ev({
+        seq: 8,
+        ts: 11,
+        kind: "approval_decision",
+        turnId: "T1",
+        payload: { approvalId: "gone", tool: "Edit", decision: "allow" },
+      }),
+      // A decision never borrows the model of another request.
+      ev({
+        seq: 9,
+        ts: 12,
+        kind: "approval_request",
+        actor: "agent",
+        turnId: "T1",
+        payload: { approvalId: "later", tool: "Bash", model: "claude-opus-5-5" },
+      }),
+      ev({
+        seq: 10,
+        ts: 13,
+        kind: "approval_decision",
+        turnId: "T1",
+        payload: { tool: "Bash", decision: "allow" },
+      }),
+    ]);
+    expect(t.approvals).toEqual([
+      { tool: "Edit", decision: "allow", reason: undefined },
+      { tool: "Bash", decision: "allow", reason: undefined },
+    ]);
+  });
+});
+
 describe("summarizeCases", () => {
   it("groups by case, counts turns/approvals, sorts by recency", () => {
     const cases = summarizeCases([

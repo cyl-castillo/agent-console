@@ -7,6 +7,7 @@ import {
   buildTimeline,
   interruptedByLabel,
 } from "../stores/proofStore";
+import { ASKED_BY_TITLE, askedByLabel } from "../lib/approvalModel";
 import { samePath } from "../lib/sessionCheckout";
 import { unreadableNewerFormatSeq } from "../lib/chainStatus";
 import type { TimelineTurn } from "../stores/proofStore";
@@ -527,6 +528,12 @@ export function ProofPanel() {
                           {i > 0 && " · "}
                           <code>{a.tool ?? "?"}</code> {a.decision}
                           {a.reason ? ` — ${a.reason}` : ""}
+                          {askedByLabel(a) && (
+                            <span className="[overflow-wrap:anywhere]" title={ASKED_BY_TITLE}>
+                              {" "}
+                              ({askedByLabel(a)})
+                            </span>
+                          )}
                         </span>
                       ))}
                     </p>

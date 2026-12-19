@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { profileFor } from "../agents/profiles";
 import { ipc } from "../ipc/tauri";
+import { reportedModel } from "../lib/approvalModel";
 import { sessionLedgerCost } from "../lib/usageStats";
 import { useChangesStore } from "./changesStore";
 import { useLiveStatusStore } from "./liveStatusStore";
@@ -40,7 +41,17 @@ export interface TimelineTurn {
   /// (the engine's claim, as recorded in the ledger). Absent when it said
   /// nothing — OpenCode, and prompts witnessed before this was recorded.
   permissionMode?: string;
-  approvals: { tool?: string; decision?: string; reason?: string }[];
+  /// `model` and `contextWindow` are what the engine reported with the
+  /// request this decision answers (the ledger keeps them on the
+  /// `approval_request`, joined here by `approvalId`). Absent when it
+  /// reported none, or when the request is not among the events read.
+  approvals: {
+    tool?: string;
+    decision?: string;
+    reason?: string;
+    model?: string;
+    contextWindow?: number;
+  }[];
   toolResults: number;
   files: { status: string; path: string }[];
   filesTruncated: boolean;
@@ -280,6 +291,11 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
   // time, so a new prompt there ends whatever was open (older ledgers hold
   // such turns without a close; newer ones close them on the Rust side).
   const openByTerm = new Map<string, TimelineTurn>();
+  // What each approval request said about the model asking, by approvalId:
+  // the decision that answers it does not repeat it (TESTIGO.md).
+  const askedBy = new Map<string, { model?: string; contextWindow?: number }>();
+  const asked = (p: Record<string, unknown>) =>
+    typeof p.approvalId === "string" && p.approvalId ? askedBy.get(p.approvalId) : undefined;
   const turnFor = (e: ProofEvent): TimelineTurn | null => {
     if (!e.turnId) return null;
     let t = byId.get(e.turnId);
@@ -350,12 +366,22 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
           p.where === "terminal"
             ? `in the terminal${typeof p.permissionMode === "string" ? `, continuing in ${p.permissionMode}` : ""} (as the engine reported)`
             : "in the console",
+        ...asked(p),
       });
+    } else if (e.kind === "approval_request") {
+      // The latest request under an id is the one a decision answers: one
+      // that reported nothing clears what an earlier one said.
+      if (typeof p.approvalId === "string" && p.approvalId) {
+        const said = reportedModel(p);
+        if (said) askedBy.set(p.approvalId, said);
+        else askedBy.delete(p.approvalId);
+      }
     } else if (e.kind === "approval_decision") {
       t.approvals.push({
         tool: typeof p.tool === "string" ? p.tool : undefined,
         decision: typeof p.decision === "string" ? p.decision : undefined,
         reason: typeof p.reason === "string" ? p.reason : undefined,
+        ...asked(p),
       });
     } else if (e.kind === "tool_result") {
       t.toolResults += 1;
