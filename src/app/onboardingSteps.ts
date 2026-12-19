@@ -5,26 +5,26 @@ export interface OnboardingStep {
   done: boolean;
 }
 
-/// The getting-started checklist, derived from persisted one-shots and live
-/// counts (a prompt sent, an advisor run, a skill installed) — the same
-/// arithmetic the v1 banner used, shared so both shells agree on "N left".
+/// The getting-started checklist: the shortest path to what the console is
+/// for — a turn it verified itself, and the proof behind it. Derived from
+/// persisted one-shots and live evidence (a prompt sent, a `verified`
+/// verdict in the ledger), shared so the Inbox and the guide agree on
+/// "N left". The Advisor and skills are optional next steps in the guide,
+/// not part of the count.
 export function onboardingSteps(
-  ob: Pick<
-    OnboardingState,
-    "promptedClaude" | "triggeredAdvisor" | "createdSkill" | "visitedPermissions"
-  >,
+  ob: Pick<OnboardingState, "promptedClaude" | "visitedProof" | "visitedPermissions">,
   live: {
     hasProject: boolean;
     recentPrompts: number;
-    advisorItems: number;
-    installedSkills: number;
+    /// Turns the console itself gave the `verified` verdict.
+    verifiedTurns: number;
   },
 ): OnboardingStep[] {
   return [
     { label: "Open a project", done: live.hasProject },
     { label: "Send the agent a prompt", done: ob.promptedClaude || live.recentPrompts > 0 },
-    { label: "Run the advisor once", done: ob.triggeredAdvisor || live.advisorItems > 0 },
-    { label: "Create a skill", done: ob.createdSkill || live.installedSkills > 0 },
+    { label: "Get a turn verified", done: live.verifiedTurns > 0 },
+    { label: "See the proof behind it", done: ob.visitedProof },
     { label: "Review permissions", done: ob.visitedPermissions },
   ];
 }

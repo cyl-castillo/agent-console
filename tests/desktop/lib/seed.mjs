@@ -228,6 +228,24 @@ async function appendTurns(dataDir, root, session, turns) {
       actor: "agent",
       payload: { summary: turn.answer, filesChanged: [] },
     });
+    // The console's verdict on the turn, as `TestigoService` writes it when
+    // a check exited 0 after the last edit and the closing words claim it.
+    if (turn.verified) {
+      add({
+        ts: turn.ts + 4001,
+        turnId,
+        kind: "verification",
+        actor: "console",
+        payload: {
+          status: "verified",
+          reason: "a check passed after the last edit",
+          coverage: "per_tool",
+          checks: { passed: 1, failed: 0, empty: 0, unknown: 0, interrupted: 0 },
+          gates: {},
+          claims: [],
+        },
+      });
+    }
   }
   await writeFile(path, [...lines, ...out].map((l) => `${l}\n`).join(""), { mode: 0o600 });
   return path;
@@ -356,7 +374,12 @@ export async function seedSessions({ root, projectDir, extend }) {
   const now = Date.now();
   const ledger = await appendTurns(dataDir, projectDir, base.finished, [
     { ts: now - 2 * HOUR, prompt: MARK.promptOne, answer: MARK.answerOne },
-    { ts: now - 2 * HOUR + 60_000, prompt: MARK.promptTwo, answer: MARK.answerTwo },
+    {
+      ts: now - 2 * HOUR + 60_000,
+      prompt: MARK.promptTwo,
+      answer: MARK.answerTwo,
+      verified: true,
+    },
   ]);
 
   const isArchived = (s) =>
