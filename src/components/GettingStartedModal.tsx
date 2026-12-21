@@ -12,6 +12,9 @@ import { SetupDoctor } from "./SetupDoctor";
 import type { WorkbenchTab } from "../lib/workbenchTabs";
 import { moduleForTab } from "../lib/modules";
 import { useModulesStore } from "../stores/modulesStore";
+import { useShellStore } from "../stores/shellStore";
+import { useOnboardingSteps } from "../app/useOnboardingSteps";
+import { firstVerifiedHint } from "../lib/firstVerified";
 
 interface Props {
   onClose: () => void;
@@ -40,6 +43,9 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
   const scheduledJobs = useSchedulerStore((s) => s.jobs.length);
   const preflight = usePreflightStore((s) => s.result);
   const checkPreflight = usePreflightStore((s) => s.check);
+  // Where the project stands on its first verified turn: the console's own
+  // verdicts from the ledger, never the agent's word.
+  const { verified } = useOnboardingSteps();
 
   // Mark seen once when opened so it doesn't auto-open again on next launch.
   useEffect(() => {
@@ -93,34 +99,59 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
         },
       },
       {
-        key: "permissions",
-        title: "Review your permissions",
-        description: "See which tools Claude can use without asking, and tune to taste.",
-        done: onboarding.visitedPermissions,
-        action: { label: "Open Permissions →", onClick: jump("permissions") },
+        key: "verified-turn",
+        title: "Get a turn verified",
+        description: firstVerifiedHint(verified),
+        done: verified.state === "verified",
+        action:
+          verified.state === "owed"
+            ? {
+                label: "Open the Inbox →",
+                onClick: () => {
+                  onClose();
+                  useShellStore.getState().goTo("inbox");
+                },
+              }
+            : {
+                label: "Ask the agent →",
+                onClick: () => {
+                  onClose();
+                  window.dispatchEvent(new CustomEvent("ac:toggle-composer"));
+                },
+              },
       },
-    ],
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [project, onboarding, recentPromptsCount, requirementsReady],
-  );
-
-  const staySteps: Step[] = useMemo(
-    () => [
       {
         key: "proof",
-        title: "See your work witnessed (Proof)",
+        title: "See the proof behind it",
         description:
-          "In a session, every prompt, approval and result lands in a local evidence ledger. Export a signed proof packet anyone can verify in a browser — attach it to a PR.",
+          "Every prompt, approval, tool result and check of that turn is in a local, hash-chained ledger. Open the turn to see what was witnessed; export a signed packet anyone can verify in a browser when you want to attach it to a PR.",
         done: onboarding.visitedProof,
         action: {
           label: "Open Proof →",
           onClick: () => {
             onboarding.markVisitedProof();
-            onJumpToTab("proof");
+            onJumpToTab("turns");
+            // Turns is the tab a project starts on: setting it again changes
+            // nothing, so the shell would stay where it was. Go there.
+            useShellStore.getState().goTo("proof");
             onClose();
           },
         },
       },
+      {
+        key: "permissions",
+        title: "Review your permissions",
+        description: "See which tools the agent can use without asking, and tune to taste.",
+        done: onboarding.visitedPermissions,
+        action: { label: "Open Permissions →", onClick: jump("permissions") },
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [project, onboarding, recentPromptsCount, requirementsReady, verified],
+  );
+
+  const staySteps: Step[] = useMemo(
+    () => [
       {
         key: "advisor",
         title: "Generate skills with the Advisor",
@@ -194,9 +225,9 @@ export function GettingStartedModal({ onClose, onJumpToTab }: Props) {
         />
       </div>
 
-      <div className="gs-section-label">The first ten minutes</div>
+      <div className="gs-section-label">Your first verified turn</div>
       {renderSteps(firstSteps)}
-      <div className="gs-section-label">What makes it yours</div>
+      <div className="gs-section-label">Optional next steps</div>
       {renderSteps(staySteps)}
 
       <div className="gs-foot">
