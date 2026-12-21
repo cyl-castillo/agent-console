@@ -98,6 +98,55 @@ pub fn opencode_bin() -> String {
     resolve_cached(&OPENCODE)
 }
 
+/// OpenCode reads extra permission rules from this variable (a JSON object,
+/// the `permission` block of its config) and applies them after the folder's
+/// and the user's own, so a rule here wins over an `allow` there.
+const OPENCODE_PERMISSION_ENV: &str = "OPENCODE_PERMISSION";
+
+/// Tools OpenCode 2.6.0 offers by default, with no setting to turn them off:
+/// they create another session, or prompt one by its id. That session works
+/// with its own agent's permissions and outlives the turn, so a read-only
+/// turn could get files written and commands run through it (found by Marcos
+/// Macías in ai-connector, 2026-12-17). Older OpenCode has neither tool and
+/// ignores the rules.
+const OPENCODE_CROSS_SESSION_TOOLS: [&str; 2] =
+    ["opencode_session_create", "opencode_session_prompt"];
+
+/// The `OPENCODE_PERMISSION` value for a console-started OpenCode process:
+/// whatever the user already exports there, with the cross-session tools
+/// denied last. A value of theirs that is a single action (`"allow"`) is kept
+/// as the rule for everything else; one that is not JSON is dropped rather
+/// than passed on next to rules it could not be merged with.
+///
+/// Each tool is denied twice, by its name and by `<name>*`. OpenCode takes
+/// the last matching rule and merges a key the folder's config already has
+/// in that key's place, where a later `"*": "allow"` of that file would win;
+/// the wildcard twin is a key no config has, so it always lands last
+/// (order checked with `opencode debug agent` on 1.19.6).
+pub fn opencode_permission_env(existing: Option<&str>) -> String {
+    let mut rules: Vec<(String, serde_json::Value)> =
+        match existing.map(serde_json::from_str::<serde_json::Value>) {
+            Some(Ok(serde_json::Value::Object(map))) => map.into_iter().collect(),
+            Some(Ok(action @ serde_json::Value::String(_))) => vec![("*".into(), action)],
+            _ => Vec::new(),
+        };
+    let ours: Vec<String> = OPENCODE_CROSS_SESSION_TOOLS
+        .iter()
+        .flat_map(|tool| [tool.to_string(), format!("{tool}*")])
+        .collect();
+    rules.retain(|(key, _)| !ours.contains(key));
+    for key in ours {
+        rules.push((key, serde_json::Value::String("deny".into())));
+    }
+    // Written by hand to keep the order: OpenCode takes the last matching
+    // rule, and `serde_json`'s map would sort the keys.
+    let body: Vec<String> = rules
+        .iter()
+        .map(|(key, value)| format!("{}:{value}", serde_json::Value::String(key.clone())))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
 /// An `opencode <args>` command run in `dir`, stdio piped and stdin nulled.
 /// OpenCode takes the prompt as a positional argument
 /// (`opencode run … "<prompt>"`), so nothing is fed over stdin.
@@ -107,9 +156,15 @@ pub fn opencode_bin() -> String {
 /// spawned with a different `current_dir` but the parent's inherited `PWD`
 /// silently works in the parent's folder — wrong `opencode.json`, no
 /// connector, tools running elsewhere. Seen live before this was pinned.
+///
+/// Every such process also carries [`opencode_permission_env`]: the turn may
+/// not create or prompt another OpenCode session.
 pub fn opencode_command_in(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = spawn_command(opencode_bin(), args, Stdio::null());
-    cmd.current_dir(dir).env("PWD", dir);
+    cmd.current_dir(dir).env("PWD", dir).env(
+        OPENCODE_PERMISSION_ENV,
+        opencode_permission_env(std::env::var(OPENCODE_PERMISSION_ENV).ok().as_deref()),
+    );
     cmd
 }
 
@@ -530,6 +585,38 @@ pub fn failure_hint(reason: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_started_opencode_may_not_create_or_prompt_other_sessions() {
+        let denied = concat!(
+            r#""opencode_session_create":"deny","opencode_session_create*":"deny","#,
+            r#""opencode_session_prompt":"deny","opencode_session_prompt*":"deny""#
+        );
+        assert_eq!(opencode_permission_env(None), format!("{{{denied}}}"));
+        // The user's own rules stay, ours come last and replace an `allow`
+        // of the same tools; a wildcard of theirs cannot win from behind.
+        assert_eq!(
+            opencode_permission_env(Some(
+                r#"{"opencode_session_prompt":"allow","opencode_*":"allow","bash":{"git *":"ask"}}"#
+            )),
+            format!(r#"{{"bash":{{"git *":"ask"}},"opencode_*":"allow",{denied}}}"#)
+        );
+        assert_eq!(
+            opencode_permission_env(Some(r#""allow""#)),
+            format!(r#"{{"*":"allow",{denied}}}"#)
+        );
+        assert_eq!(
+            opencode_permission_env(Some("not json")),
+            format!("{{{denied}}}")
+        );
+        let cmd = opencode_command_in(Path::new("."), &["run"]);
+        let set = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OPENCODE_PERMISSION_ENV)
+            .and_then(|(_, v)| v)
+            .expect("the variable is set on the command");
+        assert!(set.to_string_lossy().ends_with(&format!("{denied}}}")));
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
