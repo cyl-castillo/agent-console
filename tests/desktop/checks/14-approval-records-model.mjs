@@ -15,7 +15,7 @@ import {
 
 export const id = "approval-records-model";
 export const title =
-  "A permission request reaches the Inbox, is approved there, the ledger records the model and context window the engine reported, or none when it reported none, and Proof shows both where they can be read";
+  "A permission request reaches the Inbox, is approved there, the ledger records the model and context window the engine reported, or none when it reported none, and Proof shows both where they can be read, in the Inspector and in the Turns view";
 export const stage = "seeded";
 
 const READY = "DESKTOP-SUITE-STUB-CLAUDE ready";
@@ -285,15 +285,56 @@ export async function run(driver, ctx) {
     `Proof, Inspector (${column} px wide), row of the approval request: the model is ${readable.model ? "readable" : "in the row but cut off, not readable"}; the context window is ${readable.window ? "readable" : "in the row but cut off, not readable"}`,
   );
   await ctx.shot("proof-turn");
-  // The Turns view names the tool and the decision of each, not the model.
-  const turnsText = (await visibleText(driver, await driver.byRole("main", null))).join(" ");
+  // The Turns view: each approval with its tool and decision, and the model
+  // that asked next to the one whose request reported it, and only there.
+  const turnsMain = await driver.byRole("main", null);
+  const turnsText = (await visibleText(driver, turnsMain)).join(" ");
   assert(
     turnsText.includes(PROMPT) && turnsText.split("approved once").length - 1 >= 2,
     "Proof's Turns view does not show the prompt with its two approvals",
   );
-  ctx.note(
-    `Proof, Turns view: the two approvals read "Bash allow — approved once"; the model is ${turnsText.includes(MODEL) ? "shown" : "not shown"} there.`,
+  // Looked for in the page's text, not only in what is painted now: the
+  // line may sit below the fold until it is scrolled to, just below.
+  const asked = `asked by ${MODEL} with a 1M context window, as the engine reported`;
+  const turnsAll = await driver.exec("return arguments[0].textContent;", turnsMain);
+  const mentions = turnsAll.split("asked by").length - 1;
+  assert(
+    turnsAll.includes(asked) && mentions === 1,
+    `Proof's Turns view should say "${asked}" once, next to the approval whose request reported a model; it says "asked by" ${mentions} time(s): ${turnsText.slice(0, 600)}`,
   );
+  // Painted where a person can read it: the sentence may wrap, so every
+  // line of it is looked at, once it is scrolled into view.
+  const painted = await driver.exec(
+    `const [root, words] = arguments;
+     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+       const at = node.nodeValue.indexOf(words);
+       if (at < 0) continue;
+       node.parentElement.scrollIntoView({ block: "center" });
+       const range = document.createRange();
+       range.setStart(node, at);
+       range.setEnd(node, at + words.length);
+       const lines = Array.from(range.getClientRects()).filter((r) => r.width >= 1);
+       if (lines.length === 0) continue;
+       return (
+         lines.every((r) => {
+           const y = r.top + r.height / 2;
+           return [r.left + 1, r.right - 1].every((x) => {
+             const hit = document.elementFromPoint(x, y);
+             return Boolean(hit) && node.parentElement.contains(hit);
+           });
+         })
+       );
+     }
+     return false;`,
+    turnsMain,
+    asked,
+  );
+  assert(
+    painted,
+    `Proof, Turns view: "${asked}" is in the page but cut off or covered, not readable`,
+  );
+  await ctx.shot("proof-turns-model");
   // The Ledger view: the application's own verification of the same file.
   await (await driver.byRole("button", "Ledger")).click();
   await driver.waitFor(

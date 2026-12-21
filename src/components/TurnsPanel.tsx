@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { profileFor } from "../agents/profiles";
+import { ASKED_BY_TITLE, askedByLabel } from "../lib/approvalModel";
 import { typeIntoActiveSession } from "../lib/termInput";
 import { useChangesStore } from "../stores/changesStore";
 import { confirmDialog } from "../stores/confirmStore";
@@ -240,6 +241,12 @@ export function TurnsPanel() {
                       {i > 0 && " · "}
                       <code>{a.tool ?? "?"}</code> {a.decision}
                       {a.reason ? ` — ${a.reason}` : ""}
+                      {askedByLabel(a) && (
+                        <span className="[overflow-wrap:anywhere]" title={ASKED_BY_TITLE}>
+                          {" "}
+                          ({askedByLabel(a)})
+                        </span>
+                      )}
                     </span>
                   ))}
                 </p>
