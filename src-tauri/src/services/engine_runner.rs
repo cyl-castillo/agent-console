@@ -718,132 +718,236 @@ fn claude_args(ctx: &RunCtx) -> Vec<String> {
     args
 }
 
-impl EngineRunner for ClaudeRunner {
-    fn run(&self, ctx: &RunCtx, on_activity: &ActivitySink) -> AppResult<TurnOutput> {
-        // The folder as it is at this instant, not when the permit was given.
-        ctx.permit.still_holds()?;
-        let args = claude_args(ctx);
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut cmd = claude_cli::command_with_stdin(&arg_refs);
-        cmd.current_dir(ctx.cwd);
-        let mut child = cmd.spawn().map_err(|e| {
-            AppError::Other(format!("failed to spawn `claude`: {e}. Is it on PATH?"))
-        })?;
+/// How one `claude -p` attempt ended.
+enum ClaudeTurn {
+    Done(TurnOutput),
+    /// The CLI refused to resume the session: it was started with another
+    /// sign-in. Nothing ran.
+    OtherAccount,
+}
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AppError::Other("claude produced no stdout pipe".into()))?;
-        let err_handle = drain_stderr(child.stderr.take());
-        // Prompt over stdin; closing it is what tells `claude -p` the prompt
-        // is complete.
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AppError::Other("claude produced no stdin pipe".into()))?;
-        stdin
-            .write_all(ctx.prompt.as_bytes())
-            .map_err(|e| AppError::Other(format!("claude stdin write failed: {e}")))?;
-        drop(stdin);
-        let local = ChildSlot::default();
-        let slot = park(ctx.child_slot, &local, child);
+/// What Claude Code (2.1.341 and later) says when `--resume` names a session
+/// started with another account or API key. Texts from ai-connector's
+/// adapter (Marcos Macías), which met each ending live.
+const OTHER_ACCOUNT_REFUSALS: [&str; 4] = [
+    "add --allow-account-switch",
+    "and this run would send its history using",
+    "this session can't continue on your current sign-in",
+    "this session can\u{2019}t continue on your current sign-in",
+];
 
-        let mut final_text = String::new();
-        let mut session_id: Option<String> = None;
-        let mut tokens: u64 = 0;
-        let mut cost_usd: f64 = 0.0;
+/// Whether any of the CLI's diagnostics (the result's `errors`, stderr) is
+/// that refusal.
+fn other_account_refusal<'a>(diagnostics: impl IntoIterator<Item = &'a str>) -> bool {
+    diagnostics.into_iter().any(|text| {
+        let text = text.to_lowercase();
+        OTHER_ACCOUNT_REFUSALS.iter().any(|r| text.contains(r))
+    })
+}
 
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            match v.get("type").and_then(Value::as_str) {
-                Some("system")
-                    if v.get("subtype").and_then(Value::as_str) == Some("init")
-                        && session_id.is_none() =>
-                {
-                    session_id = v
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                }
-                Some("assistant") => {
-                    if let Some(content) = v.pointer("/message/content").and_then(Value::as_array) {
-                        for block in content {
-                            match block.get("type").and_then(Value::as_str) {
-                                Some("thinking") => {
-                                    if let Some(t) = block.get("thinking").and_then(Value::as_str) {
-                                        on_activity("thinking", "", &truncate(t, 280));
-                                    }
-                                }
-                                Some("tool_use") => {
-                                    let name =
-                                        block.get("name").and_then(Value::as_str).unwrap_or("tool");
-                                    let detail = summarize_tool_input(name, block.get("input"));
-                                    on_activity("tool", name, &detail);
-                                }
-                                // Final text streams token-by-token via the
-                                // stream_event arm below; emitting the whole
-                                // block here too would duplicate it.
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Some("stream_event") => {
-                    let ev = v.get("event");
-                    let is_text_delta = ev.and_then(|e| e.get("type")).and_then(Value::as_str)
-                        == Some("content_block_delta")
-                        && ev
-                            .and_then(|e| e.pointer("/delta/type"))
-                            .and_then(Value::as_str)
-                            == Some("text_delta");
-                    if is_text_delta {
-                        if let Some(t) = ev
-                            .and_then(|e| e.pointer("/delta/text"))
-                            .and_then(Value::as_str)
-                        {
-                            if !t.is_empty() {
-                                on_activity("text", "", t);
-                            }
-                        }
-                    }
-                }
-                Some("result") => {
-                    final_text = v
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
-                        session_id = Some(sid.to_string());
-                    }
-                    cost_usd = v
-                        .get("total_cost_usd")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0);
-                    tokens = v.get("usage").map(claude_sum_usage).unwrap_or(0);
-                    for (tool, what) in claude_denials(&v) {
-                        on_activity("denied", &tool, &what);
-                    }
-                }
-                _ => {}
+/// The `errors` strings of a stream-json `result` event.
+fn claude_result_errors(result: &Value) -> Vec<String> {
+    result
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const OTHER_ACCOUNT_NOTE: &str = "Claude would not resume this agent's earlier session: it was started with another sign-in. The turn runs in a new session, without what the agent remembered; the earlier history was not sent to the current account.";
+
+/// Run a turn, and once more in a new session when the CLI refused to resume
+/// the earlier one for the current sign-in. `attempt(true)` resumes,
+/// `attempt(false)` starts afresh. The console never passes
+/// `--allow-account-switch`: that would send the session's history to an
+/// account it was not written under, which is not the console's call.
+fn claude_with_account_fallback(
+    resumed: bool,
+    on_activity: &ActivitySink,
+    mut attempt: impl FnMut(bool) -> AppResult<ClaudeTurn>,
+) -> AppResult<TurnOutput> {
+    match attempt(resumed)? {
+        ClaudeTurn::Done(out) => Ok(out),
+        ClaudeTurn::OtherAccount => {
+            on_activity("tool", "New session", OTHER_ACCOUNT_NOTE);
+            match attempt(false)? {
+                ClaudeTurn::Done(out) => Ok(out),
+                ClaudeTurn::OtherAccount => Err(AppError::Other(
+                    "claude refused the turn for the current sign-in, also in a new session".into(),
+                )),
             }
         }
+    }
+}
 
-        finish(unpark(slot)?.wait(), err_handle, "claude")?;
-        Ok(TurnOutput {
-            text: final_text,
-            session_id,
-            tokens,
-            cost_usd,
+impl EngineRunner for ClaudeRunner {
+    fn run(&self, ctx: &RunCtx, on_activity: &ActivitySink) -> AppResult<TurnOutput> {
+        claude_with_account_fallback(ctx.resume.is_some(), on_activity, |resume| {
+            if resume {
+                return claude_turn(ctx, on_activity);
+            }
+            let fresh = RunCtx {
+                permit: ctx.permit,
+                cwd: ctx.cwd,
+                model: ctx.model,
+                tools: ctx.tools,
+                prompt: ctx.prompt,
+                resume: None,
+                child_slot: ctx.child_slot,
+                mcp: ctx.mcp,
+                extra_allowed_tools: ctx.extra_allowed_tools,
+            };
+            claude_turn(&fresh, on_activity)
         })
     }
+}
+
+/// One `claude -p` process, from spawn to exit.
+fn claude_turn(ctx: &RunCtx, on_activity: &ActivitySink) -> AppResult<ClaudeTurn> {
+    // The folder as it is at this instant, not when the permit was given.
+    ctx.permit.still_holds()?;
+    let args = claude_args(ctx);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut cmd = claude_cli::command_with_stdin(&arg_refs);
+    cmd.current_dir(ctx.cwd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Other(format!("failed to spawn `claude`: {e}. Is it on PATH?")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Other("claude produced no stdout pipe".into()))?;
+    let err_handle = drain_stderr(child.stderr.take());
+    // Prompt over stdin; closing it is what tells `claude -p` the prompt
+    // is complete.
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| AppError::Other("claude produced no stdin pipe".into()))?;
+    stdin
+        .write_all(ctx.prompt.as_bytes())
+        .map_err(|e| AppError::Other(format!("claude stdin write failed: {e}")))?;
+    drop(stdin);
+    let local = ChildSlot::default();
+    let slot = park(ctx.child_slot, &local, child);
+
+    let mut final_text = String::new();
+    let mut session_id: Option<String> = None;
+    let mut tokens: u64 = 0;
+    let mut cost_usd: f64 = 0.0;
+    let mut errors: Vec<String> = Vec::new();
+
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match v.get("type").and_then(Value::as_str) {
+            Some("system")
+                if v.get("subtype").and_then(Value::as_str) == Some("init")
+                    && session_id.is_none() =>
+            {
+                session_id = v
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            Some("assistant") => {
+                if let Some(content) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for block in content {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("thinking") => {
+                                if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                                    on_activity("thinking", "", &truncate(t, 280));
+                                }
+                            }
+                            Some("tool_use") => {
+                                let name =
+                                    block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let detail = summarize_tool_input(name, block.get("input"));
+                                on_activity("tool", name, &detail);
+                            }
+                            // Final text streams token-by-token via the
+                            // stream_event arm below; emitting the whole
+                            // block here too would duplicate it.
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some("stream_event") => {
+                let ev = v.get("event");
+                let is_text_delta = ev.and_then(|e| e.get("type")).and_then(Value::as_str)
+                    == Some("content_block_delta")
+                    && ev
+                        .and_then(|e| e.pointer("/delta/type"))
+                        .and_then(Value::as_str)
+                        == Some("text_delta");
+                if is_text_delta {
+                    if let Some(t) = ev
+                        .and_then(|e| e.pointer("/delta/text"))
+                        .and_then(Value::as_str)
+                    {
+                        if !t.is_empty() {
+                            on_activity("text", "", t);
+                        }
+                    }
+                }
+            }
+            Some("result") => {
+                final_text = v
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
+                    session_id = Some(sid.to_string());
+                }
+                cost_usd = v
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                tokens = v.get("usage").map(claude_sum_usage).unwrap_or(0);
+                errors = claude_result_errors(&v);
+                for (tool, what) in claude_denials(&v) {
+                    on_activity("denied", &tool, &what);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let status = unpark(slot)?.wait();
+    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    // The refusal can come as an error result with exit code 0, so it is
+    // looked for before the exit status is.
+    if ctx.resume.is_some()
+        && other_account_refusal(
+            errors
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(stderr.as_str())),
+        )
+    {
+        return Ok(ClaudeTurn::OtherAccount);
+    }
+    finish_with_stderr(status, &stderr, "claude")?;
+    Ok(ClaudeTurn::Done(TurnOutput {
+        text: final_text,
+        session_id,
+        tokens,
+        cost_usd,
+    }))
 }
 
 // ---------------- Codex ----------------
@@ -1362,6 +1466,88 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_session_of_another_sign_in_is_replaced_once_and_never_switched() {
+        // Each ending the CLI has used, on stderr or in the result's errors.
+        for text in [
+            "To continue on the current sign-in, add --allow-account-switch (same session)",
+            "To continue, add --allow-account-switch (same session) or --fork-session (a copy)",
+            "This session can't continue on your current sign-in.",
+            "This session can\u{2019}t continue on your current sign-in.",
+            "it was started as a@b.c and this run would send its history using an API key",
+        ] {
+            assert!(other_account_refusal([text]), "{text}");
+        }
+        assert!(!other_account_refusal([
+            "No conversation found with session ID: x",
+            ""
+        ]));
+        let result: Value = serde_json::from_str(
+            r#"{"type":"result","is_error":true,"errors":["add --allow-account-switch",7]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_result_errors(&result),
+            vec!["add --allow-account-switch".to_string()]
+        );
+        assert!(claude_result_errors(&serde_json::json!({"type": "result"})).is_empty());
+
+        let done = || {
+            ClaudeTurn::Done(TurnOutput {
+                text: "ok".into(),
+                session_id: Some("new".into()),
+                tokens: 0,
+                cost_usd: 0.0,
+            })
+        };
+        let notes = std::cell::RefCell::new(Vec::<String>::new());
+        let sink = |kind: &str, label: &str, text: &str| {
+            notes.borrow_mut().push(format!("{kind}|{label}|{text}"));
+        };
+
+        // Refused on resume: one more attempt, in a new session, and it is said.
+        let mut calls = Vec::new();
+        let out = claude_with_account_fallback(true, &sink, |resume| {
+            calls.push(resume);
+            Ok(if resume {
+                ClaudeTurn::OtherAccount
+            } else {
+                done()
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, [true, false]);
+        assert_eq!(out.session_id.as_deref(), Some("new"));
+        assert_eq!(notes.borrow().len(), 1);
+        assert!(notes.borrow()[0].starts_with("tool|New session|"));
+        assert!(notes.borrow()[0].contains("another sign-in"));
+
+        // Refused again: an error, not a loop.
+        let mut calls = 0;
+        let err = claude_with_account_fallback(true, &sink, |_| {
+            calls += 1;
+            Ok(ClaudeTurn::OtherAccount)
+        });
+        assert_eq!(calls, 2);
+        assert!(err.is_err());
+
+        // A turn that resumes fine, and a failure of another kind, run once.
+        notes.borrow_mut().clear();
+        let mut calls = 0;
+        claude_with_account_fallback(true, &sink, |_| {
+            calls += 1;
+            Ok(done())
+        })
+        .unwrap();
+        let failed = claude_with_account_fallback(true, &sink, |_| {
+            calls += 1;
+            Err(AppError::Other("boom".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 2);
+        assert!(notes.borrow().is_empty());
+    }
     use serde_json::json;
 
     #[test]
