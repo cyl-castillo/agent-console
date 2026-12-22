@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -52,8 +52,43 @@ pub struct Passage {
     pub vector: Vec<f32>,
 }
 
-/// Shape of the stored entries. 2 added passages; an older file is rebuilt.
+/// Shape of the stored file. 2 added passages and the background vectors; an
+/// older file is rebuilt.
 const INDEX_FORMAT: u32 = 2;
+
+/// Sentences about nothing in particular, embedded once per index: what a
+/// prompt looks like to the model when it is not about any note. e5 scores
+/// everything high (an "ok" and an unrelated note sit near 0.8), and how high
+/// depends on the prompt's language and length, so no fixed cosine separates
+/// "about this note" from "a sentence like any other". The prompt's own
+/// similarity to these is the level a note has to rise above
+/// (`PromptHit::lift`). English and Spanish, chat and work, on purpose.
+const BACKGROUND: &[&str] = &[
+    "ok",
+    "yes, go ahead",
+    "sí, dale",
+    "thanks",
+    "continue with the next step",
+    "fix the bug",
+    "arreglá el error",
+    "run the tests",
+    "corré las pruebas",
+    "explain this code",
+    "explicame este código",
+    "write a function that sorts a list",
+    "what does this error mean",
+    "refactor this file",
+    "add a comment",
+    "the weather is nice today",
+    "hoy llueve en la ciudad",
+    "the meeting is at three",
+    "I had coffee this morning",
+    "update the documentation",
+    "create a new branch",
+    "why is it slow",
+    "por qué anda lento",
+    "show me the diff",
+];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,13 +98,71 @@ struct IndexFile {
     scheme: String,
     #[serde(default)]
     format: u32,
+    /// `BACKGROUND`, embedded with this scheme.
+    #[serde(default)]
+    background: Vec<Vec<f32>>,
     #[serde(default)]
     entries: Vec<IndexEntry>,
 }
 
 impl IndexFile {
     fn current(&self) -> bool {
-        self.scheme == EMBEDDING_SCHEME && self.format == INDEX_FORMAT
+        self.scheme == EMBEDDING_SCHEME
+            && self.format == INDEX_FORMAT
+            && self.background.len() == BACKGROUND.len()
+    }
+}
+
+/// A search hit as the injection path needs it: with the evidence that the
+/// note is about this prompt, which a bare cosine is not.
+#[derive(Debug, Clone)]
+pub struct PromptHit {
+    pub hit: SearchHit,
+    /// The note's score minus the prompt's highest score against the
+    /// background sentences. Around zero or below: the note is no closer to
+    /// the prompt than a sentence about nothing.
+    pub lift: f32,
+    /// Share of the prompt's words found in the note, each word weighted by
+    /// how few notes have it: an exact name or an error code counts for a
+    /// lot, "file" for little. 0 when they share nothing.
+    pub coverage: f32,
+    /// What the hits are ordered by: lift, plus a little for coverage.
+    pub rank: f32,
+}
+
+/// How much full coverage adds to the rank. Measured: enough to put the note
+/// that names the thing above a neighbour that only sounds like it, small
+/// enough that meaning still decides.
+const COVERAGE_WEIGHT: f32 = 0.03;
+
+/// The words of a text that can tell one note from another: lowercased runs
+/// of letters and digits, three characters or more.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_lowercase)
+}
+
+/// An index file as search uses it: parsed, with each entry's words.
+struct Loaded {
+    file: IndexFile,
+    words: Vec<HashSet<String>>,
+}
+
+impl Loaded {
+    fn of(file: IndexFile) -> Self {
+        let words = file
+            .entries
+            .iter()
+            .map(|e| {
+                let mut set: HashSet<String> = words(&e.title).collect();
+                for p in &e.passages {
+                    set.extend(words(&p.text));
+                }
+                set
+            })
+            .collect();
+        Self { file, words }
     }
 }
 
@@ -142,15 +235,15 @@ fn load(path: &Path) -> IndexFile {
 /// change instead of once per prompt is the difference.
 const CACHE_SLOTS: usize = 4;
 type CacheKey = (PathBuf, std::time::SystemTime, u64);
-static CACHE: std::sync::Mutex<Vec<(CacheKey, std::sync::Arc<IndexFile>)>> =
+static CACHE: std::sync::Mutex<Vec<(CacheKey, std::sync::Arc<Loaded>)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn load_cached(path: &Path) -> std::sync::Arc<IndexFile> {
+fn load_cached(path: &Path) -> std::sync::Arc<Loaded> {
     let Some(key) = fs::metadata(path)
         .ok()
         .and_then(|m| Some((path.to_path_buf(), m.modified().ok()?, m.len())))
     else {
-        return std::sync::Arc::new(load(path));
+        return std::sync::Arc::new(Loaded::of(load(path)));
     };
     let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
@@ -159,7 +252,7 @@ fn load_cached(path: &Path) -> std::sync::Arc<IndexFile> {
         cache.push(hit);
         return file;
     }
-    let file = std::sync::Arc::new(load(path));
+    let file = std::sync::Arc::new(Loaded::of(load(path)));
     cache.retain(|(k, _)| k.0 != key.0);
     if cache.len() >= CACHE_SLOTS {
         cache.remove(0);
@@ -177,9 +270,9 @@ fn load_cached(path: &Path) -> std::sync::Arc<IndexFile> {
 const PASSAGE_MAX_CHARS: usize = 600;
 /// Below this a piece (a lone heading, a one-line paragraph) joins the next.
 const PASSAGE_MIN_CHARS: usize = 120;
-/// Passages kept per document. Twelve of 600 covers a 7,000-character note;
-/// what lies beyond is still reachable through the document's own vector.
-const MAX_PASSAGES: usize = 12;
+/// Passages kept per document: enough for everything `MAX_SOURCE_CHARS`
+/// lets in, so the last section of a long note is as findable as the first.
+const MAX_PASSAGES: usize = 24;
 /// How much of a matched passage a search hit carries.
 const PASSAGE_SNIPPET_CHARS: usize = 420;
 
@@ -335,7 +428,9 @@ pub fn reindex(
     let mut existing = load(&path);
     if !existing.current() {
         existing.entries.clear();
+        existing.background.clear();
     }
+    let mut background = std::mem::take(&mut existing.background);
     let old: HashMap<String, IndexEntry> = existing
         .entries
         .into_iter()
@@ -373,16 +468,26 @@ pub fn reindex(
         }
     }
 
-    if !to_embed.is_empty() {
-        // One batch: per document its head, then each of its passages.
+    if !to_embed.is_empty() || background.is_empty() {
+        // One batch: per document its head, then each of its passages; the
+        // background sentences last, when the file does not have them yet.
         let cut: Vec<Vec<String>> = to_embed
             .iter()
             .map(|(_, d, _)| split_passages(&d.text))
             .collect();
         let mut texts: Vec<String> = Vec::new();
+        // A note that is one passage is not embedded twice: its own vector
+        // already is that passage's. Most notes are this short, and it
+        // halves the first build.
         for ((_, d, _), passages) in to_embed.iter().zip(&cut) {
             texts.push(clip(&d.text));
-            texts.extend(passages.iter().map(|p| passage_input(&d.title, p)));
+            if passages.len() > 1 {
+                texts.extend(passages.iter().map(|p| passage_input(&d.title, p)));
+            }
+        }
+        let fresh_background = background.is_empty();
+        if fresh_background {
+            texts.extend(BACKGROUND.iter().map(|s| s.to_string()));
         }
         let mut vectors = embedder.embed_passages(&texts)?.into_iter();
         if vectors.len() != texts.len() {
@@ -391,14 +496,23 @@ pub fn reindex(
             ));
         }
         for ((idx, _, _), passages) in to_embed.iter().zip(cut) {
-            entries[*idx].vector = vectors.next().unwrap_or_default();
+            let whole = vectors.next().unwrap_or_default();
+            let alone = passages.len() == 1;
             entries[*idx].passages = passages
                 .into_iter()
                 .map(|text| Passage {
                     text,
-                    vector: vectors.next().unwrap_or_default(),
+                    vector: if alone {
+                        whole.clone()
+                    } else {
+                        vectors.next().unwrap_or_default()
+                    },
                 })
                 .collect();
+            entries[*idx].vector = whole;
+        }
+        if fresh_background {
+            background = vectors.collect();
         }
     }
 
@@ -410,6 +524,7 @@ pub fn reindex(
         &IndexFile {
             scheme: EMBEDDING_SCHEME.to_string(),
             format: INDEX_FORMAT,
+            background,
             entries,
         },
     )?;
@@ -435,37 +550,101 @@ pub fn search(
     embedder: &mut dyn Embedder,
 ) -> AppResult<Vec<SearchHit>> {
     let path = index_path(project_root)?;
-    let file = load_cached(&path);
+    let loaded = load_cached(&path);
+    let file = &loaded.file;
     if file.entries.is_empty() || file.scheme != EMBEDDING_SCHEME {
         return Ok(Vec::new());
     }
     let qv = embedder.embed_query(query)?;
-    let mut hits: Vec<SearchHit> = file
+    let mut hits: Vec<SearchHit> = file.entries.iter().map(|e| hit_for(e, &qv)).collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits.truncate(k);
+    Ok(hits)
+}
+
+fn hit_for(e: &IndexEntry, qv: &[f32]) -> SearchHit {
+    let whole = cosine(qv, &e.vector);
+    let best = e
+        .passages
+        .iter()
+        .map(|p| (cosine(qv, &p.vector), p))
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let (score, snippet) = match best {
+        Some((s, p)) => (s.max(whole), passage_snippet(&p.text)),
+        None => (whole, e.snippet.clone()),
+    };
+    SearchHit {
+        id: e.id.clone(),
+        kind: e.kind.clone(),
+        title: e.title.clone(),
+        snippet,
+        score,
+    }
+}
+
+/// Search for the prompt path: the same scores as `search`, each with its
+/// lift over the background and its word coverage, best `rank` first. Empty
+/// until the index has background vectors (one written before them answers
+/// nothing here and is rebuilt by the next refresh).
+pub fn search_for_prompt(
+    project_root: &str,
+    prompt: &str,
+    k: usize,
+    embedder: &mut dyn Embedder,
+) -> AppResult<Vec<PromptHit>> {
+    let loaded = load_cached(&index_path(project_root)?);
+    let file = &loaded.file;
+    if file.entries.is_empty() || !file.current() {
+        return Ok(Vec::new());
+    }
+    let qv = embedder.embed_query(prompt)?;
+    let level = file
+        .background
+        .iter()
+        .map(|v| cosine(&qv, v))
+        .fold(f32::MIN, f32::max);
+
+    // Each prompt word weighs as the logarithm of how rare it is among the
+    // notes; a word no note has weighs most and can only lower coverage.
+    let n = file.entries.len() as f32;
+    let asked: HashSet<String> = words(prompt).collect();
+    let weights: Vec<(&String, f32)> = asked
+        .iter()
+        .map(|w| {
+            let df = loaded.words.iter().filter(|set| set.contains(w)).count() as f32;
+            (w, ((n + 1.0) / (df + 0.5)).ln())
+        })
+        .collect();
+    let total: f32 = weights.iter().map(|(_, x)| x).sum();
+
+    let mut hits: Vec<PromptHit> = file
         .entries
         .iter()
-        .map(|e| {
-            let whole = cosine(&qv, &e.vector);
-            let best = e
-                .passages
+        .zip(&loaded.words)
+        .map(|(e, has)| {
+            let hit = hit_for(e, &qv);
+            let lift = hit.score - level;
+            let found: f32 = weights
                 .iter()
-                .map(|p| (cosine(&qv, &p.vector), p))
-                .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            let (score, snippet) = match best {
-                Some((s, p)) => (s.max(whole), passage_snippet(&p.text)),
-                None => (whole, e.snippet.clone()),
-            };
-            SearchHit {
-                id: e.id.clone(),
-                kind: e.kind.clone(),
-                title: e.title.clone(),
-                snippet,
-                score,
+                .filter(|(w, _)| has.contains(*w))
+                .map(|(_, x)| x)
+                .sum();
+            let coverage = if total > 0.0 { found / total } else { 0.0 };
+            PromptHit {
+                hit,
+                lift,
+                coverage,
+                rank: lift + COVERAGE_WEIGHT * coverage,
             }
         })
         .collect();
     hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+        b.rank
+            .partial_cmp(&a.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     hits.truncate(k);
@@ -544,7 +723,7 @@ pub fn ensure_fresh(project_root: &str, embedder: &mut dyn Embedder) -> AppResul
 }
 
 /// Whether `sources` differ from what the index holds: another embedding
-/// scheme or entry format, a doc added or removed, a text or a title edited.
+/// scheme or file format, a doc added or removed, a text or a title edited.
 fn differs(file: &IndexFile, sources: &[SourceDoc]) -> bool {
     if !file.current() || file.entries.len() != sources.len() {
         return true;
@@ -703,6 +882,7 @@ mod tests {
         let file = |scheme: &str| IndexFile {
             scheme: scheme.to_string(),
             format: INDEX_FORMAT,
+            background: vec![vec![0.0]; BACKGROUND.len()],
             entries: sources.iter().map(entry).collect(),
         };
         assert!(!differs(&file(EMBEDDING_SCHEME), &sources));
@@ -751,9 +931,10 @@ mod tests {
 
         // A paragraph longer than a passage is cut between words, and a
         // document never yields more than its share.
-        let long = para("delta", 2000);
+        let long = para("delta", 4000);
         let got = split_passages(&long);
         assert_eq!(got.len(), MAX_PASSAGES);
+        assert!(char_len(&long) > MAX_PASSAGES * PASSAGE_MAX_CHARS);
         assert!(got
             .iter()
             .all(|p| char_len(p) <= PASSAGE_MAX_CHARS && p.ends_with("delta")));
@@ -766,8 +947,9 @@ mod tests {
     }
 
     /// With the real model: the answer sits in the third section of a long
-    /// note, beyond what the document vector reads. Prints the scores, which
-    /// are what the injection threshold is judged against.
+    /// note, beyond what the document vector reads. Prints the scores: note
+    /// how high an unrelated prompt lands, which is why the injection gate
+    /// does not use a fixed floor.
     /// `cargo test --lib real_model_finds_a_passage -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -873,13 +1055,15 @@ mod tests {
             let sources = vec![doc("a", "alpha text"), doc("b", "beta text")];
             let r = reindex(&root, &sources, &mut emb)?;
             assert_eq!((r.indexed, r.reused, r.removed, r.total), (2, 0, 0, 2));
-            // Each short doc is embedded twice: as a whole and as its one passage.
-            assert_eq!(emb.calls, 4);
+            // A short doc is embedded once. The background sentences are
+            // embedded with the first build.
+            let first = 2 + BACKGROUND.len();
+            assert_eq!(emb.calls, first);
 
             // Unchanged sources: zero embedder calls, everything reused.
             let r = reindex(&root, &sources, &mut emb)?;
             assert_eq!((r.indexed, r.reused, r.removed), (0, 2, 0));
-            assert_eq!(emb.calls, 4, "unchanged docs must not re-embed");
+            assert_eq!(emb.calls, first, "unchanged docs must not re-embed");
 
             // One edit + one removal + one addition.
             let sources = vec![doc("a", "alpha text EDITED"), doc("c", "gamma text")];
@@ -915,9 +1099,21 @@ mod tests {
                 "{}",
                 hits[0].snippet
             );
+            // The prompt path sees the same hit with its evidence: far above
+            // the background, every word of the prompt found in the note.
+            let asked = search_for_prompt(&root, &passage_input("long", &third), 10, &mut emb)?;
+            assert_eq!(asked[0].hit.id, "long");
+            assert!(asked[0].lift > 0.0, "{}", asked[0].lift);
+            assert!(asked[0].coverage > 0.99, "{}", asked[0].coverage);
+            assert!(asked[1].coverage < 0.5, "{}", asked[1].coverage);
+            assert!(asked[0].rank > asked[1].rank);
+            // A prompt with no word a note could hold has no coverage.
+            let asked = search_for_prompt(&root, "ok", 10, &mut emb)?;
+            assert!(asked.iter().all(|h| h.coverage == 0.0));
             reindex(&root, &sources, &mut emb)?;
 
             // Unknown project: empty, not an error.
+            assert!(search_for_prompt("/proj/none", "q", 5, &mut emb)?.is_empty());
             assert!(search("/proj/none", "q", 5, &mut emb)?.is_empty());
 
             // most_similar: exact text is the hit; threshold and kind filters gate.

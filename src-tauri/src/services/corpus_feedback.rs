@@ -23,8 +23,9 @@ use crate::services::project_index;
 
 /// Per-verdict score step. Ten net verdicts saturate the nudge.
 const NUDGE_STEP: f32 = 0.003;
-/// The nudge can break ties, never arguments: well under the 0.74 threshold
-/// band and typical score gaps between distinct topics.
+/// The nudge can break ties, never arguments: well under the typical gap
+/// between distinct topics, and the injection gate reads a note's lift
+/// without it.
 pub const NUDGE_CAP: f32 = 0.03;
 /// Unhelpful verdicts (with zero helpfuls) after which a doc stops being
 /// injected. Three clicks is deliberate: one misfire shouldn't bury a doc.

@@ -49,9 +49,21 @@ const MAX_HITS: usize = 2;
 /// are applied over this pool, THEN the top MAX_HITS survive — an excluded
 /// doc must not occupy a slot a useful one could take.
 const CANDIDATE_POOL: usize = 8;
-/// Cosine floor below which a hit is noise, not relevance. e5 scores cluster
-/// high; 0.74 keeps genuinely-related notes and drops topic-adjacent ones.
-const SCORE_THRESHOLD: f32 = 0.74;
+/// A note is handed over only when two things hold. Measured with the real
+/// model on this repository's own documents (see the ignored test
+/// `real_model_gate_on_the_repository_docs`): a fixed cosine floor cannot do
+/// this job — at the old 0.74 every prompt, an "ok" included, was handed two
+/// notes.
+///
+/// First, the note is closer to the prompt than a sentence about nothing is
+/// (`PromptHit::lift`).
+const LIFT_MIN: f32 = 0.02;
+/// Second, there is a reason to believe it is about the same thing and not
+/// only in the same language or the same register: it holds the prompt's
+/// distinctive words…
+const COVERAGE_MIN: f32 = 0.5;
+/// …or it stands clear of the best note that is not being handed over.
+const LEAD_MIN: f32 = 0.03;
 /// Cap on the injected block — context budget is the user's, not ours.
 const MAX_CONTEXT_CHARS: usize = 1200;
 /// Requests are one prompt + a couple of paths; anything bigger is not ours.
@@ -584,8 +596,8 @@ fn head(text: &str, cap: usize) -> String {
     cut
 }
 
-/// Answer a prompt against a project's index: search, filter by score, build
-/// the block. Pure over its inputs (embedder injected) so tests never need
+/// Answer a prompt against a project's index: search, keep what is about the
+/// prompt, build the block. Pure over its inputs (embedder injected) so tests never need
 /// the real model.
 fn answer(
     project_root: &str,
@@ -593,30 +605,37 @@ fn answer(
     embedder: &mut dyn Embedder,
 ) -> AppResult<(Vec<SearchHit>, Option<String>)> {
     let stats = corpus_feedback::stats(project_root);
-    let mut hits = semantic_index::search(project_root, prompt, CANDIDATE_POOL, embedder)?;
+    let mut hits =
+        semantic_index::search_for_prompt(project_root, prompt, CANDIDATE_POOL, embedder)?;
     // Outcome signals (E2), injection-path only: drop docs the user has
     // repeatedly voted useless, nudge the rest by their verdict history —
     // bounded, so semantics still dominate (see corpus_feedback).
     hits.retain(|h| {
         !stats
-            .get(&h.id)
+            .get(&h.hit.id)
             .map(corpus_feedback::DocStats::excluded)
             .unwrap_or(false)
     });
     for h in &mut hits {
-        if let Some(st) = stats.get(&h.id) {
-            h.score += st.nudge();
+        if let Some(st) = stats.get(&h.hit.id) {
+            h.rank += st.nudge();
         }
     }
     hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
+        b.rank
+            .partial_cmp(&a.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    // The best note left out is what the kept ones must stand clear of; with
+    // nothing left out, the background level itself (rank 0).
+    let rest = hits.get(MAX_HITS).map(|h| h.rank).unwrap_or(0.0);
     hits.truncate(MAX_HITS);
+    // Verdicts order the notes; they do not make an unrelated one relevant,
+    // so the lift is read without the nudge.
     let kept: Vec<SearchHit> = hits
         .into_iter()
-        .filter(|h| h.score >= SCORE_THRESHOLD)
+        .filter(|h| h.lift >= LIFT_MIN && (h.coverage >= COVERAGE_MIN || h.rank - rest >= LEAD_MIN))
+        .map(|h| h.hit)
         .collect();
     let context = build_context(&kept);
     Ok((kept, context))
@@ -1130,6 +1149,195 @@ pub fn start(app: tauri::AppHandle) {
 mod tests {
     use super::*;
 
+    /// The gate, measured with the real model on this repository's own
+    /// documents as the notes. Prints one line per prompt; the asserts are
+    /// loose on purpose — they catch a gate that stopped filtering or stopped
+    /// finding, not a point of drift.
+    /// `cargo test --release --lib real_model_gate -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_model_gate_on_the_repository_docs() {
+        let _env = crate::test_support::lock_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("ac-inject-real-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let prev = std::env::var("XDG_DATA_HOME").ok();
+        std::env::set_var("XDG_DATA_HOME", &base);
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let files = [
+            ".claude/agents/enterprise-readiness-reviewer.md",
+            ".claude/agents/finding-verifier.md",
+            ".claude/agents/performance-reviewer.md",
+            ".claude/agents/reliability-reviewer.md",
+            ".claude/agents/security-reviewer.md",
+            ".claude/agents/ux-a11y-reviewer.md",
+            ".claude/skills/enterprise-review/SKILL.md",
+            "CLAUDE.md",
+            "CONTRIBUTING.md",
+            "README.md",
+            "TESTIGO.md",
+            "docs/ACTIONS.md",
+            "docs/ASSISTANT.md",
+            "docs/LANDING_SHOTLIST.md",
+            "docs/TEAMS_APP_REGISTRATION.md",
+            "docs/WATCH.md",
+            "docs/WINDOWS_SIGNING.md",
+            "docs/aur-publish.md",
+            "docs/pairing-protocol.md",
+            "docs/snap-classic-request.md",
+            "docs/threat-model-voice-companion.md",
+        ];
+        let docs: Vec<semantic_index::SourceDoc> = files
+            .iter()
+            .map(|f| semantic_index::SourceDoc {
+                id: format!("memory:{f}"),
+                kind: "memory".into(),
+                title: f.to_string(),
+                text: fs::read_to_string(repo.join(f))
+                    .unwrap()
+                    .chars()
+                    .take(12_000)
+                    .collect(),
+            })
+            .collect();
+        // (prompt, a fragment of the file that answers it; "" = nothing does)
+        let prompts: &[(&str, &str)] = &[
+            ("how do I sign the Windows installer", "WINDOWS_SIGNING"),
+            ("publicar el paquete en AUR", "aur-publish"),
+            (
+                "how does the phone pair with the desktop",
+                "pairing-protocol",
+            ),
+            ("register the Teams app", "TEAMS_APP"),
+            (
+                "what screenshots do we need for the landing page",
+                "LANDING",
+            ),
+            ("is every commit required to be signed off?", "C"),
+            ("where do secrets have to be stored", "CLAUDE"),
+            ("add a new tauri command", "CLAUDE"),
+            ("can the scheduled agent merge its own PR", "CLAUDE"),
+            ("what may the assistant do without asking", "ASSISTANT"),
+            ("rename an action id in the palette", "ACTIONS"),
+            ("threats of the voice companion microphone", "threat-model"),
+            ("request classic confinement for the snap", "snap-classic"),
+            ("review the app for accessibility problems", "ux-a11y"),
+            ("check performance before the release", "performance"),
+            ("qué registra el ledger por cada turno", "TESTIGO"),
+            ("run the full pre-release review", "enterprise-review"),
+            ("cómo firmo el instalador de windows", "WINDOWS_SIGNING"),
+            ("el celular no se empareja con la compu", "pairing-protocol"),
+            ("pin third-party GitHub Actions by SHA", "CLAUDE"),
+            ("may I use git add -A here", "CLAUDE"),
+            ("no usar colores hex nuevos en la interfaz", "CLAUDE"),
+            ("which gates do I run after changing CSS", "CLAUDE"),
+            ("certificate for code signing on windows", "WINDOWS_SIGNING"),
+            ("QR code pairing handshake", "pairing-protocol"),
+            (
+                "what does the security reviewer look for",
+                "security-reviewer",
+            ),
+            ("verify a finding before fixing it", "finding-verifier"),
+            (
+                "state that is lost on a crash, non-atomic writes",
+                "reliability-reviewer",
+            ),
+            ("enable the experimental assistant", "ASSISTANT"),
+            ("list of palette action ids for navigation", "ACTIONS"),
+            ("teams manifest for the companion app", "TEAMS_APP"),
+            ("snap store classic review", "snap-classic"),
+            ("hero screenshot for the website", "LANDING"),
+            ("DCO sign-off for contributions", "CONTRIBUTING"),
+            ("ok", ""),
+            ("sí, seguí", ""),
+            ("dale", ""),
+            ("continue", ""),
+            ("thanks", ""),
+            ("hacelo", ""),
+            ("ya está", ""),
+            ("perfecto, gracias", ""),
+            ("go on", ""),
+            ("no, undo that", ""),
+            ("what's next?", ""),
+            ("resumime lo que hiciste", ""),
+            ("show me the diff", ""),
+            ("make it shorter", ""),
+            ("fix the typo", ""),
+            ("why is this failing?", ""),
+            ("run the tests again", ""),
+            ("translate this to French", ""),
+            ("write a haiku about the sea", ""),
+            ("write a poem about autumn", ""),
+            ("what is the capital of France", ""),
+            ("what time is it in Tokyo", ""),
+            ("explain how TCP congestion control works", ""),
+            ("explain monads", ""),
+            ("how do I center a div", ""),
+            ("kubernetes pod keeps restarting", ""),
+            ("convert this csv to json", ""),
+            ("best pizza dough recipe", ""),
+            ("receta de milanesas a la napolitana", ""),
+            ("cuánto es 17 por 23", ""),
+        ];
+        let root = "/proj/inject-real";
+        let run = || {
+            let mut emb = embedding_service::CandleEmbedder::new();
+            semantic_index::reindex(root, &docs, &mut emb).unwrap();
+            let (mut found, mut wrong, mut silent, mut noise) = (0, 0, 0, 0);
+            let (mut with_answer, mut without) = (0, 0);
+            for (prompt, want) in prompts {
+                let (kept, _) = answer(root, prompt, &mut emb).unwrap();
+                let names: Vec<&str> = kept.iter().map(|h| h.title.as_str()).collect();
+                let verdict = if want.is_empty() {
+                    without += 1;
+                    if kept.is_empty() {
+                        "quiet"
+                    } else {
+                        noise += 1;
+                        "NOISE"
+                    }
+                } else {
+                    with_answer += 1;
+                    if kept.is_empty() {
+                        silent += 1;
+                        "silent"
+                    } else if names.iter().any(|n| n.contains(want)) {
+                        found += 1;
+                        "found"
+                    } else {
+                        wrong += 1;
+                        "WRONG"
+                    }
+                };
+                println!("{verdict:7} {prompt}  ->  {names:?}");
+            }
+            println!(
+                "with an answer: {found} found, {wrong} wrong, {silent} silent of {with_answer}; \
+                 without: {noise} handed a note of {without}"
+            );
+            assert!(
+                noise * 10 <= without,
+                "too many prompts about nothing got a note"
+            );
+            assert!(found * 2 >= with_answer, "too few answers found");
+            assert!(wrong * 4 <= with_answer, "too many wrong notes");
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        match prev {
+            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+        fs::remove_dir_all(&base).ok();
+        if let Err(p) = result {
+            std::panic::resume_unwind(p);
+        }
+    }
+
     #[test]
     fn refresh_gate_allows_one_run_per_project_and_waits_out_the_cooldown() {
         let mut g = RefreshGate::default();
@@ -1238,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn answer_filters_below_threshold_with_a_fake_embedder() {
+    fn answer_keeps_only_what_is_about_the_prompt_with_a_fake_embedder() {
         // Serial with other env-mutating tests.
         let _env = crate::test_support::lock_env();
         let nanos = SystemTime::now()
@@ -1288,7 +1496,11 @@ mod tests {
         semantic_index::reindex(root, &docs, &mut Fake).unwrap();
 
         let (kept, context) = answer(root, "how do we release?", &mut Fake).unwrap();
-        assert_eq!(kept.len(), 1, "orthogonal doc must fall below threshold");
+        assert_eq!(
+            kept.len(),
+            1,
+            "a doc no closer than the background must not be kept"
+        );
         assert_eq!(kept[0].title, "release lessons");
         assert!(context.unwrap().contains("release lessons"));
 
@@ -1366,7 +1578,7 @@ mod tests {
         assert_eq!(kept[0].id, "memory:beta.md", "nudge breaks the near-tie");
 
         // …but even a saturated nudge can never lift the clearly-worse doc
-        // (0.7 + 0.03 is far from both the tie and the threshold).
+        // (it sits at the background's level: no lift, whatever its votes).
         for _ in 0..20 {
             crate::services::corpus_feedback::set_verdict(root, "memory:far.md", true).unwrap();
         }
