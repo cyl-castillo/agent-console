@@ -21,6 +21,48 @@ under() { # under <path> <root>: is <path> strictly inside <root>?
   [[ -n "$2" && "$1" == "$2"/* ]]
 }
 
+warn() {
+  printf 'desktop tests: %s\n' "$*" >&2
+}
+
+# mounts_under <root>: the mount points still inside <root>, deepest first,
+# each ended by a NUL. Read from the kernel's table, which writes a space, a
+# tab, a newline and a backslash in a path as \040, \011, \012 and \134.
+mounts_under() {
+  local root="$1" _id _parent _dev _fsroot point _rest
+  [[ -r /proc/self/mountinfo ]] || return 0
+  while read -r _id _parent _dev _fsroot point _rest; do
+    point="${point//\\040/ }"
+    point="${point//\\011/$'\t'}"
+    point="${point//\\012/$'\n'}"
+    point="${point//\\134/\\}"
+    if under "$point" "$root"; then
+      printf '%s\0' "$point"
+    fi
+  done </proc/self/mountinfo | sort -rz
+}
+
+# release_mounts <root>: unmount what the run left mounted inside <root>.
+# The run's bus starts xdg-document-portal, which mounts a FUSE filesystem at
+# $XDG_RUNTIME_DIR/doc; killed with the rest of the run, it can leave that
+# mount behind, and a directory that is a mount point cannot be removed.
+# Succeeds only when nothing is mounted inside <root> any more.
+release_mounts() {
+  local root="$1" point tool
+  local -a points=()
+  mapfile -d '' -t points < <(mounts_under "$root")
+  for point in "${points[@]}"; do
+    under "$point" "$root" || continue
+    for tool in fusermount3 fusermount; do
+      command -v "$tool" >/dev/null || continue
+      # Lazy: the processes that held it are already gone.
+      "$tool" -u -z "$point" 2>/dev/null && break
+    done
+  done
+  mapfile -d '' -t points < <(mounts_under "$root")
+  [[ ${#points[@]} -eq 0 ]]
+}
+
 # ---------------------------------------------------------------- inner stage
 # Runs inside dbus-run-session and xvfb-run, with the isolated environment.
 if [[ "${1:-}" == "--inner" ]]; then
@@ -54,6 +96,9 @@ NATIVE_DRIVER="$(command -v WebKitWebDriver || true)"
 [[ -x "$NATIVE_DRIVER" ]] || fail "WebKitWebDriver not found (apt install webkitgtk-webdriver)"
 
 ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-console-desktop.XXXXXXXX")"
+# The path as the kernel's mount table writes it: no symbolic link, no doubled
+# slash. The clean-up compares mount points against it.
+ROOT="$(cd "$ROOT" && pwd -P)"
 RUN_PID=""
 
 cleanup() {
@@ -71,8 +116,14 @@ cleanup() {
   fi
   if [[ -n "${DESKTOP_TEST_KEEP:-}" ]]; then
     printf 'desktop tests: kept %s (DESKTOP_TEST_KEEP is set)\n' "$ROOT" >&2
-  elif [[ -n "$ROOT" && -d "$ROOT" && "$ROOT" == "${TMPDIR:-/tmp}"/agent-console-desktop.* ]]; then
-    rm -rf -- "$ROOT"
+  elif [[ -n "$ROOT" && -d "$ROOT" && "${ROOT##*/}" == agent-console-desktop.* ]]; then
+    # A failure here is reported and nothing more: the exit code stays the
+    # checks' own. Nothing is removed through a mount that is still there.
+    if ! release_mounts "$ROOT"; then
+      warn "left $ROOT behind: a filesystem is still mounted inside it (fusermount3 -u the mount point, then remove the directory)"
+    elif ! rm -rf --one-file-system -- "$ROOT"; then
+      warn "left $ROOT behind: it could not be removed"
+    fi
   fi
   exit "$code"
 }
