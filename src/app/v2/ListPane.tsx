@@ -31,14 +31,15 @@ export function ListPane() {
         const tabs = sec.tabs.filter(isTabEnabled);
         if (tabs.length === 0) return null;
         return (
-          <section key={sec.label} className="mb-2">
-            <SectionHeader title={sec.label} />
+          <section key={sec.label} className="mb-2 px-1.5">
+            <SectionHeader title={sec.label} className="px-1.5" />
             {tabs.map((t) => (
               <Row
                 key={t}
                 title={TAB_LABELS[t]}
                 selected={t === tab}
                 onClick={() => setTab(t)}
+                className="rounded-2 px-1.5"
                 data-testid={`list-${t}`}
               />
             ))}
@@ -46,12 +47,13 @@ export function ListPane() {
         );
       })}
       {destination === "settings" && (
-        <section className="mb-2">
-          <SectionHeader title="Workspace" />
+        <section className="mb-2 px-1.5">
+          <SectionHeader title="Workspace" className="px-1.5" />
           <Row
             title="Modules…"
             subtitle="Switch parts of the console on or off"
             onClick={() => window.dispatchEvent(new CustomEvent("ac:open-modules"))}
+            className="rounded-2 px-1.5"
             data-testid="list-modules"
           />
         </section>

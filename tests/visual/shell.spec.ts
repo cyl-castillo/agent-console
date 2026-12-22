@@ -1138,6 +1138,19 @@ test("F1 sidebar: names keep their width, rows are flat, recency orders, ✻ sta
   const row = page.locator("[data-testid='session-sess-m09'] > button");
   await expect(row).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(row).toHaveCSS("border-top-width", "0px");
+  // The team jobs under the sessions are rows too, not cards: no border and
+  // no fill of their own (the bare `button` rule painted both).
+  const job = page.locator("[data-testid^='team-job-']").first();
+  await expect(job).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(job).toHaveCSS("border-top-width", "0px");
+  // A session with no branch and no PR takes two lines: its name with its
+  // age, then who runs it and what it is at.
+  const plain = page.getByTestId("session-sess-m04");
+  const nameBox = await plain.getByTestId("session-name").boundingBox();
+  const whereBox = await plain.getByTestId("session-where").boundingBox();
+  const lineBox = await plain.getByTestId("session-line").boundingBox();
+  expect(Math.abs(whereBox!.y - lineBox!.y)).toBeLessThan(2);
+  expect(whereBox!.y).toBeGreaterThan(nameBox!.y + nameBox!.height - 2);
 
   // Groups: 1–3 working (open turn), 4–8 ready (their turn closed), the rest
   // stopped; nothing is idle (every live one has a turn) — and each

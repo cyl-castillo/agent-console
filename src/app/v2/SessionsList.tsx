@@ -118,6 +118,9 @@ function SessionRow({
 }) {
   const [draft, setDraft] = useState(session.name);
   const engine = profileFor(session.agent).label;
+  // A name in medium weight where the human is waited on.
+  const attention = state === "needs-you";
+  const ownLine = Boolean(pr || session.worktree || cost !== undefined);
   useEffect(() => {
     if (renaming) setDraft(session.name);
   }, [renaming, session.name]);
@@ -125,7 +128,7 @@ function SessionRow({
     <ContextMenu
       items={menu}
       className={cn(
-        "group flex items-stretch transition-colors dur-1 hover:bg-[var(--hover)]",
+        "group mx-1.5 flex items-stretch rounded-2 transition-colors dur-1 hover:bg-[var(--hover)]",
         active && "bg-[var(--accent-12)]",
       )}
       data-testid={`session-${session.id}`}
@@ -147,9 +150,9 @@ function SessionRow({
         aria-current={active ? "true" : undefined}
         tabIndex={tabIndex}
         data-session-row
-        className="unbutton flex min-h-9 min-w-0 flex-1 items-center gap-2 py-1 pl-3 pr-1 text-left font-sans text-body text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        className="unbutton flex min-h-9 min-w-0 flex-1 items-start gap-2 rounded-2 py-1.5 pl-1.5 pr-1 text-left font-sans text-body text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
-        <StatusGlyph state={state} />
+        <StatusGlyph state={state} className="mt-0.5" />
         <span className="min-w-0 flex-1">
           {renaming ? (
             <input
@@ -174,16 +177,29 @@ function SessionRow({
               data-testid="session-rename"
             />
           ) : (
-            <span className="block truncate" data-testid="session-name">
-              {session.name}
+            <span className="flex min-w-0 items-baseline gap-2">
+              <span
+                className={cn("min-w-0 flex-1 truncate", attention && "font-medium")}
+                data-testid="session-name"
+              >
+                {session.name}
+              </span>
+              <span
+                className="shrink-0 text-caption text-muted-foreground tabular-nums"
+                title={`Last activity ${absolute(lastActive)}`}
+              >
+                {relative(lastActive, now)}
+              </span>
             </span>
           )}
           {/* Who runs it and where: the engine by name, the branch when the
               session has its own, the PR its commits are on. The branch gives
-              way first: the chip keeps its width. */}
-          <span className="flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground">
+              way first: the chip keeps its width. What the session is at
+              follows on the same line; a row with a branch or a PR has no
+              room for it there, so it takes a line of its own. */}
+          <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-small text-muted-foreground">
             <span
-              className="min-w-0 truncate"
+              className={cn("min-w-0 truncate", !ownLine && line && "max-w-[50%] shrink-0")}
               title={session.model ? `${engine} · ${session.model}` : undefined}
               data-testid="session-where"
             >
@@ -218,33 +234,35 @@ function SessionRow({
                 #{pr.number} · {ciLabel(pr.ci)}
               </Chip>
             )}
+            {cost !== undefined && (
+              <span className="shrink-0 tabular-nums" data-testid="session-cost">
+                ${cost.toFixed(2)}
+              </span>
+            )}
+            {line && (
+              <>
+                {!ownLine && <span aria-hidden>·</span>}
+                <span
+                  className={cn(
+                    "min-w-0 truncate",
+                    ownLine ? "basis-full" : "flex-1",
+                    // Foreground, not a tint, for the same reason as the chip.
+                    line.tone === "strong" ? "text-foreground" : "text-muted-foreground",
+                  )}
+                  data-testid="session-line"
+                >
+                  {line.text}
+                </span>
+              </>
+            )}
           </span>
-          {line && (
-            <span
-              className={cn(
-                "block truncate text-small",
-                // Foreground, not a tint, for the same reason as the chip.
-                line.tone === "strong" ? "text-foreground" : "text-muted-foreground",
-              )}
-              data-testid="session-line"
-            >
-              {line.text}
-            </span>
-          )}
-        </span>
-        <span
-          className="shrink-0 text-right font-code text-caption text-muted-foreground tabular-nums"
-          title={`Last activity ${absolute(lastActive)}`}
-        >
-          {cost !== undefined && <span className="block">${cost.toFixed(2)}</span>}
-          <span className="block">{relative(lastActive, now)}</span>
         </span>
       </button>
       {/* Its own slot: shown on hover, on keyboard focus, on the active row
           and while its menu is open — the name and the age stay readable. */}
       <span
         className={cn(
-          "flex shrink-0 items-center pr-1 opacity-0 transition-opacity dur-1 focus-within:opacity-100 group-hover:opacity-100 has-[[data-popup-open]]:opacity-100",
+          "flex shrink-0 items-start pr-1 pt-1 opacity-0 transition-opacity dur-1 focus-within:opacity-100 group-hover:opacity-100 has-[[data-popup-open]]:opacity-100",
           active && "opacity-100",
         )}
         data-testid="session-actions"
@@ -291,7 +309,7 @@ function FoldHeader({
       onClick={onToggle}
       aria-expanded={open}
       data-testid={testId}
-      className="unbutton flex h-7 w-full items-center gap-2 px-3 text-left font-sans text-caption font-semibold uppercase tracking-wide text-faint-foreground hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      className="unbutton flex h-7 w-full items-center gap-1.5 px-3 text-left font-sans text-small font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
     >
       <ChevronRight
         size={12}
@@ -300,10 +318,8 @@ function FoldHeader({
       />
       {leading}
       {title}
-      <span className="font-code font-normal tabular-nums">{count}</span>
-      {hint && !open && (
-        <span className="ml-auto font-normal normal-case tracking-normal">{hint}</span>
-      )}
+      <span className="text-caption font-normal tabular-nums">{count}</span>
+      {hint && !open && <span className="ml-auto text-caption font-normal">{hint}</span>}
     </button>
   );
 }
@@ -577,10 +593,8 @@ export function SessionsList() {
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="sessions-list">
-      <div className="flex h-8 shrink-0 items-center gap-2 px-3 font-sans">
-        <span className="text-caption font-semibold uppercase tracking-wide text-faint-foreground">
-          Sessions
-        </span>
+      <div className="flex h-10 shrink-0 items-center gap-2 pl-3 pr-1.5 font-sans">
+        <span className="text-body font-semibold text-foreground">Sessions</span>
         <Tooltip
           content={
             overWip
@@ -599,6 +613,7 @@ export function SessionsList() {
         <Tooltip content="New session · Ctrl+T — Enter starts with the last agent and model">
           <Button
             size="sm"
+            variant="ghost"
             aria-label="New session"
             aria-pressed={choosing}
             icon={<Plus size={14} />}
@@ -640,11 +655,11 @@ export function SessionsList() {
         </div>
       )}
       {sessions.length > 0 && (
-        <div className="relative shrink-0 px-3 pb-2">
+        <div className="relative shrink-0 px-2 pb-1">
           <Search
             size={14}
             aria-hidden
-            className="pointer-events-none absolute left-5 top-1.5 text-muted-foreground"
+            className="pointer-events-none absolute left-4 top-2 text-muted-foreground"
           />
           <Input
             ref={filterRef}
@@ -670,7 +685,7 @@ export function SessionsList() {
                 else if (archived.length > 0) restore(archived[0].id);
               }
             }}
-            className="pl-7 text-small"
+            className="h-8 border-transparent bg-[var(--hover)] pl-7 text-small"
             data-testid="sessions-filter"
           />
         </div>
@@ -699,23 +714,18 @@ export function SessionsList() {
           if (all.length === 0) return null;
           const list = rowsOf(state);
           return (
-            <section key={state} data-testid={`sessions-${state}`}>
+            <section key={state} className="pt-2" data-testid={`sessions-${state}`}>
               {state === "stopped" && !filtering ? (
                 <FoldHeader
                   title={title}
                   count={all.length}
                   open={stoppedOpen}
                   onToggle={() => setStoppedOpen(!stoppedOpen)}
-                  leading={<StatusGlyph state={state} />}
                   hint={`last ${relative(lastActive.get(all[0].id) ?? all[0].createdAtMs, now)}`}
                   testId="sessions-stopped-toggle"
                 />
               ) : (
-                <SectionHeader
-                  title={title}
-                  count={all.length}
-                  leading={<StatusGlyph state={state} />}
-                />
+                <SectionHeader title={title} count={all.length} />
               )}
               {list.map((s) => (
                 <SessionRow
@@ -743,8 +753,8 @@ export function SessionsList() {
           );
         })}
         {teamJobs.length > 0 && (
-          <section data-testid="sessions-team-jobs" aria-label="Team jobs">
-            <SectionHeader title="Team jobs" count={teamJobs.length} />
+          <section className="px-1.5 pt-2" data-testid="sessions-team-jobs" aria-label="Team jobs">
+            <SectionHeader title="Team jobs" count={teamJobs.length} className="px-1.5" />
             {teamJobs.map((t) => (
               <Row
                 key={t.id}
@@ -753,13 +763,14 @@ export function SessionsList() {
                 subtitle={`${t.line} · ${t.agents} agent${t.agents === 1 ? "" : "s"}`}
                 trailing={relative(t.updatedAtMs, now)}
                 onClick={() => void openJob(t)}
+                className="rounded-2 px-1.5 py-1.5"
                 data-testid={`team-job-${t.id}`}
               />
             ))}
           </section>
         )}
         {archived.length > 0 && (
-          <section>
+          <section className="pt-2">
             {filtering ? (
               <SectionHeader title="History" count={archived.length} />
             ) : (
@@ -798,7 +809,7 @@ export function SessionsList() {
       {sessions.length > 0 && (
         // The keys of the list, where they are used: nothing to discover.
         <div
-          className="flex h-7 shrink-0 items-center truncate border-t border-border px-3 font-sans text-caption text-muted-foreground"
+          className="flex h-7 shrink-0 items-center truncate px-3 font-sans text-caption text-muted-foreground"
           data-testid="sessions-keys"
         >
           ↑↓ move · Enter open · F2 rename · / filter

@@ -23,7 +23,9 @@ export const Row = forwardRef<HTMLButtonElement, RowProps>(function Row(
       type={type}
       aria-current={selected ? "true" : undefined}
       className={cn(
-        "flex w-full items-center gap-2 px-3 text-left font-sans text-body text-foreground transition-colors dur-1",
+        // Transparent by its own classes: the legacy bare `button` rule would
+        // paint each row as a card (border, fill, radius).
+        "flex w-full items-center gap-2 rounded-none border-0 bg-transparent px-3 text-left font-sans text-body text-foreground transition-colors dur-1",
         subtitle ? "min-h-9 py-1" : "h-7",
         "hover:bg-[var(--hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
         selected && "bg-[var(--accent-12)]",
@@ -39,7 +41,7 @@ export const Row = forwardRef<HTMLButtonElement, RowProps>(function Row(
         )}
       </span>
       {trailing && (
-        <span className="shrink-0 font-code text-caption text-muted-foreground tabular-nums">
+        <span className="shrink-0 font-sans text-caption text-muted-foreground tabular-nums">
           {trailing}
         </span>
       )}
