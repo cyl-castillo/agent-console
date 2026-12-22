@@ -317,6 +317,7 @@ pub fn run() {
             commands::fanout::fanout_discard,
             commands::hooks::approvals_pending,
             commands::testigo::testigo_list,
+            commands::testigo::testigo_tail,
             commands::testigo::testigo_verify,
             commands::testigo::testigo_link_case,
             commands::testigo::testigo_export,

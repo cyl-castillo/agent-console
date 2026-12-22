@@ -3,19 +3,25 @@
 // args. Scenarios layer overrides on top of the defaults; unknown commands
 // resolve to `null` and are logged once so a missing fixture is visible in the
 // story's console rather than a silent blank panel.
-import { defaultFixtures } from "./defaults";
+import { defaultFixtures, ledgerTailOf } from "./defaults";
 
 export type FixtureFn = (args: Record<string, unknown>) => unknown;
 export type Fixture = FixtureFn | unknown;
 export type FixtureMap = Record<string, Fixture>;
 
-let active: FixtureMap = { ...defaultFixtures };
+/// Commands answered from another command's fixture, so a scenario that
+/// overrides the source gets both.
+const derived: FixtureMap = {
+  testigo_tail: (args: Record<string, unknown>) => ledgerTailOf(active.testigo_list, args),
+};
+
+let active: FixtureMap = { ...defaultFixtures, ...derived };
 const warned = new Set<string>();
 /// Every command invoked, in order — stories and tests assert on it.
 export const invokeLog: { cmd: string; args: Record<string, unknown> }[] = [];
 
 export function applyFixtures(overrides: FixtureMap = {}): void {
-  active = { ...defaultFixtures, ...overrides };
+  active = { ...defaultFixtures, ...derived, ...overrides };
   invokeLog.length = 0;
 }
 

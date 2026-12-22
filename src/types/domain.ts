@@ -380,6 +380,16 @@ export interface TurnRewindResult {
   forkError: string | null;
 }
 
+/// The ledger lines past an offset (mirrors the Rust LedgerTail): what the
+/// live views read on every appended line instead of the whole ledger.
+export interface LedgerTail {
+  events: ProofEvent[];
+  /// Byte offset to ask from next time.
+  cursor: number;
+  /// `events` is the whole ledger: replace what was held instead of adding.
+  reset: boolean;
+}
+
 /// Result of walking a project's Testigo chain (mirrors the Rust VerifyReport).
 export interface TestigoVerifyReport {
   ok: boolean;
