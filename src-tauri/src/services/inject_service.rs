@@ -26,7 +26,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +39,7 @@ use crate::services::embedding_service::{self, model_ready, Embedder};
 use crate::services::projects_service;
 use crate::services::semantic_index::{self, SearchHit};
 use crate::services::work_profile;
+use crate::services::worktree_service;
 use crate::state::AppState;
 
 /// How many hits may be injected into one prompt. Deliberately small: the
@@ -164,6 +165,124 @@ pub fn resolve_project_root(cwd: &str, known_roots: &[String]) -> String {
         .max_by_key(|r| r.len())
         .unwrap_or(norm)
         .to_string()
+}
+
+/// `resolve_project_root`, plus the one case a path prefix cannot see: a git
+/// worktree that lives outside its project's folder (a fan-out's under the
+/// temp dir, one the user keeps beside the repository). Its sessions belong
+/// to the project, so they read the project's memory and not an index of
+/// their own that nobody ever built.
+pub fn project_root_for(cwd: &str, known_roots: &[String]) -> String {
+    let direct = resolve_project_root(cwd, known_roots);
+    let trimmed = |r: &str| r.trim_end_matches(['/', '\\']).to_string();
+    if known_roots.iter().any(|r| trimmed(r) == direct) {
+        return direct;
+    }
+    let Some(main) = worktree_service::main_checkout_of(Path::new(cwd)) else {
+        return direct;
+    };
+    known_roots
+        .iter()
+        .filter(|r| !r.trim().is_empty())
+        .filter_map(|r| {
+            let canon = fs::canonicalize(r).ok()?;
+            main.starts_with(&canon)
+                .then(|| (canon.components().count(), trimmed(r)))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, root)| root)
+        .unwrap_or(direct)
+}
+
+// ---------------------------------------------------------------------------
+// Freshness: the index follows the notes without anyone pressing a button.
+// ---------------------------------------------------------------------------
+
+/// Shortest gap between two background checks of one project's index. A
+/// check with nothing to do reads the notes and the skills and stops; this
+/// keeps a burst of prompts from doing even that over and over.
+const REFRESH_COOLDOWN_MS: u64 = 30_000;
+/// Projects remembered by the gate before it forgets them all. A cwd outside
+/// every known project is its own key, so the map is bounded by hand.
+const REFRESH_GATE_CAP: usize = 256;
+
+/// Decides whether a background check may start: one per project at a time,
+/// and not again before the cooldown.
+#[derive(Default)]
+struct RefreshGate {
+    last_ms: HashMap<String, u64>,
+    running: std::collections::HashSet<String>,
+}
+
+impl RefreshGate {
+    fn try_start(&mut self, root: &str, now_ms: u64) -> bool {
+        if self.running.contains(root) {
+            return false;
+        }
+        if let Some(last) = self.last_ms.get(root) {
+            if now_ms.saturating_sub(*last) < REFRESH_COOLDOWN_MS {
+                return false;
+            }
+        }
+        if self.last_ms.len() >= REFRESH_GATE_CAP {
+            self.last_ms.clear();
+        }
+        self.last_ms.insert(root.to_string(), now_ms);
+        self.running.insert(root.to_string());
+        true
+    }
+
+    fn finish(&mut self, root: &str) {
+        self.running.remove(root);
+    }
+}
+
+static REFRESH: Mutex<Option<RefreshGate>> = Mutex::new(None);
+
+fn with_refresh_gate<T>(f: impl FnOnce(&mut RefreshGate) -> T) -> T {
+    let mut guard = REFRESH.lock().unwrap_or_else(|p| p.into_inner());
+    f(guard.get_or_insert_with(RefreshGate::default))
+}
+
+/// Bring a project's index up to date with its notes and skills, on a thread
+/// of its own, after the prompt has been answered. A note written or edited
+/// since the last pass (by the user, by an accepted suggestion, by the agent
+/// itself) is retrievable from the next prompt on, and a project whose index
+/// was never built gets one.
+///
+/// Same gates as the injection it serves: only for a project whose memory is
+/// on and only with the model already on disk — this never downloads. It
+/// uses its own embedder, so a long first build cannot hold the shared one
+/// and make prompts time out.
+fn refresh_index_soon(root: String) {
+    if !is_enabled(&root) || !model_ready() {
+        return;
+    }
+    if !with_refresh_gate(|g| g.try_start(&root, now_ms())) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("memory-index-refresh".into())
+        .spawn({
+            let root = root.clone();
+            move || {
+                let mut embedder = embedding_service::CandleEmbedder::new();
+                match semantic_index::refresh_if_stale(&root, &mut embedder) {
+                    Ok(Some(r)) => tracing::info!(
+                        "inject: memory index refreshed ({} embedded, {} kept, {} dropped)",
+                        r.indexed,
+                        r.reused,
+                        r.removed
+                    ),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("inject: memory index refresh failed: {e}"),
+                }
+                with_refresh_gate(|g| g.finish(&root));
+            }
+        });
+    if spawned.is_err() {
+        with_refresh_gate(|g| g.finish(&root));
+    }
 }
 
 /// Render kept hits as the context block the agent will read. The stale-memory
@@ -857,6 +976,14 @@ fn serve_connection(stream: &mut TcpStream, app: &tauri::AppHandle) {
             respond_json(stream, &payload)
         }
     };
+    // After the answer, never before it: the prompt does not wait for this.
+    if !req.cwd.trim().is_empty() {
+        let roots: Vec<String> = projects_service::load()
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        refresh_index_soon(project_root_for(&req.cwd, &roots));
+    }
     // Dedupe only counts a title as sent once it actually reached the hook —
     // an aborted (timed-out) socket keeps it eligible for the next prompt.
     if delivered {
@@ -882,7 +1009,7 @@ fn handle_and_render(
         .into_iter()
         .map(|p| p.path)
         .collect();
-    let root = resolve_project_root(cwd, &roots);
+    let root = project_root_for(cwd, &roots);
     let mut blocks: Vec<String> = Vec::new();
     let mut hits: Vec<InjectedHit> = Vec::new();
     // A session mode (explain simply) goes first and is served whatever the
@@ -1002,6 +1129,62 @@ pub fn start(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_gate_allows_one_run_per_project_and_waits_out_the_cooldown() {
+        let mut g = RefreshGate::default();
+        assert!(g.try_start("/p/a", 1_000));
+        // Still running, and another project is independent.
+        assert!(!g.try_start("/p/a", 1_001));
+        assert!(g.try_start("/p/b", 1_001));
+        g.finish("/p/a");
+        // Done, but inside the cooldown.
+        assert!(!g.try_start("/p/a", 1_000 + REFRESH_COOLDOWN_MS - 1));
+        assert!(g.try_start("/p/a", 1_000 + REFRESH_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn a_worktree_outside_its_project_resolves_to_the_project() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("ac-inject-wt-{}-{nanos}", std::process::id()));
+        let repo = base.join("app");
+        let wt = base.join("elsewhere").join("app-wt-f1");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "T"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "seed"]);
+        git(&["worktree", "add", "-q", "-b", "f1", wt.to_str().unwrap()]);
+
+        let project = repo.to_string_lossy().to_string();
+        let roots = vec![project.clone(), "/home/u/other".to_string()];
+        let cwd = wt.join("src");
+        fs::create_dir_all(&cwd).unwrap();
+        assert_eq!(project_root_for(&cwd.to_string_lossy(), &roots), project);
+        // A project the user does not have: the worktree stays its own key.
+        let strangers = vec!["/home/u/other".to_string()];
+        assert_eq!(
+            project_root_for(&wt.to_string_lossy(), &strangers),
+            wt.to_string_lossy()
+        );
+        // Inside a known project nothing changes.
+        assert_eq!(project_root_for(&project, &roots), project);
+        fs::remove_dir_all(&base).ok();
+    }
 
     #[test]
     fn resolves_cwd_to_longest_known_root() {

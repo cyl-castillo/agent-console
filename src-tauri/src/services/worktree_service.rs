@@ -655,6 +655,56 @@ pub fn save_setup_config(repo: &Path, config: &SetupConfig) -> AppResult<()> {
     Ok(())
 }
 
+/// Largest link file read by `main_checkout_of`: git writes one short path.
+const LINK_FILE_MAX: u64 = 4096;
+
+fn read_link_file(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > LINK_FILE_MAX {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// The main checkout that the linked git worktree holding `dir` belongs to,
+/// read from the two link files git itself wrote. `None` for a main checkout,
+/// a submodule, a bare repository or a folder that is not a worktree.
+///
+/// No process is spawned, so the prompt path can afford it.
+///
+/// A folder's own `.git` file is written by whoever made the folder, so it is
+/// not believed alone: a cloned folder could name someone else's repository
+/// and be handed that project's memory. The answer counts only when the
+/// repository names this folder back in `<repo>/.git/worktrees/<name>/gitdir`,
+/// a file only someone who can already write inside that repository can
+/// create.
+pub fn main_checkout_of(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir
+        .ancestors()
+        .take(64)
+        .map(|d| d.join(".git"))
+        .find(|p| p.exists())?;
+    let raw = read_link_file(&dot_git)?;
+    let target = raw.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    // `<repo>/.git/worktrees/<name>`; relative targets are relative to the
+    // worktree (git's `worktree.useRelativePaths`).
+    let admin = fs::canonicalize(dot_git.parent()?.join(target)).ok()?;
+    let worktrees = admin.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    let common = worktrees.parent()?;
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    let back = read_link_file(&admin.join("gitdir"))?;
+    let back = fs::canonicalize(admin.join(back.trim())).ok()?;
+    if back != fs::canonicalize(&dot_git).ok()? {
+        return None;
+    }
+    common.parent().map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,6 +1126,58 @@ mod tests {
             "feature/ABC-9-add-dark-mode-toggle"
         );
         cleanup(&[&repo]);
+    }
+
+    #[test]
+    fn main_checkout_of_follows_a_real_worktree_and_refuses_a_forged_link() {
+        let repo = init_repo("link");
+        let wt = wt_dest(&repo, "link");
+        run(
+            &["worktree", "add", "-q", "-b", "link", wt.to_str().unwrap()],
+            &repo,
+        );
+        let main = repo.canonicalize().unwrap();
+        // The worktree and a folder inside it both resolve to the main checkout.
+        assert_eq!(main_checkout_of(&wt), Some(main.clone()));
+        let deep = wt.join("src").join("deep");
+        fs::create_dir_all(&deep).unwrap();
+        assert_eq!(main_checkout_of(&deep), Some(main.clone()));
+        // The main checkout is nobody's worktree.
+        assert_eq!(main_checkout_of(&repo), None);
+
+        // A folder that only claims to be a worktree of the repository: its
+        // `.git` copies the real one, but the repository does not name it back.
+        let forged = wt_dest(&repo, "forged");
+        fs::create_dir_all(&forged).unwrap();
+        fs::copy(wt.join(".git"), forged.join(".git")).unwrap();
+        assert_eq!(main_checkout_of(&forged), None);
+
+        // A folder that brings its own admin dir and points the rest elsewhere.
+        let own = wt_dest(&repo, "own");
+        let admin = own.join("x").join(".git").join("worktrees").join("w");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(own.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", own.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(
+            admin.join("commondir"),
+            format!("{}\n", main.join(".git").display()),
+        )
+        .unwrap();
+        // It resolves inside itself, never to the repository it names.
+        assert_eq!(
+            main_checkout_of(&own),
+            Some(own.join("x").canonicalize().unwrap())
+        );
+
+        run(
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+            &repo,
+        );
+        cleanup(&[&repo, &wt, &forged, &own]);
     }
 }
 
