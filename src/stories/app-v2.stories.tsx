@@ -84,6 +84,7 @@ function scenario(opts: Opts = {}): StoryObj {
           // The right column shows the detail unless the story is about the
           // default (the project's threads).
           rightPanel: opts.threads ? "threads" : "detail",
+          projectSwitcherOpen: false,
         });
         useApprovalStore.setState({ queue: [] });
         useVoiceStore.setState({
@@ -233,6 +234,12 @@ export const InboxOnboardingHint = scenario({
   },
 });
 export const Sessions = scenario({ destination: "sessions" });
+/// The project switcher at the head of the list pane, open: recent projects,
+/// what leaving costs (the live session stops), a folder picker and Close.
+export const SessionsProjectSwitcher = scenario({
+  destination: "sessions",
+  after: () => useShellStore.getState().openProjectSwitcher(),
+});
 export const SessionsDrawerOpen = scenario({
   destination: "sessions",
   after: () => {

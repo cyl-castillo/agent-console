@@ -384,6 +384,14 @@ const ACTIONS: PaletteAction[] = [
     run: () => emit("ac:open-adopt-history", null),
   },
   {
+    id: "project.switch",
+    label: "Switch Project…",
+    hint: "Open the project list: a person picks where to go",
+    keywords: ["open", "folder", "recent", "repository", "repo", "change", "workspace"],
+    available: () => !!useSessionStore.getState().project,
+    run: () => useShellStore.getState().openProjectSwitcher(),
+  },
+  {
     id: "auth.claude_login",
     label: "Fix Claude login",
     hint: "Open a terminal running claude to repair an expired login",

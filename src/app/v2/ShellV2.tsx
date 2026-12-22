@@ -11,6 +11,7 @@ import type { ProjectBootstrap } from "../useProjectBootstrap";
 import { CenterV2 } from "./CenterV2";
 import { Inspector, inspectorFor } from "./Inspector";
 import { ListPane } from "./ListPane";
+import { ProjectSwitcher } from "./ProjectSwitcher";
 import { Rail } from "./Rail";
 import { StatusBarV2 } from "./StatusBarV2";
 import { useInbox } from "./useInbox";
@@ -95,6 +96,8 @@ export function ShellV2({
   // pane shows, whatever the narrow window or an earlier toggle left it at.
   // Derived, not synced: no order of clicks can leave it open off screen.
   const chooserOpen = useShellStore((s) => s.chooserOpen);
+  // So does the project switcher (the palette and voice can ask for it).
+  const switcherOpen = useShellStore((s) => s.projectSwitcherOpen);
   // The same holds for the filter when it is asked for on a narrow window:
   // the pane opens so there is a field to focus.
   const filterAsked = useShellStore((s) => s.sessionFilterAsked);
@@ -116,7 +119,8 @@ export function ShellV2({
   const hasList =
     !focus &&
     destination !== "inbox" &&
-    ((narrow ? narrowListOpen : listOpen) || (chooserOpen && destination === "sessions"));
+    ((narrow ? narrowListOpen : listOpen) ||
+      ((chooserOpen || switcherOpen) && destination === "sessions"));
   // On a narrow window the list pane is hidden by default and nothing on
   // screen says how to get it: a rail click opens it for that destination
   // (a Windows laptop at 150 % scaling with the window snapped to half the
@@ -178,11 +182,14 @@ export function ShellV2({
         </div>
         <div
           className={cn(
-            "[grid-area:list] min-h-0 overflow-hidden border-r border-border bg-surface-1",
+            "[grid-area:list] flex min-h-0 flex-col overflow-hidden border-r border-border bg-surface-1",
             !hasList && "hidden",
           )}
         >
-          <ListPane />
+          <ProjectSwitcher project={project} />
+          <div className="min-h-0 flex-1">
+            <ListPane />
+          </div>
         </div>
         <main className="[grid-area:center] min-h-0 min-w-0 overflow-hidden">
           <CenterV2

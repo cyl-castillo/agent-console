@@ -47,6 +47,12 @@ interface ShellState {
   /// the empty states) lands here: Sessions up, the list pane showing, the
   /// chooser open. Enter in it starts with the agent and model used last.
   openChooser: () => void;
+  /// The project switcher at the head of the list pane; not persisted.
+  projectSwitcherOpen: boolean;
+  setProjectSwitcherOpen: (v: boolean) => void;
+  /// Sessions up, the list pane showing, the switcher open. It only opens
+  /// the list: which project to go to is picked by a person in it.
+  openProjectSwitcher: () => void;
   /// Someone asked for the session list's filter (the palette, an agent):
   /// the list focuses it and clears the flag. Not persisted.
   sessionFilterAsked: boolean;
@@ -173,6 +179,13 @@ export const useShellStore = create<ShellState>((set, get) => ({
     // The chooser lives in the list pane: a closed pane or focus mode would
     // open it where nobody can see it.
     set({ destination: "sessions", listOpen: true, focus: false, chooserOpen: true });
+    save(get());
+  },
+  projectSwitcherOpen: false,
+  setProjectSwitcherOpen: (projectSwitcherOpen) => set({ projectSwitcherOpen }),
+  openProjectSwitcher: () => {
+    // Like the chooser, the switcher lives in the list pane.
+    set({ destination: "sessions", listOpen: true, focus: false, projectSwitcherOpen: true });
     save(get());
   },
   sessionFilterAsked: false,
