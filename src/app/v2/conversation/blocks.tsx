@@ -228,7 +228,9 @@ export function ProofBlock({
           {turn.review.decision ? ` → ${turn.review.decision}` : ""}
         </Chip>
       )}
-      <span className="ml-auto inline-flex items-center gap-0.5">
+      {/* At hand, not on show: the actions appear with the pointer over the
+          turn, with keyboard focus inside them and while the menu is open. */}
+      <span className="ml-auto inline-flex items-center gap-0.5 opacity-0 transition-opacity dur-1 focus-within:opacity-100 group-hover/turn:opacity-100 has-[[data-popup-open]]:opacity-100">
         <Tooltip content="Copy the agent's summary">
           <IconButton
             size="sm"
@@ -352,7 +354,9 @@ export const TurnBlock = memo(function TurnBlock({
   return (
     <article
       className={cn(
-        "flex flex-col gap-3 border-l-2 px-5 py-4",
+        // A reading column: on a wide window the lines do not run the whole
+        // width of the centre.
+        "group/turn mx-auto flex w-full max-w-[52rem] flex-col gap-3 border-l-2 px-5 py-4",
         selected ? "border-primary" : "border-transparent",
       )}
       data-testid="turn"

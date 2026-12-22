@@ -175,14 +175,14 @@ export function SessionCards({
         />
       )}
       {mine.length > 0 && (
-        <div data-testid="inline-approvals" className="border-t border-border">
+        <div data-testid="inline-approvals">
           {mine.map((r, i) => (
             <ApprovalDecision key={r.id} req={r} index={i} total={mine.length} />
           ))}
         </div>
       )}
       {breached !== undefined && (
-        <div className="border-t border-border">
+        <div>
           <BudgetDecision
             session={session}
             spent={spent ?? breached}
