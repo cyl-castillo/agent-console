@@ -119,6 +119,8 @@ fn save(path: &Path, file: &IndexFile) -> AppResult<()> {
     Ok(())
 }
 
+static REINDEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Reconcile the index with `sources`: embed new/changed docs, keep unchanged
 /// vectors, drop entries whose source disappeared. The embedder is only called
 /// for texts that actually need it.
@@ -127,6 +129,9 @@ pub fn reindex(
     sources: &[SourceDoc],
     embedder: &mut dyn Embedder,
 ) -> AppResult<ReindexReport> {
+    // One pass at a time: the passes share the index file and its temp name,
+    // and the prompt path now starts its own beside the Coach's.
+    let _one = REINDEX.lock().unwrap_or_else(|p| p.into_inner());
     let path = index_path(project_root)?;
     let mut existing = load(&path);
     if existing.scheme != EMBEDDING_SCHEME {
@@ -297,6 +302,39 @@ pub fn ensure_fresh(project_root: &str, embedder: &mut dyn Embedder) -> AppResul
     reindex(project_root, &sources, embedder)
 }
 
+/// Whether `sources` differ from what the index holds: another embedding
+/// scheme, a doc added or removed, a text or a title edited.
+fn differs(file: &IndexFile, sources: &[SourceDoc]) -> bool {
+    if file.scheme != EMBEDDING_SCHEME || file.entries.len() != sources.len() {
+        return true;
+    }
+    let held: HashMap<&str, &IndexEntry> =
+        file.entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    sources.iter().any(|d| match held.get(d.id.as_str()) {
+        Some(e) => e.content_hash != hash_text(&d.text) || e.title != d.title,
+        None => true,
+    })
+}
+
+/// `ensure_fresh` for a caller that runs unasked and often (after a prompt):
+/// reads the sources, and embeds and writes only when they changed. `None`
+/// means the index already matched and nothing was touched — the model is not
+/// even loaded.
+pub fn refresh_if_stale(
+    project_root: &str,
+    embedder: &mut dyn Embedder,
+) -> AppResult<Option<ReindexReport>> {
+    let sources = project_sources(project_root)?;
+    let held = load(&index_path(project_root)?);
+    if held.entries.is_empty() && sources.is_empty() {
+        return Ok(None);
+    }
+    if !differs(&held, &sources) {
+        return Ok(None);
+    }
+    reindex(project_root, &sources, embedder).map(Some)
+}
+
 /// The single most similar indexed entry (optionally restricted to `kinds`)
 /// for a free-form text, compared passage-vs-passage. None when the index is
 /// empty or nothing clears `threshold`.
@@ -407,6 +445,40 @@ mod tests {
             title: id.into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn differs_sees_every_kind_of_change_and_nothing_else() {
+        let entry = |d: &SourceDoc| IndexEntry {
+            id: d.id.clone(),
+            kind: d.kind.clone(),
+            title: d.title.clone(),
+            snippet: snippet_of(&d.text),
+            content_hash: hash_text(&d.text),
+            vector: fake_vec(&d.text),
+        };
+        let sources = vec![doc("a", "alpha"), doc("b", "beta")];
+        let file = |scheme: &str| IndexFile {
+            scheme: scheme.to_string(),
+            entries: sources.iter().map(entry).collect(),
+        };
+        assert!(!differs(&file(EMBEDDING_SCHEME), &sources));
+        // Order is not a change.
+        let swapped = vec![doc("b", "beta"), doc("a", "alpha")];
+        assert!(!differs(&file(EMBEDDING_SCHEME), &swapped));
+        assert!(differs(&file("another-model"), &sources));
+        assert!(differs(&file(EMBEDDING_SCHEME), &[doc("a", "alpha")]));
+        assert!(differs(
+            &file(EMBEDDING_SCHEME),
+            &[doc("a", "alpha"), doc("c", "beta")]
+        ));
+        assert!(differs(
+            &file(EMBEDDING_SCHEME),
+            &[doc("a", "alpha edited"), doc("b", "beta")]
+        ));
+        let mut retitled = sources.clone();
+        retitled[0].title = "a new description".into();
+        assert!(differs(&file(EMBEDDING_SCHEME), &retitled));
     }
 
     /// One test fn: exercises the whole lifecycle against a real temp index
