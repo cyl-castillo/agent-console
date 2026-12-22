@@ -52,8 +52,9 @@ const CANDIDATE_POOL: usize = 8;
 /// A note is handed over only when two things hold. Measured with the real
 /// model on this repository's own documents (see the ignored test
 /// `real_model_gate_on_the_repository_docs`): a fixed cosine floor cannot do
-/// this job — at the old 0.74 every prompt, an "ok" included, was handed two
-/// notes.
+/// this job — at the old 0.74 every prompt that reached this endpoint was
+/// handed two notes, whatever it was about. (The hooks do not ask for prompts
+/// under 12 characters, so an "ok" was spared by its length, not by the gate.)
 ///
 /// First, the note is closer to the prompt than a sentence about nothing is
 /// (`PromptHit::lift`).
@@ -1253,6 +1254,9 @@ mod tests {
             ("snap store classic review", "snap-classic"),
             ("hero screenshot for the website", "LANDING"),
             ("DCO sign-off for contributions", "CONTRIBUTING"),
+            // The first eight are under the hooks' 12-character minimum and
+            // never reach the endpoint in the app; they are here to show the
+            // gate does not depend on that.
             ("ok", ""),
             ("sí, seguí", ""),
             ("dale", ""),
