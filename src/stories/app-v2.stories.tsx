@@ -23,6 +23,7 @@ import {
 import { useBudgetStore } from "../stores/budgetStore";
 import { useLiveStatusStore } from "../stores/liveStatusStore";
 import { useDeclinesStore } from "../stores/declinesStore";
+import { useMemoryProposalsStore } from "../stores/memoryProposalsStore";
 import { useReviewsStore } from "../stores/reviewsStore";
 import { useSponsorStore } from "../stores/sponsorStore";
 import { useOnboardingStore } from "../stores/onboardingStore";
@@ -199,6 +200,18 @@ export const InboxDecisions = scenario({
       suggestion: "Put it in the vault as DATABASE_URL, or run the migration yourself.",
       session: "sess-auth",
       project: ROOT,
+    });
+    useMemoryProposalsStore.getState().add({
+      ts: Date.now() - 30_000,
+      caller: "claude-desktop",
+      project: ROOT,
+      title: "Package manager",
+      body: "This project uses pnpm. Do not run npm install: it rewrites the lockfile.",
+      why: "the user stopped an npm install and said to use pnpm",
+      session: "sess-auth",
+      name: "package-manager.md",
+      fileContent:
+        '---\ndescription: "Package manager"\ntype: feedback\n---\n\nThis project uses pnpm. Do not run npm install: it rewrites the lockfile.\n',
     });
   },
 });

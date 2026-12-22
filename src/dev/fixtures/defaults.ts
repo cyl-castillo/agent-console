@@ -1941,6 +1941,7 @@ export const defaultFixtures: FixtureMap = {
         "send_prompt",
         "session_events",
         "memory_search",
+        "memory_propose",
         "ledger_verify",
       ],
     };

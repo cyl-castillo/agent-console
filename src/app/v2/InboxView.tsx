@@ -11,6 +11,7 @@ import { useInbox } from "./useInbox";
 import { ApprovalDecision } from "./ApprovalDecision";
 import { BudgetDecision } from "./BudgetDecision";
 import { DeclineDecision } from "./DeclineDecision";
+import { MemoryProposalDecision } from "./MemoryProposalDecision";
 import { ReviewDecision } from "./ReviewDecision";
 import { VerificationDecision } from "./VerificationDecision";
 import { TrustDecision } from "./TrustDecision";
@@ -54,6 +55,7 @@ export function InboxView() {
     activeId,
     breaches,
     declines,
+    memoryProposals,
     reviews,
     verifications,
     pr,
@@ -236,6 +238,15 @@ export function InboxView() {
           <SectionHeader title="Declined / escalated" count={declines.length} />
           {declines.map((d) => (
             <DeclineDecision key={d.id} d={d} />
+          ))}
+        </section>
+      )}
+
+      {memoryProposals.length > 0 && (
+        <section>
+          <SectionHeader title="Memory proposed by agents" count={memoryProposals.length} />
+          {memoryProposals.map((p) => (
+            <MemoryProposalDecision key={p.id} p={p} />
           ))}
         </section>
       )}

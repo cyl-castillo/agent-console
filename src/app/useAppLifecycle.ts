@@ -17,6 +17,7 @@ import { attachWorkbenchListeners } from "../stores/workbenchStore";
 import { attachOverlayListeners } from "../stores/overlaysStore";
 import { attachConsoleMcpHost } from "../lib/consoleMcpHost";
 import { attachDeclineListener } from "../stores/declinesStore";
+import { attachMemoryProposalListener } from "../stores/memoryProposalsStore";
 import { attachReviewListener } from "../stores/reviewsStore";
 import { attachTrustListeners } from "../stores/trustStore";
 import { attachPrListeners } from "../stores/prStore";
@@ -81,6 +82,7 @@ export function useAppLifecycle(): void {
     // The console as an MCP server: answer the Rust side's roundtrips.
     adopt(attachConsoleMcpHost());
     adopt(attachDeclineListener());
+    adopt(attachMemoryProposalListener());
     adopt(attachReviewListener());
     adopt(attachTrustListeners());
     adopt(attachPrListeners());

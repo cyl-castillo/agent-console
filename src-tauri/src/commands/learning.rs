@@ -92,16 +92,60 @@ pub fn learning_create_plugin(
 }
 
 /// Materialize an accepted "memory" suggestion into the project's memory dir.
+///
+/// `proposed_by` is set when the note came from an agent's `memory_propose`
+/// and the human accepted it in the Inbox: the file is stamped with that
+/// agent instead of the coach, and it never replaces a note that is already
+/// there — an agent picks the title, and a title must not be a way to
+/// overwrite what the user wrote.
 #[tauri::command(async)]
 pub fn learning_save_memory(
     state: State<'_, AppState>,
     name: String,
     content: String,
+    proposed_by: Option<String>,
 ) -> AppResult<String> {
     let root = project_root(&state)?;
-    let stamped = crate::services::provenance::stamp(&content, "coach");
-    let path = memory_service::write(&root, &memory_file_name(&name)?, &stamped)?;
+    let file = memory_file_name(&name)?;
+    let (file, by) = match proposed_by.as_deref().map(agent_label) {
+        Some(by) => (free_memory_name(&root, &file)?, by),
+        None => (file, "coach".to_string()),
+    };
+    let stamped = crate::services::provenance::stamp(&content, &by);
+    let path = memory_service::write(&root, &file, &stamped)?;
     Ok(path.display().to_string())
+}
+
+/// `agent:<caller>` for a provenance stamp: the caller is whatever the agent
+/// was started with, so only what a front matter value can hold is kept.
+fn agent_label(caller: &str) -> String {
+    let clean: String = caller
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(40)
+        .collect();
+    if clean.is_empty() {
+        "agent".to_string()
+    } else {
+        format!("agent:{clean}")
+    }
+}
+
+/// `file` if no note has that name, else the first of `stem-2.md`,
+/// `stem-3.md`… that is free.
+fn free_memory_name(root: &std::path::Path, file: &str) -> AppResult<String> {
+    let taken: std::collections::HashSet<String> = memory_service::list(root)?
+        .into_iter()
+        .map(|m| m.name.to_lowercase())
+        .collect();
+    if !taken.contains(&file.to_lowercase()) {
+        return Ok(file.to_string());
+    }
+    let stem = file.strip_suffix(".md").unwrap_or(file);
+    (2..1000)
+        .map(|n| format!("{stem}-{n}.md"))
+        .find(|candidate| !taken.contains(&candidate.to_lowercase()))
+        .ok_or_else(|| AppError::InvalidArgument(format!("no free name for memory '{file}'")))
 }
 
 /// Model-proposed memory names become file names: slugify the stem so a title
@@ -205,4 +249,20 @@ pub fn learning_apply_archive(
         other => return Err(unknown_kind(other)),
     };
     Ok(path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_label_holds_only_what_a_stamp_can() {
+        assert_eq!(agent_label("claude-desktop"), "agent:claude-desktop");
+        assert_eq!(
+            agent_label("x\ngenerated-by: user"),
+            "agent:xgenerated-byuser"
+        );
+        assert_eq!(agent_label("   "), "agent");
+        assert_eq!(agent_label(&"a".repeat(100)).len(), "agent:".len() + 40);
+    }
 }

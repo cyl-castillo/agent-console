@@ -1663,6 +1663,17 @@ fn console_tools() -> Vec<Value> {
             &["query"],
         ),
         mcp_tool(
+            "memory_propose",
+            "Propose a note for this project's memory, so that later sessions know it without being told again. Call it when the human corrects you, states a preference that will hold beyond this task, or tells you a fact about this project that the repository does not record. One fact per note, written to stand alone: what holds, and why if they said why. Never a secret, never what the code or its history already says, never the state of the current task. Nothing is saved unless the human accepts it in the Inbox; it is recorded under your name.",
+            json!({
+                "title": { "type": "string", "description": "One line that says what the note is about, as someone searching for it would phrase it" },
+                "content": { "type": "string", "description": "The note itself, in plain words, at most 2000 characters" },
+                "why": { "type": "string", "description": "What the human said or did that this comes from, in one line" },
+                "session": { "type": "string", "description": "The session this comes from, if any" }
+            }),
+            &["title", "content"],
+        ),
+        mcp_tool(
             "ledger_verify",
             "Verify the hash chain of the project's ledger: ok, total events, where it breaks if it does.",
             json!({}),
