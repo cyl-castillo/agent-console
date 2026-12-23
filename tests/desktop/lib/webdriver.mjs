@@ -324,6 +324,35 @@ export class Driver {
     await this.call("DELETE", "/actions");
   }
 
+  /// Moves the mouse over the centre of `element` (plus an offset) and
+  /// leaves it there: what `:hover` answers to. No button is pressed.
+  async hover(element, { dx = 0, dy = 0 } = {}) {
+    await this.call("POST", "/actions", {
+      actions: [
+        {
+          type: "pointer",
+          id: "mouse",
+          parameters: { pointerType: "mouse" },
+          actions: [
+            { type: "pointerMove", duration: 0, origin: element.toJSON(), x: dx, y: dy },
+            { type: "pause", duration: 80 },
+          ],
+        },
+      ],
+    });
+  }
+
+  /// Asks for a window of this size and returns the size it got. Under a
+  /// bare virtual display there may be no window manager to grant it.
+  async resizeWindow(width, height) {
+    try {
+      await this.call("POST", "/window/rect", { x: 0, y: 0, width, height });
+    } catch {
+      /* reported by the caller through what the window measures */
+    }
+    return this.exec("return { width: window.innerWidth, height: window.innerHeight };");
+  }
+
   async screenshot(path) {
     const png = await this.call("GET", "/screenshot");
     await writeFile(path, Buffer.from(png, "base64"));

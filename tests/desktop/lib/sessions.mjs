@@ -295,3 +295,72 @@ export function legible(driver, element, words) {
     words,
   );
 }
+
+/// Runs in the page. What paints the box of `arguments[0]`: the widths of
+/// its border, whether the border and the fill have any opacity, and where
+/// it is. A colour is "clear" when its alpha is 0.
+const PAINT = `
+  const clear = (c) => c === "transparent" || /,\\s*0\\)$/.test(c) || /\\/\\s*0\\)$/.test(c);
+  const one = (el) => {
+    const s = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    const widths = [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth]
+      .map((w) => parseFloat(w) || 0);
+    const colours = [s.borderTopColor, s.borderRightColor, s.borderBottomColor, s.borderLeftColor];
+    return {
+      name: (el.getAttribute("aria-label") || el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 60),
+      border: widths.some((w, i) => w > 0 && !clear(colours[i])),
+      fill: !clear(s.backgroundColor),
+      background: s.backgroundColor,
+      colour: s.color,
+      opacity: Number(s.opacity),
+      current: el.getAttribute("aria-current") === "true" || el.getAttribute("aria-selected") === "true",
+      left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height,
+    };
+  };
+`;
+
+/// How one element is painted (see PAINT).
+export function paint(driver, element) {
+  return driver.exec(`${PAINT} return one(arguments[0]);`, element);
+}
+
+/// How every visible element matching `selector` under `root` is painted.
+export function paintAll(driver, root, selector) {
+  return driver.exec(
+    `${PAINT}
+     return Array.from(arguments[0].querySelectorAll(arguments[1]))
+       .filter((el) => el.getClientRects().length > 0 && !el.closest("[aria-hidden=true],[inert]"))
+       .map(one);`,
+    root,
+    selector,
+  );
+}
+
+/// Parks the mouse where nothing answers to it: the top left corner of the
+/// page's body, plus one pixel.
+export async function parkPointer(driver) {
+  await driver.call("POST", "/actions", {
+    actions: [
+      {
+        type: "pointer",
+        id: "mouse",
+        parameters: { pointerType: "mouse" },
+        actions: [{ type: "pointerMove", duration: 0, origin: "viewport", x: 1, y: 1 }],
+      },
+    ],
+  });
+}
+
+/// Switches the theme with its button and returns the theme it left, so the
+/// caller can come back.
+export async function toggleTheme(driver) {
+  const before = await driver.exec("return document.documentElement.dataset.theme");
+  const other = before === "dark" ? "light" : "dark";
+  await (await driver.byRole("button", `Switch to ${other} theme`)).click();
+  await driver.waitFor(
+    async () => (await driver.exec("return document.documentElement.dataset.theme")) === other,
+    { what: `the theme to become ${other}` },
+  );
+  return before;
+}
