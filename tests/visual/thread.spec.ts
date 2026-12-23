@@ -161,3 +161,28 @@ test("a turn reads as a conversation: the prompt, the reply, one folded tools li
   await expect(proof).toContainText("check");
   await expect(proof.getByRole("button", { name: "Copy summary" })).toBeVisible();
 });
+
+test("the thread is a reading column, and a turn's actions show when asked for", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1920, height: 900 });
+  await openV2(page, "app-v2--sessions");
+  await page.keyboard.press("Control+`");
+  const first = page.getByTestId("turn").first();
+  // On a wide window the turn and the composer keep one width, centred.
+  const turn = (await first.boundingBox())!;
+  const composer = (await page.getByTestId("composer").boundingBox())!;
+  expect(turn.width).toBeLessThanOrEqual(832);
+  expect(Math.abs(turn.x - composer.x)).toBeLessThan(1);
+  // Copy and "…" are at hand, not on show: the pointer over the turn or
+  // keyboard focus on the menu brings them.
+  const menu = first.getByTestId("turn-menu");
+  const actions = menu.locator("xpath=..");
+  await page.mouse.move(0, 0);
+  await expect(actions).toHaveCSS("opacity", "0");
+  await first.hover();
+  await expect(actions).toHaveCSS("opacity", "1");
+  await page.mouse.move(0, 0);
+  await menu.focus();
+  await expect(actions).toHaveCSS("opacity", "1");
+});

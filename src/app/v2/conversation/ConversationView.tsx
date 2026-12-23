@@ -564,11 +564,13 @@ export function ConversationView() {
               })}
             </div>
           )}
-          <SessionCards session={session} now={now} lastTurnTs={last?.ts ?? null} />
+          <div className="mx-auto w-full max-w-[52rem]">
+            <SessionCards session={session} now={now} lastTurnTs={last?.ts ?? null} />
+          </div>
           {pending.map((p) => (
             <div
               key={p.ts}
-              className="flex flex-col items-end gap-1 px-5 py-2 font-sans text-body"
+              className="mx-auto flex w-full max-w-[52rem] flex-col items-end gap-1 px-5 py-2 font-sans text-body"
               data-testid="pending-prompt"
               aria-live="polite"
             >
@@ -626,7 +628,7 @@ export function ConversationView() {
         </div>
       )}
       <form
-        className="flex shrink-0 flex-col gap-2 px-3 pb-3 pt-1"
+        className="mx-auto flex w-full max-w-[52rem] shrink-0 flex-col gap-2 px-3 pb-3 pt-1"
         onSubmit={(e) => {
           e.preventDefault();
           void send();

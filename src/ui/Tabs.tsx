@@ -44,7 +44,9 @@ export function Tabs<T extends string>({
             key={it.value}
             value={it.value}
             className={cn(
-              "relative inline-flex h-7 items-center gap-1.5 rounded-t-1 px-2 font-sans text-body text-muted-foreground transition-colors dur-1",
+              // Transparent by its own classes: the legacy bare `button` rule
+              // would paint each tab as a card.
+              "relative inline-flex h-7 items-center gap-1.5 rounded-t-1 border-0 bg-transparent px-2 font-sans text-body text-muted-foreground transition-colors dur-1",
               "hover:text-foreground data-active:text-foreground",
               "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
             )}
