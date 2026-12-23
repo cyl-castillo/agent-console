@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -120,8 +121,63 @@ fn git_raw(cwd: &Path, args: &[&str], identity: bool) -> LResult<std::process::O
     cmd.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Git's own wording, whatever the user's locale: `held_lock` reads it.
+        .env("LC_ALL", "C")
         .output()
         .map_err(|e| LandingError(format!("Git failed while landing: {e}")))
+}
+
+/// How long a move of the base waits for a Git lock another process holds
+/// (the user's commit, an editor's Git integration) before the job pauses
+/// with Git's message. ai-connector's figure.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(100);
+
+/// Whether Git failed because another process holds `index.lock`,
+/// `HEAD.lock` or a branch's lock file. A compare-and-swap that lost
+/// ("is at … but expected …") is not that.
+fn held_lock(out: &std::process::Output) -> bool {
+    !out.status.success() && failure(out).contains(".lock': File exists")
+}
+
+/// `git_raw`, tried again while another process holds a lock, for at most
+/// `wait`. Git gives up on a held lock at once; each try here is a new
+/// process that holds nothing while it waits, so the user's own Git commands
+/// are never the ones to fail.
+fn git_past_locks(cwd: &Path, args: &[&str], wait: Duration) -> LResult<std::process::Output> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let out = git_raw(cwd, args, false)?;
+        if !held_lock(&out) || Instant::now() >= deadline {
+            return Ok(out);
+        }
+        std::thread::sleep(LOCK_RETRY);
+    }
+}
+
+/// What a refused move of the base from `before` to `head` means: landed by
+/// someone else, moved under us (prepare again), or refused for the reason
+/// Git gave.
+fn refused(
+    repo: &Path,
+    branch: &str,
+    before: &str,
+    head: &str,
+    out: &std::process::Output,
+) -> LResult<bool> {
+    let current = base_tip(repo, branch)?;
+    if is_ancestor(repo, head, &current)? {
+        return Ok(true);
+    }
+    if current != before {
+        // A commit made on the base while the move was tried: not an error,
+        // the job merges the new base and lands again.
+        return Ok(false);
+    }
+    Err(LandingError(format!(
+        "The base branch cannot be updated: {}",
+        failure(out)
+    )))
 }
 
 fn configured(cwd: &Path, key: &str) -> bool {
@@ -303,11 +359,17 @@ pub fn update_base(repo: &Path, state: &LandingState) -> LResult<String> {
     }
     match branch_checkout(repo, branch, Some(Path::new(&state.path)))? {
         Some(checkout) => {
-            git(
+            let out = git_past_locks(
                 &checkout,
                 &["merge", "--ff-only", "--no-autostash", &upstream],
-            )
-            .map_err(|e| LandingError(format!("The base branch cannot be updated: {e}")))?;
+                LOCK_WAIT,
+            )?;
+            if !out.status.success() {
+                return Err(LandingError(format!(
+                    "The base branch cannot be updated: Git failed while landing: git merge --ff-only --no-autostash {upstream}: {}",
+                    failure(&out)
+                )));
+            }
         }
         None => {
             git(
@@ -534,24 +596,17 @@ pub fn land(repo: &Path, state: &LandingState) -> LResult<bool> {
             // The user's checkout sits on the base: fast-forward it in place.
             // `--ff-only` refuses when local edits would be overwritten, which
             // is exactly the pause ai-connector reports.
-            let out = git_raw(
+            let out = git_past_locks(
                 &checkout,
                 &["merge", "--ff-only", "--no-autostash", &head],
-                false,
+                LOCK_WAIT,
             )?;
             if !out.status.success() {
-                let current = base_tip(repo, branch)?;
-                if is_ancestor(repo, &head, &current)? {
-                    return Ok(true);
-                }
-                return Err(LandingError(format!(
-                    "The base branch cannot be updated: {}",
-                    failure(&out)
-                )));
+                return refused(repo, branch, &before, &head, &out);
             }
         }
         None => {
-            git(
+            let out = git_past_locks(
                 repo,
                 &[
                     "update-ref",
@@ -559,7 +614,11 @@ pub fn land(repo: &Path, state: &LandingState) -> LResult<bool> {
                     &head,
                     &before,
                 ],
+                LOCK_WAIT,
             )?;
+            if !out.status.success() {
+                return refused(repo, branch, &before, &head, &out);
+            }
         }
     }
     Ok(true)
@@ -773,6 +832,112 @@ mod tests {
         );
         // Cleanup refuses while the branch has not landed.
         assert!(cleanup_landed(&repo, &state).is_err());
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A job prepared to land a new file onto `main`.
+    fn prepared(tag: &str) -> (PathBuf, PathBuf, LandingState, String) {
+        let (repo, wt, mut state) = scenario(tag);
+        fs::write(wt.join("job.txt"), "work\n").unwrap();
+        assert!(matches!(
+            prepare(&repo, &mut state, "cp").unwrap(),
+            Prepared::Ready { .. }
+        ));
+        let head = state.synced.as_ref().unwrap().head.clone();
+        (repo, wt, state, head)
+    }
+
+    #[test]
+    fn landing_waits_for_a_git_lock_another_process_holds() {
+        // The user's own `git commit` or an editor holds `index.lock` for a moment.
+        let (repo, _wt, state, head) = prepared("lock-brief");
+        let lock = repo.join(".git").join("index.lock");
+        fs::write(&lock, "").unwrap();
+        let release = {
+            let lock = lock.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                fs::remove_file(lock).unwrap();
+            })
+        };
+        assert!(land(&repo, &state).unwrap());
+        release.join().unwrap();
+        assert_eq!(base_tip(&repo, "main").unwrap(), head);
+        let _ = fs::remove_dir_all(&repo);
+
+        // A lock that stays: Git's message after the wait, nothing moved, and
+        // the lock file is not ours to remove.
+        let (repo, _wt, state, head) = prepared("lock-stuck");
+        let before = base_tip(&repo, "main").unwrap();
+        let lock = repo.join(".git").join("index.lock");
+        fs::write(&lock, "").unwrap();
+        let started = Instant::now();
+        let out = git_past_locks(
+            &repo,
+            &["merge", "--ff-only", "--no-autostash", &head],
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(held_lock(&out), "{}", failure(&out));
+        let err = refused(&repo, "main", &before, &head, &out).unwrap_err();
+        assert!(err.0.contains("index.lock"), "{err}");
+        assert!(lock.exists());
+        assert_eq!(base_tip(&repo, "main").unwrap(), before);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_commit_made_on_the_base_while_landing_means_merge_again_not_pause() {
+        // With the base checked out: the user commits between the moment
+        // landing read the base and the moment it fast-forwards.
+        let (repo, _wt, state, head) = prepared("moved-checkout");
+        let before = base_tip(&repo, "main").unwrap();
+        fs::write(repo.join("mine.txt"), "mine\n").unwrap();
+        sh(&repo, &["add", "mine.txt"]);
+        sh(&repo, &["commit", "-qm", "the user's commit"]);
+        let mine = base_tip(&repo, "main").unwrap();
+        let out = git_raw(
+            &repo,
+            &["merge", "--ff-only", "--no-autostash", &head],
+            false,
+        )
+        .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(refused(&repo, "main", &before, &head, &out), Ok(false));
+        assert_eq!(base_tip(&repo, "main").unwrap(), mine, "their commit stays");
+
+        // With the base checked out nowhere: the compare-and-swap loses.
+        sh(&repo, &["checkout", "-q", "-b", "elsewhere"]);
+        let out = git_raw(
+            &repo,
+            &["update-ref", "refs/heads/main", &head, &before],
+            false,
+        )
+        .unwrap();
+        assert!(!out.status.success());
+        assert!(!held_lock(&out), "a lost swap is not a held lock");
+        assert_eq!(refused(&repo, "main", &before, &head, &out), Ok(false));
+        assert_eq!(base_tip(&repo, "main").unwrap(), mine);
+        // `land` itself sees the moved base before it tries anything.
+        assert_eq!(land(&repo, &state), Ok(false));
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn landing_keeps_what_the_user_staged_in_the_base_checkout() {
+        let (repo, _wt, state, head) = prepared("staged");
+        fs::write(repo.join("b.txt"), "staged by me\n").unwrap();
+        sh(&repo, &["add", "b.txt"]);
+        fs::write(repo.join("b.txt"), "staged by me\nand not yet staged\n").unwrap();
+        assert!(land(&repo, &state).unwrap());
+        assert_eq!(base_tip(&repo, "main").unwrap(), head);
+        assert_eq!(sh(&repo, &["diff", "--cached", "--name-only"]), "b.txt");
+        assert_eq!(sh(&repo, &["show", ":b.txt"]), "staged by me");
+        assert_eq!(
+            fs::read_to_string(repo.join("b.txt")).unwrap(),
+            "staged by me\nand not yet staged\n"
+        );
         let _ = fs::remove_dir_all(&repo);
     }
 
