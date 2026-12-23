@@ -45,7 +45,12 @@ import { useVoiceStore } from "../../../stores/voiceStore";
 import { useComposerSuggest } from "./useComposerSuggest";
 import { useApprovalStore } from "../../../stores/approvalStore";
 import { useHooksHealthStore } from "../../../stores/hooksHealthStore";
-import { isBooting, signalsFor, useTermSignalsStore } from "../../../stores/termSignalsStore";
+import {
+  BOOT_TIMEOUT_MS,
+  isBooting,
+  signalsFor,
+  useTermSignalsStore,
+} from "../../../stores/termSignalsStore";
 import { INTERRUPT_GRACE_MS, UNWITNESSED_GRACE_MS, holdsQueue } from "./pendingPrompts";
 import { hasLiveTurn } from "../../../lib/promptQueueDrain";
 import { copyText } from "../../../lib/clipboard";
@@ -179,16 +184,21 @@ export function ConversationView() {
     closedRef.current = { id: last.turnId, endTs: last.endTs };
   }, [last]);
 
+  // A launch with no banner yet: the boot card's deadlines run on the clock.
+  const bootPending = useTermSignalsStore((s) => {
+    const g = signalsFor(s.bySession, session?.id);
+    return g.booting && !g.ready;
+  });
   // The clock ticks only while something is moving: the live turn's
-  // duration, an unwitnessed echo, an Interrupt in its grace.
+  // duration, an unwitnessed echo, an Interrupt in its grace, a boot.
   useEffect(() => {
-    if (!lastOpen && pending.length === 0) {
+    if (!lastOpen && pending.length === 0 && !bootPending) {
       setNow(Date.now());
       return;
     }
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [lastOpen, pending.length]);
+  }, [lastOpen, pending.length, bootPending]);
 
   // Interrupt, taken at its word: Codex closes the turn through its hook,
   // Claude never does. Pressing it marks the open turn "stopping"; after the
@@ -323,6 +333,13 @@ export function ConversationView() {
   // F3: while the CLI boots, nothing is typed at the shell — sends queue.
   const sig = useTermSignalsStore((s) => signalsFor(s.bySession, session?.id));
   const booting = sessionLive && isBooting(sig, now);
+  // A boot that ran out its deadline is over in the store too, so the clock
+  // above stops ticking for it.
+  const sessionId = session?.id;
+  const bootExpired = sig.booting && !sig.ready && now - (sig.bootedAt ?? now) >= BOOT_TIMEOUT_MS;
+  useEffect(() => {
+    if (sessionId && bootExpired) useTermSignalsStore.getState().clear(sessionId, []);
+  }, [sessionId, bootExpired]);
   const waitingApproval = useApprovalStore((s) => s.queue.some((r) => r.termId === session?.id));
   const hooksVerdict = useHooksHealthStore((s) => s.verdict.kind);
   const queued = usePromptQueueStore((s) => queueFor(s.bySession, session?.id));
