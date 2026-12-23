@@ -305,6 +305,13 @@ const ALIASES: Record<string, string[]> = {
     "modo claro",
   ],
   "project.copy_path": ["copiar ruta", "copia la ruta", "copy path", "copy project path"],
+  "project.switch": [
+    "cambiar de proyecto",
+    "cambiar proyecto",
+    "cambia de proyecto",
+    "switch project",
+    "change project",
+  ],
   "auth.claude_login": [
     "login de claude",
     "arreglar login de claude",

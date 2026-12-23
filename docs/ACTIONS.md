@@ -72,6 +72,7 @@ palette registry and to this document.
 | `ui.toggle_theme` | dark ↔ light |
 | `project.copy_path` | copy the project path |
 | `project.adopt_history` | open the dialog that lists histories no folder is using; the adoption itself is a button a person presses |
+| `project.switch` | open the project list at the head of the sidebar; choosing a project (and confirming when live sessions would stop) is done by a person |
 | `auth.claude_login` | open a `claude login` session |
 | `auth.codex_login` | open a `codex login` session |
 | `app.check_updates` | check for a new release |

@@ -2366,3 +2366,43 @@ test("console first never leaves the centre empty", async ({ page }) => {
   await page.getByTestId("toggle-chat").click();
   await expect(conversation).toBeVisible();
 });
+
+test("the project switcher lists projects and asks before stopping live sessions", async ({
+  page,
+}) => {
+  await page.route(/^(?!http:\/\/127\.0\.0\.1)/, (route) => void route.abort());
+  await page.goto("/iframe.html?id=app-v2--sessions&viewMode=story");
+  await page.locator("body[data-story-ready='1']").waitFor({ timeout: 15_000 });
+
+  const trigger = page.getByTestId("project-switcher");
+  await expect(trigger).toContainText("demo-playground");
+  await trigger.click();
+  const rows = page.getByTestId("project-switcher-row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.first()).toHaveAttribute("aria-current", "true");
+  await expect(page.getByTestId("project-switcher-live")).toContainText("1 live session stops");
+
+  // The filter narrows by name; arrows walk the rows.
+  const filter = page.getByTestId("project-switcher-filter");
+  await expect(filter).toBeFocused();
+  await filter.fill("fix");
+  await expect(rows).toHaveCount(1);
+  await filter.press("ArrowDown");
+  await expect(rows.first()).toBeFocused();
+
+  // Going elsewhere with a live session is a question, and "no" changes nothing.
+  await rows.first().press("Enter");
+  const ask = page.getByRole("alertdialog");
+  await expect(ask).toContainText("1 live session in this project will stop");
+  await ask.getByRole("button", { name: "Stay here" }).click();
+  await expect(ask).toBeHidden();
+  await expect(trigger).toContainText("demo-playground");
+  await expect(page.getByTestId("sessions-list")).toBeVisible();
+
+  // Escape closes the list and gives the focus back to its button.
+  await trigger.click();
+  await expect(filter).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(filter).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
