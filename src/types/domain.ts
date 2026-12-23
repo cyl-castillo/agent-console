@@ -428,7 +428,7 @@ export interface SigningKeyStatus {
   recordedKeyId?: string;
 }
 
-/// D3: an IETF Agent Audit Trail export (draft-sharif-agent-audit-trail-08):
+/// D3: an IETF Agent Audit Trail export (draft-sharif-agent-audit-trail-12):
 /// one JSONL chain per session plus index, README and a standalone verifier.
 export interface AatExportSummary {
   dir: string;

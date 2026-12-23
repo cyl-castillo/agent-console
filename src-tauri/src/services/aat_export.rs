@@ -1,10 +1,16 @@
 //! D3: export the Testigo ledger as an IETF Agent Audit Trail
-//! (draft-sharif-agent-audit-trail-08): one JSON Lines file per session,
+//! (draft-sharif-agent-audit-trail-12): one JSON Lines file per session,
 //! hash-chained with SHA-256 over RFC 8785 canonical JSON, genesis and close
 //! lifecycle records, gap-free sequence numbers — so a third party verifies
 //! a proof-on-PR offline with any conforming verifier (e.g. `last-record`),
 //! never with Agent Console. The Testigo seq and hash travel inside
 //! `action_detail`, so the two chains cross-reference each other.
+//!
+//! Numbers follow the draft's Section 6.1 profile: integers within
+//! ±(2^53 − 1) only. A decimal the ledger holds (a cost in dollars) leaves as
+//! a JSON string, because two canonicalizers need not agree on a real. The
+//! close record is not signed, so its `record_count` and `duration_ms` are a
+//! summary, not evidence (Section 8.3); the README written alongside says so.
 //!
 //! Trust level is L1 throughout: the agent is identified (session, caller
 //! name) and the console records independently of it over a token-gated
@@ -22,7 +28,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{AppError, AppResult};
 use crate::services::testigo_service::{ProofEvent, TestigoService};
 
-pub const AAT_DRAFT: &str = "draft-sharif-agent-audit-trail-08";
+pub const AAT_DRAFT: &str = "draft-sharif-agent-audit-trail-12";
+/// Section 6.1: the largest magnitude an audit record may carry as a number.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const TRUST_LEVEL: &str = "L1";
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +75,70 @@ fn canonical_for_hash(record: &Value) -> AppResult<Vec<u8>> {
         m.remove("batch");
     }
     serde_jcs::to_vec(&v).map_err(|e| AppError::Other(format!("canonicalize: {e}")))
+}
+
+/// Section 6.1 as a verifier reads it: a number is in profile when its value
+/// is an integer within ±(2^53 − 1) and is not negative zero. `10.0` counts
+/// (every canonicalizer writes it as `10`); `12.3`, `1e300` and `-0.0` do not.
+fn number_in_profile(n: &serde_json::Number) -> bool {
+    if let Some(u) = n.as_u64() {
+        return u <= MAX_SAFE_INTEGER;
+    }
+    if let Some(i) = n.as_i64() {
+        return i.unsigned_abs() <= MAX_SAFE_INTEGER;
+    }
+    match n.as_f64() {
+        Some(f) => {
+            f.is_finite()
+                && f.fract() == 0.0
+                && f.abs() <= MAX_SAFE_INTEGER as f64
+                && !(f == 0.0 && f.is_sign_negative())
+        }
+        None => false,
+    }
+}
+
+/// Whether every number anywhere in `v` is in the Section 6.1 profile.
+fn numbers_in_profile(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => number_in_profile(n),
+        Value::Array(a) => a.iter().all(numbers_in_profile),
+        Value::Object(m) => m.values().all(numbers_in_profile),
+        _ => true,
+    }
+}
+
+/// Section 6.1 as the exporter applies it: every real the ledger wrote
+/// (whatever its value, so a field keeps one type across records) and every
+/// integer beyond ±(2^53 − 1) becomes a JSON string with the same digits.
+/// `true` when something was replaced.
+fn numbers_to_profile(v: &mut Value) -> bool {
+    match v {
+        Value::Number(n) => {
+            if n.is_f64() || !number_in_profile(n) {
+                *v = Value::String(n.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        // Every element is visited: no short-circuit on the first hit.
+        Value::Array(a) => {
+            let mut hit = false;
+            for x in a.iter_mut() {
+                hit |= numbers_to_profile(x);
+            }
+            hit
+        }
+        Value::Object(m) => {
+            let mut hit = false;
+            for x in m.values_mut() {
+                hit |= numbers_to_profile(x);
+            }
+            hit
+        }
+        _ => false,
+    }
 }
 
 pub fn record_hash(record: &Value) -> AppResult<String> {
@@ -480,6 +552,9 @@ fn build_session(term: &str, events: &[&ProofEvent], app_version: &str) -> AppRe
             }
         }
     }
+    if numbers_to_profile(&mut genesis_detail) {
+        genesis_detail["numbers_as_strings"] = json!(true);
+    }
     genesis.insert("action_type".into(), json!("lifecycle"));
     genesis.insert("action_detail".into(), genesis_detail);
     genesis.insert("outcome".into(), json!("success"));
@@ -532,8 +607,12 @@ fn build_session(term: &str, events: &[&ProofEvent], app_version: &str) -> AppRe
         if clamped {
             detail.insert("timestamp_clamped".into(), json!(true));
         }
+        let mut detail = Value::Object(detail);
+        if numbers_to_profile(&mut detail) {
+            detail["numbers_as_strings"] = json!(true);
+        }
         rec.insert("action_type".into(), json!(m.action_type));
-        rec.insert("action_detail".into(), Value::Object(detail));
+        rec.insert("action_detail".into(), detail);
         rec.insert("outcome".into(), json!(m.outcome));
         rec.insert("record_phase".into(), json!(m.phase));
         if let Some(mm) = &model {
@@ -694,6 +773,9 @@ pub fn export(
 /// The draft's verification procedure (Section 6.3) over one JSONL file:
 /// genesis shape, recomputed prev_hash links, parent ids, monotonic
 /// timestamps, gap-free sequence numbers, and whether the tail is a close.
+/// A record carrying a number outside the Section 6.1 profile is rejected
+/// rather than coerced. `record_count` is never read: a close that is not
+/// signed or anchored proves nothing about completeness (Section 8.3).
 pub fn verify_file(path: &Path) -> AppResult<AatVerifyReport> {
     let f = fs::File::open(path)?;
     let mut problems = Vec::new();
@@ -726,6 +808,12 @@ pub fn verify_file(path: &Path) -> AppResult<AatVerifyReport> {
             if rec.get(k).is_none() {
                 problems.push(format!("record {n}: missing {k}"));
             }
+        }
+        if !numbers_in_profile(&rec) {
+            problems.push(format!(
+                "record {n}: a number outside the integer profile (not an integer within \
+                 2^53 - 1); its hash cannot be recomputed portably"
+            ));
         }
         if let Some(sn) = rec.get("sequence_number").and_then(Value::as_u64) {
             if sn != n {
@@ -805,7 +893,7 @@ pub fn verify_dir(dir: &Path) -> AppResult<Vec<(PathBuf, AatVerifyReport)>> {
 /// receiver checks the chain without Agent Console (or any install beyond node).
 const VERIFIER_MJS: &str = include_str!("../../resources/aat-verify.mjs");
 
-const README: &str = r#"# Agent Audit Trail export (IETF draft-sharif-agent-audit-trail-08)
+const README: &str = r#"# Agent Audit Trail export (IETF draft-sharif-agent-audit-trail-12)
 
 One `.jsonl` file per session. Each line is one audit record; records are
 hash-chained: `prev_hash` is the lowercase hex SHA-256 of the previous record
@@ -814,6 +902,21 @@ serialized with the JSON Canonicalization Scheme (RFC 8785), with the
 is the `lifecycle/session_start` genesis (`prev_hash` and `parent_record_id`
 null); the last is the `lifecycle/session_end` close with `session_hash`,
 `record_count` and `duration_ms`. `sequence_number` is gap-free from 0.
+
+What the close record does and does not prove: it is hash-chained like every
+other record but it is **not signed and not externally anchored**. Under
+Section 8.3 of the draft its `record_count` and `duration_ms` are therefore a
+summary, not integrity-protected evidence, and nobody should conclude from
+`record_count` that the session is complete: someone holding the file can
+drop records from the end and write a new close. A chain that verifies shows
+that what is here was not altered or reordered. A file whose last record is
+not a close is reported as "tail unverifiable".
+
+Numbers (Section 6.1): every number in a record is an integer within
+±(2^53 − 1). A decimal the ledger holds, such as a cost in dollars, is written
+as a JSON string with the same digits (`"spentUsd": "12.3"`), and that record
+carries `"numbers_as_strings": true`. The verifier rejects a record that
+carries any other number instead of guessing how to canonicalize it.
 
 Verify offline, no Agent Console needed:
 
@@ -824,7 +927,9 @@ conforming verifier works too — for example the `last-record` web verifier —
 or by hand: recompute each record's hash and compare it with the next
 record's `prev_hash`; check parent ids, monotonic timestamps, that the tail
 is a close, and that the close's `session_hash` is the SHA-256 over the raw
-32-byte `prev_hash` digests of every record in order.
+32-byte `prev_hash` digests of every record in order. An export written
+before this revision (it says `-08` in `index.json`) may carry decimals as
+numbers: check it with the `aat-verify.mjs` that came with it.
 
 Mapping from the Testigo ledger (the console's native chain):
 
@@ -1241,6 +1346,16 @@ mod tests {
         assert_eq!(records[4]["outcome"], "failure");
         assert_eq!(records[5]["principal"]["principal_type"], "agent");
         assert_eq!(records[5]["action_type"], "tool_call");
+        // A cost in dollars leaves as a string, whole or not, and says so.
+        for i in [6, 7] {
+            assert_eq!(records[i]["action_detail"]["spentUsd"], "12.3");
+            assert_eq!(records[i]["action_detail"]["capUsd"], "10.0");
+            assert_eq!(records[i]["action_detail"]["numbers_as_strings"], true);
+        }
+        assert!(records[5]["action_detail"]
+            .get("numbers_as_strings")
+            .is_none());
+        assert!(records.iter().all(numbers_in_profile));
         let close = records.last().unwrap();
         assert_eq!(close["action_detail"]["event"], "session_end");
         assert_eq!(close["action_detail"]["record_count"], 10);
@@ -1301,6 +1416,68 @@ mod tests {
         run(false);
         fs::write(&path, &body).unwrap();
         run(true);
+
+        // A decimal carried as a number is rejected by both verifiers, not
+        // coerced: a chain rebuilt around it would otherwise "verify".
+        let mut with_real = records.clone();
+        with_real.pop();
+        with_real.truncate(8);
+        with_real[7]["action_detail"]["spentUsd"] = json!(12.3);
+        let mut body = String::new();
+        for i in 0..with_real.len() {
+            if i > 0 {
+                with_real[i]["prev_hash"] = json!(record_hash(&with_real[i - 1]).unwrap());
+            }
+            body.push_str(&serde_json::to_string(&with_real[i]).unwrap());
+            body.push('\n');
+        }
+        fs::write(&path, &body).unwrap();
+        let real = verify_file(&path).unwrap();
+        assert!(!real.ok);
+        assert_eq!(real.broken_at, None, "the links themselves are intact");
+        assert!(
+            real.problems
+                .iter()
+                .any(|p| p.starts_with("record 7: a number outside the integer profile")),
+            "{:?}",
+            real.problems
+        );
+        run(false);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_number_profile_is_integers_within_two_to_the_53() {
+        let ok = |v: Value| numbers_in_profile(&v);
+        assert!(ok(json!({ "a": [0, -5, 9_007_199_254_740_991u64, 10.0] })));
+        assert!(ok(json!(-9_007_199_254_740_991i64)));
+        assert!(!ok(json!(9_007_199_254_740_992u64)));
+        assert!(!ok(json!(-9_007_199_254_740_992i64)));
+        assert!(!ok(json!({ "nested": [{ "cost": 0.1 }] })));
+        assert!(!ok(json!(-0.0)));
+        assert!(!ok(json!(1e300)));
+
+        let mut v = json!({
+            "tokens": 1200,
+            "costUsd": 0.25,
+            "cap": 10.0,
+            "big": 9_007_199_254_740_993u64,
+            "list": [1, 2.5],
+            "text": "3.5",
+        });
+        assert!(numbers_to_profile(&mut v));
+        assert_eq!(
+            v,
+            json!({
+                "tokens": 1200,
+                "costUsd": "0.25",
+                "cap": "10.0",
+                "big": "9007199254740993",
+                "list": [1, "2.5"],
+                "text": "3.5",
+            })
+        );
+        assert!(numbers_in_profile(&v));
+        assert!(!numbers_to_profile(&mut v), "a second pass changes nothing");
     }
 }

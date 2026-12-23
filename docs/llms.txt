@@ -10,7 +10,7 @@ Not to be confused with `buhuipao/agent-console`, a Rust TUI that finds and resu
 - [User manual](https://agent-console.dev/manual/): getting started, interface, directing agents, terminal, changes, safety, approvals, snapshots, shortcuts, workbench, proof, memory, troubleshooting, FAQ.
 - [Actions contract for agents](https://raw.githubusercontent.com/cyl-castillo/agent-console/main/docs/ACTIONS.md): the stable action ids, the `window.__agentConsole` bridge and the console MCP server tools (`console_state`, `list_actions`, `invoke_action`, `list_sessions`, `new_session`, `send_prompt`, `session_events`, `memory_search`, `ledger_verify`, `decline`).
 - [Testigo protocol](https://github.com/cyl-castillo/testigo): the open intent-to-proof protocol the console implements; spec, verifier and plugins.
-- [Testigo in this app](https://raw.githubusercontent.com/cyl-castillo/agent-console/main/TESTIGO.md): ledger design, proof packets, the IETF audit-trail export (draft-sharif-agent-audit-trail-08) and the monorepo plan.
+- [Testigo in this app](https://raw.githubusercontent.com/cyl-castillo/agent-console/main/TESTIGO.md): ledger design, proof packets, the IETF audit-trail export (draft-sharif-agent-audit-trail-12) and the monorepo plan.
 
 ## Install
 
