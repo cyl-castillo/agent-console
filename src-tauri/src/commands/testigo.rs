@@ -5,7 +5,7 @@ use tauri::State;
 use crate::error::AppResult;
 use crate::services::aat_export::{self, AatExportSummary, AatVerifyReport};
 use crate::services::testigo_export::{self, ExportPreview, ExportSummary};
-use crate::services::testigo_service::{ProofEvent, TestigoSettings, VerifyReport};
+use crate::services::testigo_service::{LedgerTail, ProofEvent, TestigoSettings, VerifyReport};
 use crate::state::AppState;
 
 #[tauri::command(async)]
@@ -16,6 +16,19 @@ pub fn testigo_list(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<ProofEvent>> {
     state.testigo.list(&project_root, case_id.as_deref(), limit)
+}
+
+/// The ledger lines past `cursor` (0 = the whole ledger). What the live views
+/// call on every appended line, so a long history is read once, not on each
+/// tool call.
+#[tauri::command(async)]
+pub fn testigo_tail(
+    project_root: String,
+    cursor: u64,
+    after_seq: Option<u64>,
+    state: State<'_, AppState>,
+) -> AppResult<LedgerTail> {
+    state.testigo.list_since(&project_root, cursor, after_seq)
 }
 
 #[tauri::command(async)]

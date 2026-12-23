@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../ipc/tauri", () => ({
   ipc: {
     turnRewind: vi.fn(),
-    testigoList: vi.fn().mockResolvedValue([]),
+    testigoTail: vi.fn().mockResolvedValue({ events: [], cursor: 0, reset: true }),
     testigoVerify: vi.fn().mockResolvedValue(null),
     testigoGetSettings: vi.fn().mockResolvedValue(null),
     testigoSigningKeyStatus: vi.fn().mockResolvedValue({ state: "ready", keyId: "k1" }),
@@ -33,7 +33,7 @@ import {
   type TimelineTurn,
 } from "./proofStore";
 import { useTerminalsStore, type TerminalSession } from "./terminalsStore";
-import type { ProofEvent } from "../types/domain";
+import type { LedgerTail, ProofEvent } from "../types/domain";
 
 const mockRewind = vi.mocked(ipc.turnRewind);
 
@@ -49,6 +49,11 @@ function ev(partial: Partial<ProofEvent>): ProofEvent {
     hash: "",
     ...partial,
   };
+}
+
+/// A whole-ledger answer of `testigo_tail` (what a first read gets).
+function tailOf(events: ProofEvent[], cursor = events.length * 100): LedgerTail {
+  return { events, cursor, reset: true };
 }
 
 describe("buildTimeline: the model that asked for each approval", () => {
@@ -992,7 +997,7 @@ describe("rewindToTurn", () => {
 describe("following the active session's ledger", () => {
   beforeEach(() => {
     useProofStore.getState().clear();
-    vi.mocked(ipc.testigoList).mockReset().mockResolvedValue([]);
+    vi.mocked(ipc.testigoTail).mockReset().mockResolvedValue(tailOf([]));
     vi.mocked(ipc.ledgerRootFor).mockReset();
   });
 
@@ -1001,17 +1006,17 @@ describe("following the active session's ledger", () => {
     await useProofStore.getState().followCheckout("/work/backend/sub");
     expect(ipc.ledgerRootFor).toHaveBeenCalledWith("/work/backend/sub");
     expect(useProofStore.getState().projectRoot).toBe("/work/backend");
-    expect(ipc.testigoList).toHaveBeenLastCalledWith("/work/backend");
+    expect(ipc.testigoTail).toHaveBeenLastCalledWith("/work/backend", 0, null);
   });
 
   it("a slow read of the previous ledger never overwrites the new one", async () => {
-    let releaseOld: (v: ProofEvent[]) => void = () => {};
-    vi.mocked(ipc.testigoList)
+    let releaseOld: (v: LedgerTail) => void = () => {};
+    vi.mocked(ipc.testigoTail)
       .mockImplementationOnce(() => new Promise((r) => (releaseOld = r)))
-      .mockResolvedValueOnce([ev({ seq: 7, caseId: "term:new" })]);
+      .mockResolvedValueOnce(tailOf([ev({ seq: 7, caseId: "term:new" })]));
     const old = useProofStore.getState().load("/work/central");
     await useProofStore.getState().load("/work/backend");
-    releaseOld([ev({ seq: 1, caseId: "term:old" })]);
+    releaseOld(tailOf([ev({ seq: 1, caseId: "term:old" })]));
     await old;
     expect(useProofStore.getState().projectRoot).toBe("/work/backend");
     expect(useProofStore.getState().events.map((e) => e.caseId)).toEqual(["term:new"]);
@@ -1036,6 +1041,93 @@ describe("following the active session's ledger", () => {
     releaseFirst("/work/first");
     await first;
     expect(useProofStore.getState().projectRoot).toBe("/work/second");
+  });
+});
+
+describe("reading what the ledger appended while a turn runs", () => {
+  beforeEach(async () => {
+    useProofStore.getState().clear();
+    vi.mocked(ipc.testigoTail)
+      .mockReset()
+      .mockResolvedValue(tailOf([ev({ seq: 0 }), ev({ seq: 1 })], 200));
+    await useProofStore.getState().load("/work/central");
+    vi.mocked(ipc.testigoTail).mockClear();
+  });
+
+  it("asks only for the lines past what it holds, and adds them", async () => {
+    vi.mocked(ipc.testigoTail).mockResolvedValue({
+      events: [ev({ seq: 2 })],
+      cursor: 300,
+      reset: false,
+    });
+    await useProofStore.getState().refresh("/work/central");
+    expect(ipc.testigoTail).toHaveBeenLastCalledWith("/work/central", 200, 1);
+    expect(useProofStore.getState().events.map((e) => e.seq)).toEqual([0, 1, 2]);
+    vi.mocked(ipc.testigoTail).mockResolvedValue({ events: [], cursor: 300, reset: false });
+    await useProofStore.getState().refresh("/work/central");
+    expect(ipc.testigoTail).toHaveBeenLastCalledWith("/work/central", 300, 2);
+  });
+
+  it("keeps the same list when nothing was appended", async () => {
+    const before = useProofStore.getState().events;
+    vi.mocked(ipc.testigoTail).mockResolvedValue({ events: [], cursor: 200, reset: false });
+    await useProofStore.getState().refresh("/work/central");
+    expect(useProofStore.getState().events).toBe(before);
+  });
+
+  it("replaces what it holds when the backend says the read did not line up", async () => {
+    vi.mocked(ipc.testigoTail).mockResolvedValue(tailOf([ev({ seq: 40 }), ev({ seq: 41 })], 90));
+    await useProofStore.getState().refresh("/work/central");
+    expect(useProofStore.getState().events.map((e) => e.seq)).toEqual([40, 41]);
+    vi.mocked(ipc.testigoTail).mockResolvedValue({ events: [], cursor: 90, reset: false });
+    await useProofStore.getState().refresh("/work/central");
+    expect(ipc.testigoTail).toHaveBeenLastCalledWith("/work/central", 90, 41);
+  });
+
+  it("reads one at a time: lines announced during a read get one more read after it", async () => {
+    let release: (v: LedgerTail) => void = () => {};
+    vi.mocked(ipc.testigoTail)
+      .mockImplementationOnce(() => new Promise((r) => (release = r)))
+      .mockResolvedValueOnce({ events: [ev({ seq: 3 })], cursor: 400, reset: false });
+    const first = useProofStore.getState().refresh("/work/central");
+    // Three more lines land while the first read is out.
+    void useProofStore.getState().refresh("/work/central");
+    void useProofStore.getState().refresh("/work/central");
+    const last = useProofStore.getState().refresh("/work/central");
+    expect(ipc.testigoTail).toHaveBeenCalledTimes(1);
+    release({ events: [ev({ seq: 2 })], cursor: 300, reset: false });
+    await Promise.all([first, last]);
+    expect(ipc.testigoTail).toHaveBeenCalledTimes(2);
+    expect(ipc.testigoTail).toHaveBeenLastCalledWith("/work/central", 300, 2);
+    // The turn's closing line is on screen: no older answer replaced it.
+    expect(useProofStore.getState().events.map((e) => e.seq)).toEqual([0, 1, 2, 3]);
+  });
+
+  it("a read that fails is reported and the next one reads from the same place", async () => {
+    vi.mocked(ipc.testigoTail).mockRejectedValueOnce("disk went away");
+    await useProofStore.getState().refresh("/work/central");
+    expect(useProofStore.getState().error).toContain("disk went away");
+    expect(useProofStore.getState().events.map((e) => e.seq)).toEqual([0, 1]);
+    vi.mocked(ipc.testigoTail).mockResolvedValue({
+      events: [ev({ seq: 2 })],
+      cursor: 300,
+      reset: false,
+    });
+    await useProofStore.getState().refresh("/work/central");
+    expect(ipc.testigoTail).toHaveBeenLastCalledWith("/work/central", 200, 1);
+    expect(useProofStore.getState().events.map((e) => e.seq)).toEqual([0, 1, 2]);
+  });
+
+  it("a full reload that started later wins over a read still out", async () => {
+    let release: (v: LedgerTail) => void = () => {};
+    vi.mocked(ipc.testigoTail)
+      .mockImplementationOnce(() => new Promise((r) => (release = r)))
+      .mockResolvedValueOnce(tailOf([ev({ seq: 0 }), ev({ seq: 1 }), ev({ seq: 2 })], 300));
+    const slow = useProofStore.getState().refresh("/work/central");
+    await useProofStore.getState().load("/work/central");
+    release({ events: [ev({ seq: 2 })], cursor: 300, reset: false });
+    await slow;
+    expect(useProofStore.getState().events.map((e) => e.seq)).toEqual([0, 1, 2]);
   });
 });
 
@@ -1077,7 +1169,7 @@ describe("exportAat (D3: IETF audit trail)", () => {
 describe("a signing key the keychain lost", () => {
   beforeEach(() => {
     useProofStore.getState().clear();
-    vi.mocked(ipc.testigoList).mockReset().mockResolvedValue([]);
+    vi.mocked(ipc.testigoTail).mockReset().mockResolvedValue(tailOf([]));
     vi.mocked(ipc.testigoSigningKeyCreate).mockReset();
   });
 

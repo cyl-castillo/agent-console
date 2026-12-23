@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 
 use parking_lot::Mutex;
 use regex::Regex;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -321,6 +321,45 @@ pub fn is_git_commit_command(cmd: &str) -> bool {
         .expect("git-commit regex compiles")
     });
     re.is_match(cmd)
+}
+
+/// What `list_since` answers: the events past the caller's offset, and the
+/// offset to ask from next time.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerTail {
+    pub events: Vec<ProofEvent>,
+    /// Byte offset just past the last whole line read.
+    pub cursor: u64,
+    /// True when `events` is the whole ledger (first read, or the offset no
+    /// longer lined up): the caller replaces what it held instead of adding.
+    pub reset: bool,
+}
+
+/// `bytes` up to and including its last newline: a line still being written
+/// is left for the next read.
+fn complete_lines(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().rposition(|b| *b == b'\n') {
+        Some(i) => &bytes[..=i],
+        None => &[],
+    }
+}
+
+/// The events in `bytes` (whole lines), and whether every non-empty line was
+/// one. A line that does not parse is skipped, as `read_events` does.
+fn parse_ledger_lines(bytes: &[u8]) -> (Vec<ProofEvent>, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut clean = true;
+    let events = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            let ev = serde_json::from_str::<ProofEvent>(l).ok();
+            clean &= ev.is_some();
+            ev
+        })
+        .collect();
+    (events, clean)
 }
 
 #[derive(Default)]
@@ -2368,6 +2407,77 @@ impl TestigoService {
         Ok(events)
     }
 
+    /// The ledger lines written past `cursor` (a byte offset an earlier call
+    /// returned), so a view that already holds the history reads only what is
+    /// new instead of the whole file on every appended line. Read-only.
+    ///
+    /// The ledger is append-only, so an offset stays valid for the life of
+    /// the file; what can change is WHICH file a root's history lives in. The
+    /// caller says the last `seq` it holds and the read is taken as a
+    /// continuation only when it lines up: the offset sits on a line
+    /// boundary inside the file, every new line parses, and the first one is
+    /// `after_seq + 1`. Anything else answers with the whole ledger and
+    /// `reset: true`, and the caller replaces what it had.
+    pub fn list_since(
+        &self,
+        project_root: &str,
+        cursor: u64,
+        after_seq: Option<u64>,
+    ) -> AppResult<LedgerTail> {
+        let _g = self.inner.lock();
+        let path = Self::ledger_path(project_root)?;
+        if cursor > 0 {
+            if let Some(tail) = Self::read_tail(&path, cursor, after_seq) {
+                return Ok(tail);
+            }
+        }
+        let (events, cursor) = match fs::read(&path) {
+            Ok(bytes) => {
+                let whole = complete_lines(&bytes);
+                (parse_ledger_lines(whole).0, whole.len() as u64)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(LedgerTail {
+            events,
+            cursor,
+            reset: true,
+        })
+    }
+
+    /// `None` when the bytes past `cursor` are not a clean continuation of
+    /// what the caller holds (see `list_since`).
+    fn read_tail(path: &Path, cursor: u64, after_seq: Option<u64>) -> Option<LedgerTail> {
+        let mut f = fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        if cursor > len {
+            return None;
+        }
+        // The byte before the offset ends a line, or the offset is not ours.
+        f.seek(SeekFrom::Start(cursor - 1)).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        if buf.first() != Some(&b'\n') {
+            return None;
+        }
+        let fresh = complete_lines(&buf[1..]);
+        let (events, clean) = parse_ledger_lines(fresh);
+        if !clean {
+            return None;
+        }
+        if let (Some(first), Some(after)) = (events.first(), after_seq) {
+            if first.seq != after + 1 {
+                return None;
+            }
+        }
+        Some(LedgerTail {
+            events,
+            cursor: cursor + fresh.len() as u64,
+            reset: false,
+        })
+    }
+
     /// Snapshot commits that must stay restorable no matter how old the pin is:
     /// the pre/post pair of each terminal's most recent closed turn, plus the
     /// pre-snapshot of any turn still open. That is the undo a user can still
@@ -4074,6 +4184,86 @@ mod tests {
         assert!(huge.payload.get("contextWindow").is_none());
         assert!(svc.verify(root).unwrap().ok);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The live views read only what was appended since their last look; a
+    /// read that does not line up with what they hold answers with the whole
+    /// ledger instead of a wrong tail. Reading never writes.
+    #[test]
+    fn list_since_reads_only_what_was_appended() {
+        let _env = crate::test_support::lock_env();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("ac-testigo-tail-{}-{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&base).unwrap();
+        std::env::set_var("XDG_DATA_HOME", &base);
+
+        let svc = TestigoService::new();
+        let root = "/proj/tail";
+        let seqs = |t: &LedgerTail| t.events.iter().map(|e| e.seq).collect::<Vec<_>>();
+
+        // No ledger yet: nothing, from the start.
+        let empty = svc.list_since(root, 0, None).unwrap();
+        assert!(empty.events.is_empty() && empty.reset);
+        assert_eq!(empty.cursor, 0);
+
+        svc.on_prompt(root, 1, Some("t1"), Some("s1"), Some("one"), None, None)
+            .unwrap();
+        svc.on_snapshot(root, 2, Some("t1"), Some("s1"), "abc")
+            .unwrap();
+        let first = svc.list_since(root, 0, None).unwrap();
+        assert!(first.reset);
+        assert_eq!(seqs(&first), vec![0, 1]);
+        let path = TestigoService::ledger_path(root).unwrap();
+        assert_eq!(first.cursor, std::fs::metadata(&path).unwrap().len());
+
+        // Nothing new: nothing read, same offset, not a reset.
+        let idle = svc.list_since(root, first.cursor, Some(1)).unwrap();
+        assert!(idle.events.is_empty() && !idle.reset);
+        assert_eq!(idle.cursor, first.cursor);
+
+        // One more line: only that line.
+        svc.on_snapshot(root, 3, Some("t1"), Some("s1"), "def")
+            .unwrap();
+        let next = svc.list_since(root, first.cursor, Some(1)).unwrap();
+        assert!(!next.reset);
+        assert_eq!(seqs(&next), vec![2]);
+        assert_eq!(next.cursor, std::fs::metadata(&path).unwrap().len());
+
+        // An offset that is not on a line boundary, one past the end, or a
+        // caller holding another history: the whole ledger, flagged.
+        for (cursor, after) in [
+            (first.cursor - 3, Some(1)),
+            (next.cursor + 10, Some(2)),
+            (first.cursor, Some(7)),
+        ] {
+            let all = svc.list_since(root, cursor, after).unwrap();
+            assert!(all.reset, "cursor {cursor} after {after:?}");
+            assert_eq!(seqs(&all), vec![0, 1, 2]);
+            assert_eq!(all.cursor, next.cursor);
+        }
+
+        // A line still being written is left for the next read.
+        let before = std::fs::read(&path).unwrap();
+        let mut torn = before.clone();
+        torn.extend_from_slice(b"{\"seq\":3,");
+        std::fs::write(&path, &torn).unwrap();
+        let mid = svc.list_since(root, next.cursor, Some(2)).unwrap();
+        assert!(mid.events.is_empty() && !mid.reset);
+        assert_eq!(mid.cursor, next.cursor);
+        let whole = svc.list_since(root, 0, None).unwrap();
+        assert_eq!(seqs(&whole), vec![0, 1, 2]);
+        assert_eq!(whole.cursor, next.cursor);
+
+        // Reading left the file as it was.
+        assert_eq!(std::fs::read(&path).unwrap(), torn);
+        std::fs::write(&path, &before).unwrap();
+
+        std::env::remove_var("XDG_DATA_HOME");
         let _ = std::fs::remove_dir_all(&base);
     }
 

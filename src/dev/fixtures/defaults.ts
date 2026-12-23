@@ -1611,6 +1611,8 @@ export const defaultFixtures: FixtureMap = {
   vault_list: vault,
   // proof
   testigo_list: proofEvents,
+  // `testigo_tail` is the same ledger read from an offset: the registry
+  // derives it from whatever `testigo_list` holds (see `ledgerTailOf`).
   testigo_verify: verifyReport,
   testigo_get_settings: testigoSettings,
   testigo_public_key: { keyId: "ac-demo-2026", publicKey: "MCowBQYDK2VwAyEA…" },
@@ -2241,3 +2243,22 @@ export const defaultFixtures: FixtureMap = {
   feedback_dev_enabled: false,
   feedback_context: feedbackContext,
 };
+
+/// `testigo_tail` over a fixture ledger (specs replace `testigo_list`
+/// mid-story): the offset counts events; the events past `cursor` when the
+/// caller's last seq is the one sitting there, else the whole list.
+export function ledgerTailOf(list: unknown, args: Record<string, unknown>) {
+  const events = Array.isArray(list) ? (list as { seq: number }[]) : [];
+  const cursor = typeof args.cursor === "number" ? args.cursor : 0;
+  const lined =
+    cursor > 0 &&
+    cursor <= events.length &&
+    (args.afterSeq === null ||
+      args.afterSeq === undefined ||
+      events[cursor - 1].seq === args.afterSeq);
+  return {
+    events: lined ? events.slice(cursor) : events,
+    cursor: events.length,
+    reset: !lined,
+  };
+}

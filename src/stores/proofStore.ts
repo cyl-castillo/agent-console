@@ -227,8 +227,9 @@ interface ProofState {
   settings: TestigoSettings | null;
 
   load: (projectRoot: string) => Promise<void>;
-  /// Re-read the events only (no chain verification, no settings): what the
-  /// live listener calls on every appended line. Cheap enough to run often.
+  /// Read the events appended since the last read (no chain verification, no
+  /// settings): what the live listener calls on every appended line. It
+  /// costs what is new, not what the ledger holds.
   refresh: (projectRoot: string) => Promise<void>;
   /// Show the ledger the session running in `cwd` writes to (its worktree or
   /// linked folder may file evidence apart from the project root). Same rule
@@ -542,6 +543,17 @@ export function buildTimeline(events: ProofEvent[]): TimelineTurn[] {
 /// Latest followCheckout call; an older resolution arriving late is dropped.
 let followSeq = 0;
 
+/// Where the next read of the ledger starts: the offset the backend gave for
+/// the events this store holds. Null until a read of that ledger landed.
+let ledgerTail: { root: string; cursor: number } | null = null;
+/// Latest read of the ledger's events; one that started earlier and answers
+/// later is dropped, so an older answer never replaces a newer one.
+let readSeq = 0;
+/// The live re-read in flight, and whether more lines were announced while
+/// it ran: reads go one at a time, and one more follows when asked for.
+let refreshing: Promise<void> | null = null;
+let refreshAgain = false;
+
 export const useProofStore = create<ProofState>((set, get) => ({
   projectRoot: null,
   events: [],
@@ -583,6 +595,8 @@ export const useProofStore = create<ProofState>((set, get) => ({
     // Another ledger: drop what belongs to the previous one instead of showing
     // it under the new name while the read is in flight.
     const switched = projectRoot !== get().projectRoot;
+    const seq = ++readSeq;
+    if (switched) ledgerTail = null;
     set({
       projectRoot,
       error: null,
@@ -591,15 +605,20 @@ export const useProofStore = create<ProofState>((set, get) => ({
         : {}),
     });
     try {
-      const [events, report, settings] = await Promise.all([
-        ipc.testigoList(projectRoot),
+      const [tail, report, settings] = await Promise.all([
+        ipc.testigoTail(projectRoot, 0, null),
         ipc.testigoVerify(projectRoot),
         ipc.testigoGetSettings(projectRoot),
       ]);
       // A session switch while this was in flight wins.
       if (get().projectRoot !== projectRoot) return;
-      set({ events, report, settings });
-      feedLedgerCosts(events);
+      set({ report, settings });
+      // So does a read of the events that started after this one.
+      if (seq === readSeq) {
+        ledgerTail = { root: projectRoot, cursor: tail.cursor };
+        set({ events: tail.events });
+        feedLedgerCosts(tail.events);
+      }
       void get().refreshSigningKey();
     } catch (e) {
       if (get().projectRoot !== projectRoot) return;
@@ -614,7 +633,9 @@ export const useProofStore = create<ProofState>((set, get) => ({
     await get().load(root);
   },
 
-  clear: () =>
+  clear: () => {
+    ledgerTail = null;
+    readSeq += 1;
     set({
       projectRoot: null,
       events: [],
@@ -625,19 +646,50 @@ export const useProofStore = create<ProofState>((set, get) => ({
       error: null,
       selectedCase: null,
       review: null,
-    }),
+    });
+  },
 
-  refresh: async (projectRoot) => {
+  refresh: (projectRoot) => {
     if (projectRoot !== get().projectRoot) return get().load(projectRoot);
-    try {
-      const events = await ipc.testigoList(projectRoot);
-      if (get().projectRoot !== projectRoot) return;
-      set({ events });
-      feedLedgerCosts(events);
-    } catch (e) {
-      if (get().projectRoot !== projectRoot) return;
-      set({ error: String(e) });
+    // One read at a time, each from where the last one ended. Lines
+    // announced meanwhile are picked up by one more read after it: reads
+    // that overlapped could answer out of order and leave the older list on
+    // screen, with nothing left to trigger another.
+    if (refreshing) {
+      refreshAgain = true;
+      return refreshing;
     }
+    const readNew = async () => {
+      const seq = ++readSeq;
+      const held = get().events;
+      const from = ledgerTail?.root === projectRoot ? ledgerTail.cursor : 0;
+      const afterSeq = from > 0 && held.length > 0 ? held[held.length - 1].seq : null;
+      try {
+        const tail = await ipc.testigoTail(projectRoot, from, afterSeq);
+        if (seq !== readSeq || get().projectRoot !== projectRoot) return;
+        ledgerTail = { root: projectRoot, cursor: tail.cursor };
+        // Nothing new: the list keeps its identity and no view recomputes.
+        if (!tail.reset && tail.events.length === 0) return;
+        const events = tail.reset ? tail.events : [...held, ...tail.events];
+        set({ events });
+        feedLedgerCosts(events);
+      } catch (e) {
+        if (seq !== readSeq || get().projectRoot !== projectRoot) return;
+        set({ error: String(e) });
+      }
+    };
+    refreshing = (async () => {
+      try {
+        do {
+          refreshAgain = false;
+          await readNew();
+        } while (refreshAgain && get().projectRoot === projectRoot);
+      } finally {
+        refreshing = null;
+        refreshAgain = false;
+      }
+    })();
+    return refreshing;
   },
 
   selectCase: (caseId) => set({ selectedCase: caseId }),

@@ -53,6 +53,7 @@ import type {
   SessionTasks,
   TurnFileDiff,
   TestigoVerifyReport,
+  LedgerTail,
   TestigoExportSummary,
   SigningKeyStatus,
   TestigoExportPreview,
@@ -519,6 +520,10 @@ export const ipc = {
       caseId: caseId ?? null,
       limit: limit ?? null,
     }),
+  /// The ledger lines past `cursor` (0 = the whole ledger); `afterSeq` is the
+  /// last seq the caller holds, so a read that does not line up resets.
+  testigoTail: (projectRoot: string, cursor: number, afterSeq: number | null) =>
+    invoke<LedgerTail>("testigo_tail", { projectRoot, cursor, afterSeq }),
   testigoVerify: (projectRoot: string) =>
     invoke<TestigoVerifyReport>("testigo_verify", { projectRoot }),
   testigoLinkCase: (projectRoot: string, termId: string, ticket: string) =>
