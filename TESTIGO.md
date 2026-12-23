@@ -147,7 +147,7 @@ ProofEvent {
 - **Verificador standalone**: CLI mínimo + página HTML single-file que valida hash-chain +
   firma + integridad de evidencias. Sin agent-console. Es la pieza de confianza y de adquisición.
 - **Export IETF (D3, 2026-10-14)**: el mismo ledger exportado como *Agent Audit Trail*
-  (`draft-sharif-agent-audit-trail-08`): un `.jsonl` por sesión, cada registro con los campos
+  (`draft-sharif-agent-audit-trail-12` desde 2026-12-23; nació contra la -08): un `.jsonl` por sesión, cada registro con los campos
   obligatorios del borrador, `prev_hash` = SHA-256 sobre JCS (RFC 8785) del registro anterior,
   génesis `lifecycle/session_start`, cierre `lifecycle/session_end` con `session_hash`,
   `sequence_number` sin huecos, `trust_level` L1 (identificado y registrado de forma
@@ -402,6 +402,20 @@ ProofEvent {
   OpenCode instalado o sin modelos configurados la tarjeta lo dice y no ofrece nada. Código:
   `lib/handoff.ts` (sugerencia, prompt, payload, `quotaOuts`), `HandoffAction.tsx`, `QuotaDecision.tsx`,
   `testigo_handoff`.
+- **AAT al día con la -12 (2026-12-23)**: el export declara `draft-sharif-agent-audit-trail-12`
+  (2026-12-11). Campos y cadena no cambian; cambian tres reglas. (1) Números, sección 6.1: un registro
+  solo lleva enteros dentro de ±(2^53 − 1); un decimal del ledger (`spentUsd`, `capUsd`, `newCapUsd`,
+  `costUsd`) sale como string con los mismos dígitos y el registro lleva `numbers_as_strings: true`;
+  el ledger no cambia. Los dos verificadores (`verify_file` y `aat-verify.mjs`) rechazan un registro
+  con otro número en vez de adivinar cómo canonicalizarlo, así que un export anterior con costos
+  decimales se revisa con el `aat-verify.mjs` que vino con él. (2) Cierre, sección 8.3: el registro
+  de cierre sale **sin firma ni ancla**, y el README del export ahora lo dice: `record_count` y
+  `duration_ms` son un resumen, no evidencia. `aat-verify.mjs` lo imprime como nota en cada cadena
+  cerrada. (3) Completitud: `verify_file` nunca leyó `record_count`; `aat-verify.mjs` sigue marcando
+  un `record_count` que no coincide, pero uno que coincide no dice que la sesión esté completa.
+  Pendiente, decisión del dueño: firmar el cierre con la clave de `identity_service` (la -12 pide
+  `sig_alg` ES256, ML-DSA-65 o Ed25519 y `signer_kid` = huella RFC 7638). Sin leer en detalle: las
+  revisiones -09 a -11 y la sección 8.5 (declaraciones de completitud), que la consola no emite.
 - **AAT alineado + compliance pack (COMPETENCIA-2026-10 F11, 2026-10-25)**: verificado en el
   datatracker que `draft-sharif-agent-audit-trail-08` (2026-10-13, Standards Track intended, stream
   individual) es la revisión vigente — el "-06 Standards Track" del informe era viejo; el código ya

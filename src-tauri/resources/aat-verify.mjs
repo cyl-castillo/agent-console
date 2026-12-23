@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Standalone verifier for an IETF Agent Audit Trail export
-// (draft-sharif-agent-audit-trail-08), Section 6.3 procedure. No
+// (draft-sharif-agent-audit-trail-12), Section 6.3 procedure. No
 // dependencies, no Agent Console: `node aat-verify.mjs <file.jsonl>...`.
 // Exit 0 when every chain verifies, 1 otherwise.
 import { createHash } from "node:crypto";
@@ -21,6 +21,16 @@ export function recordHash(record) {
   return createHash("sha256").update(canonicalize(rest), "utf8").digest("hex");
 }
 
+// Section 6.1: a number in an audit record is an integer within 2^53 - 1 and
+// not negative zero. Anything else is rejected, never coerced: two
+// canonicalizers need not agree on it, so a recomputed hash would mean nothing.
+export function numbersInProfile(v) {
+  if (typeof v === "number") return Number.isSafeInteger(v) && !Object.is(v, -0);
+  if (Array.isArray(v)) return v.every(numbersInProfile);
+  if (v !== null && typeof v === "object") return Object.values(v).every(numbersInProfile);
+  return true;
+}
+
 const REQUIRED = [
   "record_id",
   "timestamp",
@@ -38,6 +48,7 @@ const REQUIRED = [
 /** Verify one chain given its JSONL text. */
 export function verifyJsonl(text) {
   const problems = [];
+  const notes = [];
   const lines = text.split("\n").filter((l) => l.trim() !== "");
   let prev = null;
   let brokenAt = null;
@@ -45,6 +56,10 @@ export function verifyJsonl(text) {
   lines.forEach((line, n) => {
     const rec = JSON.parse(line);
     for (const k of REQUIRED) if (!(k in rec)) problems.push(`record ${n}: missing ${k}`);
+    if (!numbersInProfile(rec))
+      problems.push(
+        `record ${n}: a number outside the integer profile (not an integer within 2^53 - 1); its hash cannot be recomputed portably`,
+      );
     if ("sequence_number" in rec && rec.sequence_number !== n)
       problems.push(`record ${n}: sequence_number ${rec.sequence_number} is not gap-free`);
     if (prev === null) {
@@ -82,8 +97,21 @@ export function verifyJsonl(text) {
       problems.push(
         `close record: record_count ${prev.action_detail.record_count} != ${lines.length}`,
       );
+    // Section 8.3: a matching count on a close nobody signed or anchored is
+    // a summary, not proof that nothing was dropped from the end.
+    if (typeof prev.signature !== "string")
+      notes.push(
+        "the close record is not signed: record_count and duration_ms are a summary, not evidence, and do not show the session is complete",
+      );
   }
-  return { ok: problems.length === 0, records: lines.length, brokenAt, tailClosed, problems };
+  return {
+    ok: problems.length === 0,
+    records: lines.length,
+    brokenAt,
+    tailClosed,
+    problems,
+    notes,
+  };
 }
 
 function main(files) {
@@ -99,6 +127,7 @@ function main(files) {
       `${r.ok ? "OK " : "BAD"} ${f}: ${r.records} records${r.tailClosed ? ", closed" : ""}`,
     );
     for (const p of r.problems) console.log(`    - ${p}`);
+    for (const p of r.notes) console.log(`    note: ${p}`);
   }
   process.exit(allOk ? 0 : 1);
 }
