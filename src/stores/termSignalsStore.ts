@@ -21,9 +21,20 @@ const EMPTY: TermSignals = { booting: false };
 const TAIL_CHARS = 4000;
 /// Booting cannot last forever: after this the card stops claiming it.
 export const BOOT_TIMEOUT_MS = 60_000;
+/// A boot longer than this offers the human a way to say "it is up": the
+/// banner is another program's text and will change again.
+export const BOOT_OVERRIDE_AFTER_MS = 8_000;
+/// How much of the previous output is matched together with a new chunk, so
+/// a phrase cut in two by the PTY is still seen.
+const OVERLAP_CHARS = 120;
 
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][AB012]|\x1b[=>78]|\r/g;
+// The CLIs draw most gaps by moving the cursor along the line (CSI n C,
+// CSI n G) instead of writing spaces: read as nothing, "Claude Code v2" and
+// "Trust this folder?" arrive as one word each and no phrase matches.
+// eslint-disable-next-line no-control-regex
+const CURSOR_ALONG_LINE = /\x1b\[[0-9]*[CG]/g;
 export const PATTERNS = {
   trust:
     /do you trust the files in this folder|is this a project you created or one you trust|trust this folder/i,
@@ -34,28 +45,42 @@ export const PATTERNS = {
   // The CLI's own banner, never a bare prompt glyph: shells like starship
   // draw ❯ too, and that would call a shell "ready" before the launch.
   ready:
-    /welcome (back|to claude code|to codex)|tips for getting started|what would you like to do|openai codex/i,
+    /welcome (back|to claude code|to codex)|tips for getting started|what would you like to do|openai codex|claude code v\d/i,
 };
 
 export function stripAnsi(s: string): string {
-  return s.replace(ANSI, "");
+  return s.replace(CURSOR_ALONG_LINE, " ").replace(ANSI, "");
+}
+
+/// Does `re` match text that ends in `fresh`? `before` is the end of what was
+/// already seen: it completes a phrase cut by the chunk boundary, and a match
+/// wholly inside it is old news that must not be raised again.
+function seen(re: RegExp, before: string, fresh: string): boolean {
+  const all = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+  for (const m of (before + fresh).matchAll(all)) {
+    if (m.index + m[0].length > before.length) return true;
+  }
+  return false;
 }
 
 /// Apply one output chunk to a session's signals. Pure, for the tests.
 export function detect(prev: TermSignals, tail: string, chunk: string, now: number) {
-  const text = (tail + stripAnsi(chunk)).slice(-TAIL_CHARS);
   const plain = stripAnsi(chunk);
+  const text = (tail + plain).slice(-TAIL_CHARS);
+  const before = tail.slice(-OVERLAP_CHARS);
+  const trust = seen(PATTERNS.trust, before, plain);
+  const login = seen(PATTERNS.login, before, plain);
   const next: TermSignals = { ...prev };
-  if (PATTERNS.trust.test(plain)) next.trust = now;
-  if (PATTERNS.login.test(plain)) next.login = now;
-  if (PATTERNS.notFound.test(plain)) next.notFound = now;
-  if (PATTERNS.ready.test(plain)) {
+  if (trust) next.trust = now;
+  if (login) next.login = now;
+  if (seen(PATTERNS.notFound, before, plain)) next.notFound = now;
+  if (seen(PATTERNS.ready, before, plain)) {
     next.ready = now;
     next.booting = false;
     // The CLI is up: a trust/login question it just answered is behind us
     // only when it came before this banner — keep ones raised in this chunk.
-    if (!PATTERNS.trust.test(plain)) delete next.trust;
-    if (!PATTERNS.login.test(plain)) delete next.login;
+    if (!trust) delete next.trust;
+    if (!login) delete next.login;
   }
   return { next, tail: text };
 }
@@ -66,6 +91,7 @@ interface TermSignalsState {
   note: (sessionId: string, chunk: string) => void;
   markBooting: (sessionId: string) => void;
   /// A witnessed prompt or any ledger line: the CLI is live, questions are over.
+  /// Also the human's own "it is up" on the boot card (with no keys).
   clear: (sessionId: string, keys?: (keyof TermSignals)[]) => void;
   forget: (sessionId: string) => void;
 }
@@ -123,4 +149,9 @@ export function signalsFor(bySession: Record<string, TermSignals>, id: string | 
 /// Booting, as the card sees it: flagged, no prompt seen, not timed out.
 export function isBooting(sig: TermSignals, now: number): boolean {
   return sig.booting && !sig.ready && now - (sig.bootedAt ?? now) < BOOT_TIMEOUT_MS;
+}
+
+/// The boot has gone on long enough that the card lets the human end it.
+export function bootOverdue(sig: TermSignals, now: number): boolean {
+  return isBooting(sig, now) && now - (sig.bootedAt ?? now) >= BOOT_OVERRIDE_AFTER_MS;
 }

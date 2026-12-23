@@ -775,6 +775,18 @@ test("F3: an approval of this session sits inline in its conversation and the tu
   expect(decided).toMatchObject({ decision: "allow" });
 });
 
+test("F3: a boot that drags on lets the human say the CLI is up", async ({ page }) => {
+  await openV2(page, "app-v2--sessions-booting");
+  await expect(page.getByTestId("card-boot")).toContainText("Launching");
+  await expect(page.getByTestId("card-boot-ready")).toHaveCount(0);
+  // No banner ever arrives (the CLI changed its text): after a few seconds
+  // the card offers the way out, and taking it ends the wait.
+  const ready = page.getByTestId("card-boot-ready");
+  await expect(ready).toBeVisible({ timeout: 15_000 });
+  await ready.click();
+  await expect(page.getByTestId("card-boot")).toHaveCount(0);
+});
+
 test("F3: while the CLI boots, the thread says so and the composer queues instead of typing", async ({
   page,
 }) => {

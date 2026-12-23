@@ -6,7 +6,12 @@ import { capFor, useBudgetStore } from "../../../stores/budgetStore";
 import { useLiveStatusStore } from "../../../stores/liveStatusStore";
 import { useOverlaysStore } from "../../../stores/overlaysStore";
 import { useShellStore } from "../../../stores/shellStore";
-import { isBooting, signalsFor, useTermSignalsStore } from "../../../stores/termSignalsStore";
+import {
+  bootOverdue,
+  isBooting,
+  signalsFor,
+  useTermSignalsStore,
+} from "../../../stores/termSignalsStore";
 import type { TerminalSession } from "../../../stores/terminalsStore";
 import { useToastStore } from "../../../stores/toastStore";
 import { useSessionStore } from "../../../stores/sessionStore";
@@ -87,16 +92,34 @@ export function SessionCards({
           testid="card-boot"
           icon={<Loader2 size={16} className="animate-spin" aria-hidden />}
           title={`Launching ${session.agent ?? "claude"}…`}
-          body="Waiting for the CLI prompt. Anything you send now is queued and goes out when it is up."
+          body={
+            bootOverdue(sig, now)
+              ? "Still waiting for the CLI prompt. Anything you send is queued. If the terminal already shows the prompt, say so and the queue goes out."
+              : "Waiting for the CLI prompt. Anything you send now is queued and goes out when it is up."
+          }
           actions={
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<TerminalSquare size={14} />}
-              onClick={openTerminal}
-            >
-              Open terminal
-            </Button>
+            <>
+              {bootOverdue(sig, now) && (
+                // The human's own word that the CLI is up: it ends the wait
+                // and leaves any trust or login question where it is.
+                <Button
+                  size="sm"
+                  variant="primary"
+                  data-testid="card-boot-ready"
+                  onClick={() => clear(session.id, [])}
+                >
+                  It is up, send now
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<TerminalSquare size={14} />}
+                onClick={openTerminal}
+              >
+                Open terminal
+              </Button>
+            </>
           }
         />
       )}
