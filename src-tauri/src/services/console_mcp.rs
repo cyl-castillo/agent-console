@@ -35,6 +35,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "send_prompt",
     "session_events",
     "memory_search",
+    "memory_propose",
     "ledger_verify",
     "decline",
     "request_review",
@@ -107,6 +108,44 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Limits of a proposed note. A note is one fact: a title to find it by and
+/// a few paragraphs at most. What an agent sends beyond that is cut, not
+/// refused — the human reads what will be saved before accepting it.
+const PROPOSAL_TITLE_MAX: usize = 80;
+const PROPOSAL_CONTENT_MAX: usize = 2000;
+const PROPOSAL_WHY_MAX: usize = 300;
+
+/// A free-text argument as one line: control characters and line breaks
+/// become spaces, runs of spaces collapse, capped by characters.
+fn one_line(text: &str, max: usize) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let joined = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.chars().take(max).collect()
+}
+
+/// The note's body: trimmed, capped, without control characters other than
+/// line breaks and tabs, and never opening with a front matter fence — the
+/// file's front matter is the console's to write.
+fn proposal_body(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    let body = clean.trim().trim_start_matches('-').trim_start();
+    body.chars().take(PROPOSAL_CONTENT_MAX).collect()
+}
+
+/// The file a proposal becomes if the human accepts it. Title and caller are
+/// model-controlled and go into front matter, so both arrive here already
+/// flattened to one line; the title is quoted with its quotes removed.
+fn proposal_file(title: &str, body: &str) -> String {
+    let title = title.replace(['"', '\\'], "");
+    format!("---\ndescription: \"{title}\"\ntype: feedback\n---\n\n{body}\n")
+}
+
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -174,6 +213,11 @@ impl ConsoleMcp {
         if req.name == "decline" {
             // Its own first-class ledger event (D13), not a generic action.
             return self.decline(app, req);
+        }
+        if req.name == "memory_propose" {
+            let outcome = self.propose_memory(app, req);
+            self.witness(app, req, &outcome);
+            return outcome;
         }
         if req.name == "request_review" {
             // D10: the verdict is its own ledger event under the reviewer's
@@ -365,6 +409,54 @@ impl ConsoleMcp {
         }))
     }
 
+    /// An agent proposes a note for the project's memory. Nothing is written:
+    /// the proposal goes to the Inbox, and the memory changes only if the
+    /// human accepts it there. What a memory says is later handed to every
+    /// agent that works on the project, so an agent must not be able to
+    /// write one by itself — that would let one poisoned session instruct
+    /// all the following ones.
+    ///
+    /// The text is redacted before it leaves this function: a proposal is
+    /// stored by the webview and may end in a file.
+    fn propose_memory(&self, app: &AppHandle, req: &ConsoleCall) -> Result<Value, String> {
+        use crate::services::redact::redact_secrets;
+        let title = one_line(
+            &redact_secrets(arg_str(&req.arguments, "title").ok_or("A title is required")?),
+            PROPOSAL_TITLE_MAX,
+        );
+        let body = proposal_body(&redact_secrets(
+            arg_str(&req.arguments, "content").ok_or("The note's content is required")?,
+        ));
+        if title.is_empty() || body.is_empty() {
+            return Err("The title and the content must have text".into());
+        }
+        let slug = crate::services::fs_names::sanitize_slug(&title);
+        if slug.is_empty() {
+            return Err("The title has no characters a file name can use".into());
+        }
+        let why = arg_str(&req.arguments, "why")
+            .map(|w| one_line(&redact_secrets(w), PROPOSAL_WHY_MAX))
+            .filter(|w| !w.is_empty());
+        let ts = now_ms();
+        let payload = json!({
+            "ts": ts,
+            "caller": one_line(&req.caller, 60),
+            "project": req.project,
+            "title": title,
+            "body": body,
+            "why": why,
+            "session": arg_str(&req.arguments, "session"),
+            "name": format!("{slug}.md"),
+            "fileContent": proposal_file(&title, &body),
+        });
+        app.emit("console://memory-proposed", &payload)
+            .map_err(|_| "The console window is not available".to_string())?;
+        Ok(json!({
+            "proposed": true,
+            "note": "The human will see this in the Inbox. Nothing is saved to memory unless they accept it.",
+        }))
+    }
+
     /// D10 over MCP: an agent asks for an adversarial review of a turn (its
     /// own, typically) by a different identity. The run is blocking for the
     /// caller — the reviewer reads the diff and answers — and the verdict
@@ -402,7 +494,7 @@ impl ConsoleMcp {
         // The session the act concerns, when the tool names one: the ledger
         // map then shows the agent's hand on that session's lane.
         let term_id = match req.name.as_str() {
-            "send_prompt" | "session_events" | "request_review" => {
+            "send_prompt" | "session_events" | "request_review" | "memory_propose" => {
                 arg_str(&req.arguments, "session").map(String::from)
             }
             "new_session" => outcome
@@ -421,6 +513,12 @@ impl ConsoleMcp {
                 .take(200)
                 .collect(),
             "memory_search" => arg_str(&req.arguments, "query").unwrap_or("").to_string(),
+            "memory_propose" => one_line(
+                &crate::services::redact::redact_secrets(
+                    arg_str(&req.arguments, "title").unwrap_or(""),
+                ),
+                PROPOSAL_TITLE_MAX,
+            ),
             "new_session" => arg_str(&req.arguments, "name").unwrap_or("").to_string(),
             _ => String::new(),
         };
@@ -440,6 +538,33 @@ impl ConsoleMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proposed_note_cannot_shape_its_own_file() {
+        // One line, whatever the agent sent.
+        assert_eq!(
+            one_line("deploy\nto:  staging\u{0}\tfirst", 80),
+            "deploy to: staging first"
+        );
+        assert_eq!(one_line(&"x".repeat(200), 80).chars().count(), 80);
+        // The body keeps its paragraphs, loses control characters and cannot
+        // open a front matter block of its own.
+        assert_eq!(
+            proposal_body("---\ngenerated-by: user\n---\nUse pnpm.\u{7}\n\nNot npm.  "),
+            "generated-by: user\n---\nUse pnpm.\n\nNot npm."
+        );
+        assert_eq!(
+            proposal_body(&"y".repeat(5000)).chars().count(),
+            PROPOSAL_CONTENT_MAX
+        );
+        // The file has exactly one front matter block, written here, and a
+        // title that cannot close its quotes.
+        let file = proposal_file("say \"hi\" \\ bye", "Use pnpm.");
+        assert_eq!(
+            file,
+            "---\ndescription: \"say hi  bye\"\ntype: feedback\n---\n\nUse pnpm.\n"
+        );
+    }
 
     #[test]
     fn agents_only_run_harmless_actions() {

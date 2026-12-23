@@ -15,6 +15,7 @@ import { prNeedsYou } from "../../lib/prInbox";
 import { quotaOuts } from "../../lib/handoff";
 import { usePrStore } from "../../stores/prStore";
 import { useDeclinesStore, type Decline } from "../../stores/declinesStore";
+import { useMemoryProposalsStore, type MemoryProposal } from "../../stores/memoryProposalsStore";
 import { useReviewsStore, type Review } from "../../stores/reviewsStore";
 import { sessionAttention } from "../../lib/attention";
 import type { AgentState } from "../../ui/StatusGlyph";
@@ -40,6 +41,8 @@ export interface InboxData {
   breaches: { session: TerminalSession; spent: number; cap: number }[];
   /// Agents that declined or escalated, unacknowledged (D13).
   declines: Decline[];
+  /// Notes an agent proposed for the project's memory, not yet decided.
+  memoryProposals: MemoryProposal[];
   reviews: Review[];
   /// F1d: closed turns whose verification verdict waits for a human word.
   verifications: TimelineTurn[];
@@ -70,6 +73,7 @@ export function useInbox(): InboxData {
   const events = useProofStore((s) => s.events);
   const project = useSessionStore((s) => s.project);
   const allDeclines = useDeclinesStore((s) => s.items);
+  const allMemoryProposals = useMemoryProposalsStore((s) => s.items);
   const allReviews = useReviewsStore((s) => s.items);
   const trustStatus = useTrustStore((s) => s.status);
   const prOverview = usePrStore((s) => s.overview);
@@ -147,6 +151,10 @@ export function useInbox(): InboxData {
   const declines = allDeclines.filter(
     (d) => !d.resolved && (!project || d.project === project.root),
   );
+  // Saving goes to the open project's memory, so only its proposals show.
+  const memoryProposals = project
+    ? allMemoryProposals.filter((p) => !p.resolved && p.project === project.root)
+    : [];
   const reviews = allReviews.filter((r) => !r.resolved && (!project || r.project === project.root));
   const timeline = buildTimeline(events);
   const lastTurnByTerm = new Map<string, TimelineTurn>();
@@ -174,7 +182,8 @@ export function useInbox(): InboxData {
     pendingJobs.length +
     needsYouWithoutApproval +
     breaches.length +
-    declines.length;
+    declines.length +
+    memoryProposals.length;
 
   return {
     now,
@@ -189,6 +198,7 @@ export function useInbox(): InboxData {
     activeId,
     breaches,
     declines,
+    memoryProposals,
     reviews,
     verifications,
     trust,

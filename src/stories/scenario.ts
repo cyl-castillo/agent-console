@@ -9,6 +9,7 @@ import { useOnboardingStore } from "../stores/onboardingStore";
 import { toastManager } from "../ui/Toast";
 import { installAgentBridge } from "../lib/agentBridge";
 import { useDeclinesStore } from "../stores/declinesStore";
+import { useMemoryProposalsStore } from "../stores/memoryProposalsStore";
 import { useReviewsStore } from "../stores/reviewsStore";
 import { useSponsorStore } from "../stores/sponsorStore";
 import { useTermSignalsStore } from "../stores/termSignalsStore";
@@ -37,6 +38,7 @@ export function beginScenario(fixtures: FixtureMap = {}, theme: "dark" | "light"
   resetEventBus();
   toastManager.close();
   useDeclinesStore.setState({ items: [] });
+  useMemoryProposalsStore.setState({ items: [] });
   useReviewsStore.setState({ items: [] });
   useSponsorStore.setState({ project: null, sponsor: null, autoApproved: 0 });
   useTermSignalsStore.setState({ bySession: {}, tails: {} });

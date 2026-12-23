@@ -108,6 +108,7 @@ the call names one — never as the human.
 | `send_prompt` | type into a live session's terminal; `submit: false` leaves it for the human |
 | `session_events` | a session's witnessed ledger events, oldest first |
 | `memory_search` | semantic search over memories and skills |
+| `memory_propose` | propose a note for the project's memory (title, content, what the human said that it comes from); shown in the Inbox as a decision and saved only if the human accepts it, stamped `agent:<caller>`; it never replaces an existing note; secrets are redacted before it is shown |
 | `ledger_verify` | verify the ledger's hash chain |
 | `decline` | decline (won't / shouldn't) or escalate (can't without a human) a task, with the reason and a suggestion; witnessed as `agent_declined`, shown in the Inbox as a decision, never retried by the console |
 | `verification_status` | the console's own verdict on a session's finished turn (its last unless `turn` names one), computed from witnessed tool results and check runs, never from the agent's words: `verified` · `unverified_claim` · `claim_contradicted` · `stale_check` · `checked` · `no_claim` · `unwitnessed`, with the reason, the checks seen, the project's gates that did or did not run, and whether a human already decided on it (`verification_decision`) |

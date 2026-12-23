@@ -720,8 +720,10 @@ export const ipc = {
     invoke<string>("learning_create_skill", { name, skillMdContent }),
   learningCreatePlugin: (name: string, description: string, skillMd: string) =>
     invoke<string>("learning_create_plugin", { name, description, skillMd }),
-  learningSaveMemory: (name: string, content: string) =>
-    invoke<string>("learning_save_memory", { name, content }),
+  /// `proposedBy`: the agent whose `memory_propose` this note comes from. The
+  /// file is stamped with it and never replaces an existing note.
+  learningSaveMemory: (name: string, content: string, proposedBy?: string) =>
+    invoke<string>("learning_save_memory", { name, content, proposedBy: proposedBy ?? null }),
   learningCurate: () => invoke<CurationResult>("learning_curate", {}),
   learningApplyRefactor: (targetKind: "skill" | "memory", name: string, newContent: string) =>
     invoke<string>("learning_apply_refactor", { targetKind, name, newContent }),
