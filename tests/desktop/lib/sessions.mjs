@@ -364,3 +364,18 @@ export async function toggleTheme(driver) {
   );
   return before;
 }
+
+/// Whether the terminal under `region` shows `words` in what was printed
+/// since the session was last resumed: on a line under the last
+/// "── resumed ──" divider. A session resumed before has the same words in
+/// its replayed scrollback, above the divider, and those do not count.
+export async function shownSinceResume(driver, region, words) {
+  const rows = await terminalLines(driver, region);
+  const divider = rows.findLastIndex((line) => line.includes("── resumed ──"));
+  return rows.slice(divider + 1).some((line) => line.includes(words));
+}
+
+/// Waits out the application's own transitions (a popover fading in, the
+/// theme's colours changing) before a screenshot, so the picture is of the
+/// state and not of a frame on the way to it. Nothing is judged on it.
+export const settle = (ms = 450) => new Promise((resolve) => setTimeout(resolve, ms));

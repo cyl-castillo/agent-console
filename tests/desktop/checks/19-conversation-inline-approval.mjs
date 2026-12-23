@@ -7,7 +7,9 @@ import {
   assertNoAlert,
   gotoSessions,
   selectStopped,
-  terminalLines,
+  settle,
+  shownSinceResume,
+  toggleTheme,
   typeLine,
   visibleText,
 } from "../lib/sessions.mjs";
@@ -23,8 +25,6 @@ const PROMPT = "DESKTOP-SUITE-INLINE format the files of this project";
 const ASKED = { command: "npm run format", description: "DESKTOP-SUITE inline approval" };
 
 const round = (n) => Math.round(n * 10) / 10;
-const shows = async (driver, terminal, words) =>
-  (await terminalLines(driver, terminal)).some((line) => line.includes(words));
 
 /// Expects the project open, the folder trusted, "Seeded finished" stopped
 /// and the window as conversation-reading-column left it. Resumes the
@@ -41,10 +41,14 @@ export async function run(driver, ctx) {
   await selectStopped(driver, list, seed.finished.name);
   await (await main.byRole("button", "Resume session")).click();
   const terminal = await driver.css('section[aria-label="Terminal"]');
-  await driver.waitFor(() => shows(driver, terminal, READY), {
-    timeoutMs: 20000,
-    what: `"${READY}" in the terminal of the resumed session`,
-  });
+  // Resumed before by an earlier check: its scrollback already holds the
+  // CLI's first line. Wait for the one printed now, and for the process.
+  await driver.waitFor(
+    async () =>
+      (await shownSinceResume(driver, terminal, READY)) &&
+      (await agentProcesses(ctx.root)).length === 1,
+    { timeoutMs: 20000, what: `"${READY}" printed by the session resumed now, and its process` },
+  );
   const running = await agentProcesses(ctx.root);
   assert(
     running.length === 1 && running[0].argv.slice(0, 2).includes(stub),
@@ -79,6 +83,15 @@ export async function run(driver, ctx) {
     `the UserPromptSubmit hook exited ${prompted.code}: ${prompted.stderr}`,
   );
 
+  // As with a real CLI, the request comes once the prompt's turn is in the
+  // conversation. Raised before that, the card shares the thread with the
+  // "Launching claude…" notice and the turn of an earlier check, a state of
+  // a few hundred milliseconds that says nothing of where the card settles.
+  await driver.waitFor(async () => (await visibleText(driver, main)).join("\n").includes(PROMPT), {
+    timeoutMs: 15000,
+    what: "the turn of the prompt in the conversation",
+  });
+
   const hook = fireHook(onPermission, env, ctx.projectDir, {
     ...common,
     hook_event_name: "PermissionRequest",
@@ -102,8 +115,9 @@ export async function run(driver, ctx) {
     );
     assert(ended === null, `the hook answered before anyone decided: ${ended?.stdout}`);
 
-    const g = await driver.exec(
-      `const [main, card] = arguments;
+    const measure = () =>
+      driver.exec(
+        `const [main, card] = arguments;
        const box = (el) => {
          const r = el.getBoundingClientRect();
          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width };
@@ -129,14 +143,61 @@ export async function run(driver, ctx) {
          card: box(card.closest('[data-testid="inline-approvals"]')),
          composer: composer && composer !== main ? box(composer) : null,
          buttons,
+         scroll: (() => {
+           let el = card;
+           while (el && el !== main && !(el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY))) el = el.parentElement;
+           return el && el !== main ? { top: el.scrollTop, room: el.scrollHeight - el.clientHeight } : null;
+         })(),
        };`,
-      main,
-      card,
-    );
+        main,
+        card,
+      );
+    // The card comes in at the end of the thread, and the thread follows it
+    // down. Give that the time a person would (four seconds); what is judged
+    // is where the card is then, and the report says what it was at first.
+    const first = await measure();
+    const startedBelow = first.composer && first.card.bottom > first.composer.top + 1;
+    let g = first;
+    if (startedBelow) {
+      const t0 = Date.now();
+      await driver
+        .waitFor(
+          async () => {
+            g = await measure();
+            return g.composer && g.card.bottom <= g.composer.top + 1;
+          },
+          { timeoutMs: 4000, what: "the thread to follow the approval card down" },
+        )
+        .catch(() => {});
+      const settled = g.composer && g.card.bottom <= g.composer.top + 1;
+      ctx.note(
+        `when the card came in its bottom was at ${round(first.card.bottom)} px, under the composer's top (${round(first.composer.top)} px), the thread scrolled to ${first.scroll ? `${round(first.scroll.top)} of ${round(first.scroll.room)} px` : "(no scrolling box found)"}; ${settled ? `it was above the composer ${Date.now() - t0} ms later` : `four seconds later it still was (thread at ${g.scroll ? `${round(g.scroll.top)} of ${round(g.scroll.room)} px` : "?"})`}`,
+      );
+    }
     ctx.note(
       `centre ${round(g.main.width)} px; approval card ${round(g.card.left)}–${round(g.card.right)} (${round(g.card.width)} px); composer ${g.composer ? `${round(g.composer.left)}–${round(g.composer.right)} (${round(g.composer.width)} px)` : "not found"}; buttons: ${g.buttons.map((b) => b.name).join(", ")}`,
     );
     await ctx.shot("card");
+    // The same state in the other theme, for the eye; and with a terminal
+    // that is live, the terminal still runs the whole width of the centre.
+    const back = await toggleTheme(driver);
+    try {
+      await settle();
+      await ctx.shot(`card-${back === "dark" ? "light" : "dark"}`);
+    } finally {
+      await toggleTheme(driver);
+    }
+    const live = await driver.exec(
+      `const r = (el) => el.getBoundingClientRect();
+       return { terminal: r(arguments[1]).width, main: r(arguments[0]).width };`,
+      main,
+      terminal,
+    );
+    ctx.note(`live terminal ${round(live.terminal)} px wide on a ${round(live.main)} px centre`);
+    assert(
+      live.terminal >= live.main - 2,
+      `the live terminal (${round(live.terminal)} px) does not keep the full width of the centre (${round(live.main)} px)`,
+    );
     assert(g.composer, "the composer is not on screen under the approval card");
     assert(
       g.card.bottom <= g.composer.top + 1,
@@ -174,7 +235,7 @@ export async function run(driver, ctx) {
     if (ended === null) hook.child.kill("SIGKILL");
     // Leave the session stopped.
     await typeLine(driver, terminal, "");
-    await driver.waitFor(() => shows(driver, terminal, BYE), {
+    await driver.waitFor(() => shownSinceResume(driver, terminal, BYE), {
       timeoutMs: 15000,
       what: `"${BYE}" in the terminal`,
     });

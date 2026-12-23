@@ -8,6 +8,7 @@ import {
   paintAll,
   parkPointer,
   selectStopped,
+  settle,
   toggleTheme,
 } from "../lib/sessions.mjs";
 import { Key } from "../lib/webdriver.mjs";
@@ -150,7 +151,15 @@ export async function run(driver, ctx) {
   await ctx.shot("wide");
 
   // --- A turn's actions: at hand, not on show.
-  const turn = (await driver.cssAll('main [data-testid="turn"]')).at(-1);
+  // The last turn that has ended. approval-records-model leaves one open
+  // ("Working…") on this session, and a turn in progress has no header yet.
+  const turn = await driver.exec(
+    `return Array.from(arguments[0].querySelectorAll('[data-testid="turn"]'))
+       .filter((t) => t.getClientRects().length > 0 && t.querySelector('[data-testid="turn-menu"]'))
+       .at(-1) ?? null;`,
+    main,
+  );
+  assert(turn, "no finished turn with its actions is on screen");
   const more = await turn.byRole("button", "More actions for this turn");
   const actions = await driver.exec("return arguments[0].closest('span.ml-auto');", more);
   assert(actions, 'the "…" of a turn is not in the actions group the check knows');
@@ -205,6 +214,7 @@ export async function run(driver, ctx) {
       again.turns.every((t) => t.width <= column + 1),
       `${otherTheme}: a turn is wider than the reading column`,
     );
+    await settle();
     await ctx.shot(`wide-${otherTheme}`);
   } finally {
     if ((await driver.exec("return document.documentElement.dataset.theme")) !== back) {

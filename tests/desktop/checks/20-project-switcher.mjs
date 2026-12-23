@@ -11,7 +11,8 @@ import {
   openProject,
   rowNames,
   selectStopped,
-  terminalLines,
+  settle,
+  shownSinceResume,
   visibleText,
 } from "../lib/sessions.mjs";
 import { Key } from "../lib/webdriver.mjs";
@@ -25,9 +26,6 @@ const run$ = promisify(execFile);
 const OTHER = "another-project";
 const READY = "DESKTOP-SUITE-STUB-CLAUDE ready";
 const LABELS = `return Array.from(document.querySelectorAll(".palette-label")).map((n) => n.textContent.trim());`;
-
-const shows = async (driver, terminal, words) =>
-  (await terminalLines(driver, terminal)).some((line) => line.includes(words));
 
 /// A second project for the list: a real git repository at the path the
 /// seeder already saved two sessions for ("Foreign session one/two"), added
@@ -58,6 +56,37 @@ async function seedOtherProject(ctx) {
   }
   return dir;
 }
+
+/// Runs in the page from now until read: on every frame, what a person
+/// would see of the shell (the destinations rail, the project named at the
+/// head of the sidebar, or neither). Kept as the run of distinct states, each
+/// with how long it lasted. Observation only: nothing here is judged.
+const WATCH = `
+  const w = (window.__desktopSuiteSwitch = { states: [], stop: false });
+  const look = () => {
+    const nav = Boolean(document.querySelector('nav[aria-label="Destinations"]'));
+    const head = document.querySelector('[data-testid="project-switcher"]');
+    const name = head ? (/^Project (.*)\\. Switch project$/.exec(head.getAttribute("aria-label")) || [])[1] : null;
+    const what = nav ? "shell: " + (name || "no project named") : "no shell: " + document.body.innerText.replace(/\\s+/g, " ").trim().slice(0, 60);
+    const last = w.states[w.states.length - 1];
+    const now = performance.now();
+    if (last && last.what === what) last.until = now;
+    else w.states.push({ what, from: now, until: now });
+    if (!w.stop) requestAnimationFrame(look);
+  };
+  look();
+`;
+const watched = async (driver) => {
+  const states = await driver.exec(
+    `const w = window.__desktopSuiteSwitch;
+     if (!w) return null;
+     w.stop = true;
+     return w.states.map((s) => s.what + " (" + Math.round(s.until - s.from) + " ms)");`,
+  );
+  return states === null
+    ? "the page was loaded again during the switch (the watcher is gone)"
+    : states.join(" → ");
+};
 
 const trigger = (driver) => driver.css('[data-testid="project-switcher"]');
 const openName = async (driver) =>
@@ -137,7 +166,7 @@ export async function run(driver, ctx) {
     `the row does not say when it was opened: ${theirs.text}`,
   );
   const where = await driver.exec(
-    `const [t, p] = arguments.map((e) => e.getBoundingClientRect());
+    `const [t, p] = Array.from(arguments).map((e) => e.getBoundingClientRect());
      return { under: p.top >= t.bottom - 4, inView: p.bottom <= window.innerHeight && p.right <= window.innerWidth && p.left >= 0 };`,
     head,
     popup,
@@ -148,6 +177,7 @@ export async function run(driver, ctx) {
     (await driver.cssAll('[data-testid="project-switcher-live"]')).length === 0,
     "the list warns about live sessions when none is live",
   );
+  await settle();
   await ctx.shot("list-open");
 
   // The filter has the focus; it narrows by name, and says when nothing matches.
@@ -194,20 +224,33 @@ export async function run(driver, ctx) {
   await selectStopped(driver, list, seed.finished.name);
   await (await main.byRole("button", "Resume session")).click();
   const terminal = await driver.css('section[aria-label="Terminal"]');
-  await driver.waitFor(() => shows(driver, terminal, READY), {
-    timeoutMs: 20000,
-    what: `"${READY}" in the terminal of the resumed session`,
-  });
+  // Resumed before by an earlier check: its scrollback already holds the
+  // CLI's first line. Wait for the one printed now, and for the process.
+  await driver.waitFor(
+    async () =>
+      (await shownSinceResume(driver, terminal, READY)) &&
+      (await agentProcesses(ctx.root)).length === 1,
+    { timeoutMs: 20000, what: `"${READY}" printed by the session resumed now, and its process` },
+  );
   await driver.waitFor(
     async () => /\b1 live\b/.test(await driver.exec("return arguments[0].innerText;", head)),
     { what: 'the head of the sidebar to say "1 live"' },
   );
   popup = await openList(driver);
   const warning = await driver.css('[data-testid="project-switcher-live"]');
-  assert(
-    (await warning.text()).includes("1 live session stops"),
-    `the list does not say what leaving costs: ${await warning.text()}`,
-  );
+  // Read from the page once the list has finished opening: the driver's
+  // own "text" of an element that is still fading in comes back empty.
+  const cost = () =>
+    driver.exec('return arguments[0].textContent.replace(/\\s+/g, " ").trim();', warning);
+  await driver
+    .waitFor(async () => (await cost()).includes("1 live session stops"), {
+      timeoutMs: 3000,
+      what: "the warning to say that 1 live session stops",
+    })
+    .catch(async () => {
+      throw new Error(`the list does not say what leaving costs: ${await cost()}`);
+    });
+  await settle();
   await ctx.shot("list-with-live");
   await (await rowFor(driver, OTHER)).click();
   const stay = await driver.byRole("button", "Stay here");
@@ -216,23 +259,27 @@ export async function run(driver, ctx) {
     question.includes("Leave this project?") && question.includes("1 live session"),
     "the question does not say that a live session will stop",
   );
+  await settle();
   await ctx.shot("question");
   await stay.click();
   await driver.gone("button", "Stay here");
   assert((await openName(driver)) === ctx.projectName, '"Stay here" changed the project');
   assert(
-    (await agentProcesses(ctx.root)).length === 1 && (await shows(driver, terminal, READY)),
+    (await agentProcesses(ctx.root)).length === 1 &&
+      (await shownSinceResume(driver, terminal, READY)),
     '"Stay here" did not leave the live session as it was',
   );
 
   // "Stop and switch": the other project, with its own sessions.
   await openList(driver);
   await (await rowFor(driver, OTHER)).click();
+  await driver.exec(WATCH);
   await (await driver.byRole("button", "Stop and switch")).click();
   await driver.waitFor(async () => (await openName(driver)) === OTHER, {
     timeoutMs: 30000,
     what: `the head of the sidebar to name ${OTHER}`,
   });
+  ctx.note(`on screen during "Stop and switch", frame by frame: ${await watched(driver)}`);
   ({ list, main } = await gotoSessions(driver));
   const foreign = await driver.waitFor(
     async () => {
@@ -259,7 +306,9 @@ export async function run(driver, ctx) {
     (await driver.cssAll('[data-testid="project-switcher-live"]')).length === 0,
     `${OTHER} has nothing live and the list warns about live sessions`,
   );
-  await (await rowFor(driver, ctx.projectName)).click();
+  const back = await rowFor(driver, ctx.projectName);
+  await driver.exec(WATCH);
+  await back.click();
   let asked = false;
   await driver.waitFor(
     async () => {
@@ -269,6 +318,9 @@ export async function run(driver, ctx) {
     { timeoutMs: 30000, what: "the first project to open again" },
   );
   assert(!asked, "switching with nothing live asked whether to leave");
+  ctx.note(
+    `on screen during the switch with nothing live, frame by frame: ${await watched(driver)}`,
+  );
   ({ list, main } = await gotoSessions(driver));
   await driver.waitFor(async () => (await rowNames(driver, list)).includes(seed.finished.name), {
     timeoutMs: 15000,
@@ -325,7 +377,7 @@ export async function run(driver, ctx) {
     what: "the sessions after opening the project again",
   });
   ctx.note(
-    '"Open folder…" opens the native folder dialog, which WebDriver cannot reach: not checked. Whether the start screen flashes during a switch is not judged here.',
+    '"Open folder…" opens the native folder dialog, which WebDriver cannot reach: not checked. Whether the start screen flashes during a switch is not judged here: the two notes above say what the page held on each frame.',
   );
   await assertNoAlert(driver, "after the project switcher check");
 }
