@@ -440,6 +440,9 @@ struct CorpusEntry {
     usage: Option<usize>,
     /// Path-like references inside the entry that don't exist in the repo.
     broken_refs: Vec<String>,
+    /// Whole days since the file was last written (memories only). Lets the
+    /// curator tell which of two notes that disagree is the newer one.
+    age_days: Option<i64>,
     content: String,
 }
 
@@ -657,6 +660,7 @@ fn gather_corpus(root: &Path, events: &[ActivityEvent]) -> Vec<CorpusEntry> {
                 kind: "skill",
                 usage: Some(*usage.get(&normalize_skill(&s.name)).unwrap_or(&0)),
                 broken_refs,
+                age_days: None,
                 content: truncate(&content, CORPUS_ENTRY_MAX),
                 name: s.name,
             });
@@ -665,6 +669,7 @@ fn gather_corpus(root: &Path, events: &[ActivityEvent]) -> Vec<CorpusEntry> {
 
     // Project memories (skip the hand-curated MEMORY.md index).
     if let Ok(mems) = crate::services::memory_service::list(root) {
+        let now = crate::services::watch_service::now_ms();
         for m in mems.into_iter().filter(|m| !m.is_index) {
             let content = crate::services::memory_service::read(root, &m.name).unwrap_or_default();
             let broken_refs = find_broken_refs(root, &content);
@@ -673,6 +678,7 @@ fn gather_corpus(root: &Path, events: &[ActivityEvent]) -> Vec<CorpusEntry> {
                 name: m.name,
                 usage: None,
                 broken_refs,
+                age_days: age_days(now, m.modified_ms),
                 content: truncate(&content, CORPUS_ENTRY_MAX),
             });
         }
@@ -680,6 +686,15 @@ fn gather_corpus(root: &Path, events: &[ActivityEvent]) -> Vec<CorpusEntry> {
 
     out.truncate(CORPUS_MAX_ENTRIES);
     out
+}
+
+/// Whole days between a file's last write and now. `None` when the clock or
+/// the file's time cannot be trusted (unset, or in the future).
+fn age_days(now_ms: i64, modified_ms: i64) -> Option<i64> {
+    if modified_ms <= 0 || modified_ms > now_ms {
+        return None;
+    }
+    Some((now_ms - modified_ms) / 86_400_000)
 }
 
 /// Count how often each slash-command was invoked, keyed by normalized name so
@@ -762,6 +777,9 @@ fn build_curation_prompt(entries: &[CorpusEntry]) -> String {
         if let Some(u) = e.usage {
             corpus.push_str(&format!("  (invoked ×{u})"));
         }
+        if let Some(d) = e.age_days {
+            corpus.push_str(&format!("  (last written {d}d ago)"));
+        }
         corpus.push('\n');
         if !e.broken_refs.is_empty() {
             corpus.push_str(&format!(
@@ -781,15 +799,17 @@ fn build_curation_prompt(entries: &[CorpusEntry]) -> String {
     format!(
         r#"You are curating a developer's library of Claude Code skills and memories
 so it stays sharp as it grows. You are given every existing entry's content,
-plus two code-computed signals: how often each skill was invoked, and any
-path-like references that no longer exist in the repo ("candidate broken refs").
+plus code-computed signals: how often each skill was invoked, how many days ago
+each memory was last written, and any path-like references that no longer exist
+in the repo ("candidate broken refs").
 
 Propose concrete curation actions, each of ONE of these kinds:
 
 - "merge": two or more entries overlap heavily (same workflow/fact restated).
   Fuse them into one. List ALL the source entry names in `targets`, and provide
   `newName` plus `newContent` (the consolidated entry, keeping every distinct
-  detail — never drop information when merging).
+  detail — never drop information when merging, except the losing side of a
+  contradiction, see below).
 - "refactor": one entry is vague, bloated, outdated, or has broken refs that you
   can fix. Rewrite it. Put the single entry in `targets` and the rewritten body
   in `newContent` (preserve its frontmatter shape). Use this to repair the
@@ -800,7 +820,18 @@ Propose concrete curation actions, each of ONE of these kinds:
   dead weight, or the highest-leverage entries. No payload, no mutation; informs
   the user. Use sparingly.
 
+Contradictions come first. Before anything else, look for two entries that give
+OPPOSITE instructions or facts about the same subject (one says "always X", the
+other "never X"; two different values for the same setting, command or path).
+An agent handed both cannot follow both. For each such pair propose ONE "merge"
+whose `newContent` keeps the statement of the entry written more recently and
+drops the older one, and quote both conflicting sentences in `evidence` with
+each entry's age. If the ages do not settle it, do not guess: use "rerank" and
+say in `rationale` that the user has to decide which one holds.
+
 Rules:
+- Age alone is never grounds to archive or rewrite: an old note can still be
+  true. Age only decides which side of a contradiction is the current one.
 - Ground EVERY suggestion in the actual content/signals shown. Cite specifics in
   `evidence` (the overlapping phrasing, the broken ref, the usage count).
 - `targetKind` is "skill" or "memory"; a single suggestion never mixes the two.
@@ -1047,6 +1078,33 @@ mod tests {
         let usage = slash_command_usage(&events);
         assert_eq!(usage.get("deploy"), Some(&2));
         assert_eq!(usage.get("test"), Some(&1));
+    }
+
+    #[test]
+    fn curation_prompt_dates_memories_and_asks_for_contradictions() {
+        let day = 86_400_000;
+        assert_eq!(age_days(10 * day, 7 * day + 5), Some(2));
+        assert_eq!(age_days(10 * day, 10 * day), Some(0));
+        assert_eq!(age_days(10 * day, 11 * day), None, "written in the future");
+        assert_eq!(age_days(10 * day, 0), None, "no time on the file");
+        let entry = |kind, name: &str, age_days| CorpusEntry {
+            kind,
+            name: name.into(),
+            usage: None,
+            broken_refs: Vec::new(),
+            age_days,
+            content: "body".into(),
+        };
+        let prompt = build_curation_prompt(&[
+            entry("memory", "old.md", Some(120)),
+            entry("memory", "new.md", Some(0)),
+            entry("skill", "deploy", None),
+        ]);
+        assert!(prompt.contains("[memory] old.md  (last written 120d ago)"));
+        assert!(prompt.contains("[memory] new.md  (last written 0d ago)"));
+        assert!(prompt.contains("[skill] deploy\n"), "skills carry no age");
+        assert!(prompt.contains("Contradictions come first"));
+        assert!(prompt.contains("Age alone is never grounds to archive"));
     }
 
     #[test]
