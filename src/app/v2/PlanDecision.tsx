@@ -12,6 +12,7 @@ import { Chip } from "../../ui/Chip";
 import { DecisionCard } from "../../ui/DecisionCard";
 import { Textarea } from "../../ui/Field";
 import { MarkdownText } from "../../ui/MarkdownText";
+import { AskedBy } from "./AskedBy";
 
 /// U4a: a plan the agent presented, as a decision card — in the thread and
 /// in the Inbox. Reject it, send it back with what to change, or go approve
@@ -71,7 +72,12 @@ export function PlanDecision({
             Review the plan before the agent acts on it
           </span>
         }
-        context={session ? `${session.name} · ${req.cwd}` : req.cwd}
+        context={
+          <>
+            <div>{session ? `${session.name} · ${req.cwd}` : req.cwd}</div>
+            <AskedBy req={req} />
+          </>
+        }
         preview={
           <div className="max-h-80 overflow-auto p-3" data-testid="plan-text">
             {text ? (
