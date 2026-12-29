@@ -60,7 +60,7 @@ pub fn testigo_export(
 }
 
 /// D3: export a case (or the whole ledger) as IETF Agent Audit Trail JSONL
-/// (draft-sharif-agent-audit-trail-08), one hash-chained file per session
+/// (draft-sharif-agent-audit-trail-12), one hash-chained file per session
 /// under `<dest>/aat/<case>/`, with a dependency-free verifier alongside so
 /// a third party checks it offline without Agent Console.
 #[tauri::command(async)]
