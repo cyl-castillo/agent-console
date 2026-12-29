@@ -969,6 +969,11 @@ export interface ApprovalRequest {
   permissionSuggestions?: unknown[];
   /// Agent session id the request belongs to (PermissionRequest only).
   sessionId?: string;
+  /// The model the engine reported with the request, and its context window
+  /// in tokens, as the ledger records them on `approval_request`. Claude
+  /// reports them from 2.1.345 on; Codex and OpenCode report none.
+  model?: string;
+  contextWindow?: number;
 }
 
 export interface StoredRule {

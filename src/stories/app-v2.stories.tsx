@@ -8,6 +8,7 @@ import {
   approvalFetch,
   approvalHigh,
   approvalPlan,
+  approvalWithModel,
   pendingApproval,
   ROOT,
   prOpenRed,
@@ -126,6 +127,12 @@ export default meta;
 export const Inbox = scenario({
   fixtures: { approvals_pending: [pendingApproval] },
   after: () => useApprovalStore.setState({ queue: [pendingApproval] }),
+});
+/// A request that reported its model next to one that reported none: the
+/// first card says who is asking, the second says nothing about it.
+export const InboxApprovalModel = scenario({
+  fixtures: { approvals_pending: [approvalWithModel, pendingApproval] },
+  after: () => useApprovalStore.setState({ queue: [approvalWithModel, pendingApproval] }),
 });
 /// U4a: a plan the agent presented, waiting for the human.
 export const InboxPlan = scenario({

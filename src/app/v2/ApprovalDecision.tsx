@@ -10,6 +10,7 @@ import { useTerminalsStore } from "../../stores/terminalsStore";
 import type { ApprovalRequest } from "../../types/domain";
 import { Chip } from "../../ui/Chip";
 import { DecisionCard } from "../../ui/DecisionCard";
+import { AskedBy } from "./AskedBy";
 import { PlanDecision } from "./PlanDecision";
 
 /// A pending approval as a card, in the thread and in the Inbox. A plan the
@@ -91,7 +92,12 @@ function ToolDecision({
             {engine === "codex" && <Chip mono>codex</Chip>}
           </span>
         }
-        context={session ? `${session.name} · ${req.cwd}` : req.cwd}
+        context={
+          <>
+            <div>{session ? `${session.name} · ${req.cwd}` : req.cwd}</div>
+            <AskedBy req={req} />
+          </>
+        }
         preview={preview}
         deadline={req.ts + (req.timeoutMs ?? 90_000)}
         startedAt={req.ts}

@@ -596,6 +596,16 @@ export const pendingApproval: ApprovalRequest = {
   sessionId: sessions[0].agentSessionId,
 };
 
+/// A request whose engine said which model is asking (Claude 2.1.345+).
+export const approvalWithModel: ApprovalRequest = {
+  ...pendingApproval,
+  id: "apr-0046",
+  ts: NOW - 6_000,
+  input: { command: "npm test", description: "Run the test suite" },
+  model: "claude-opus-5-5[1m]",
+  contextWindow: 1_000_000,
+};
+
 /// U4b: what the demo session delegated and left running.
 export const sessionTasks: SessionTasks = {
   supported: true,

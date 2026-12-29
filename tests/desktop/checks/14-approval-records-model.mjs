@@ -15,7 +15,7 @@ import {
 
 export const id = "approval-records-model";
 export const title =
-  "A permission request reaches the Inbox, is approved there, the ledger records the model and context window the engine reported, or none when it reported none, and Proof shows both where they can be read, in the Inspector and in the Turns view";
+  "A permission request reaches the Inbox, its card says which model is asking when the engine reported one and nothing when it reported none, it is approved there, the ledger records the model and context window the engine reported, or none, and Proof shows both where they can be read, in the Inspector and in the Turns view";
 export const stage = "seeded";
 
 const READY = "DESKTOP-SUITE-STUB-CLAUDE ready";
@@ -223,7 +223,19 @@ export async function run(driver, ctx) {
     "the decision repeats the model (TESTIGO.md: it is joined by approvalId)",
   );
 
+  // The card the person decided on said who was asking, in the sentence
+  // Proof's Turns view uses afterwards (checked there further down).
+  const askedOnCard = `asked by ${MODEL} with a 1M context window, as the engine reported`;
+  assert(
+    withModel.cardText.toLowerCase().includes(askedOnCard.toLowerCase()),
+    `the Inbox card of a request that reported its model should say "${askedOnCard}"; it says: ${withModel.cardText}`,
+  );
+
   const without = await approve(WITHOUT_MODEL, {}, "without-model");
+  assert(
+    !/asked (by|with)|context window/i.test(without.cardText),
+    `the Inbox card of a request that reported no model names one anyway: ${without.cardText}`,
+  );
   assert(
     !("model" in without.request.payload) && !("contextWindow" in without.request.payload),
     `nothing was reported and the ledger still holds a model or a window: ${JSON.stringify(without.request.payload)}`,
