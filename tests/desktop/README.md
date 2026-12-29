@@ -97,6 +97,19 @@ version and commit the binary logged on start-up), one screenshot per check
 (more where a check records a state it moves on from) and a
 `driver-<stage>.log` per stage.
 
+A run that cannot start a stage still ends with a report. The application
+gets 60 s to show a window; after that the run fails with `stage "<name>" did
+not start`, says whether a process of the application was alive at that
+moment, and exits 1. Between stages the harness waits for the application of
+the stage before to end (a second one started while the first is still
+closing hands over to it through the single-instance plugin and never shows a
+window). An application still running 10 s after its stage ended is ended by
+force, and the report says so under "What the harness had to do": that line
+never changes the verdict, and it is worth reading, because an application
+that does not close when asked is a defect of its own. If the whole run gives
+no result in 5 minutes, what ran until then is saved before it gives up,
+with the stage or check it was in.
+
 ## What it does not test
 
 - **Tray icon, notifications, native dialogs** (the folder picker, file
