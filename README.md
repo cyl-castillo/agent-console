@@ -319,7 +319,7 @@ macOS and Windows builds use the same command; bundle output varies (`.dmg` / `.
 Two layers, both on by default:
 
 1. **Per-tool approval (front line).**
-   Before the agent runs `Edit`/`Write`/`Bash`/etc., a modal shows the tool name + input. You approve or deny. A session-wide "approve all" toggle is available if you trust the current task.
+   Before the agent runs a state-changing tool (`Edit`/`Write`/`Bash`/etc.), the console shows the tool name and its exact input and waits for your answer: **Deny**, **Approve once**, or **Always…**, which turns that answer into a standing rule. There is no blanket "approve all": what an engine may do without asking is written in the approval policy file (Settings → Trust → Permissions). This applies to Claude Code and Codex, which ask the console through their hooks; OpenCode has no hooks, so it follows the policy file through its own permission settings and the console cannot ask before its tools run.
 
 2. **Per-turn snapshot (safety net).**
    Right before each user message is dispatched, the app builds a git commit capturing the full working tree (including untracked files) under `refs/agent-console/<turn-id>`. If a turn goes sideways, click `↶ restore` next to your message — it `read-tree --reset -u`s the working tree back to that state. HEAD is never moved; your branches are untouched.
