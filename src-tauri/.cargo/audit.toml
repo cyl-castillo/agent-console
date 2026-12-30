@@ -41,4 +41,16 @@ ignore = [
     # 5.19.1: check `cargo tree -i zbus` on any Cargo.lock change near it.
     # Drop with the move to keyring >= 4 (its own PR, touches the vault).
     "RUSTSEC-2026-0724",
+    # Same uncompiled chain, two advisories published on 2026-12-29:
+    #  - 0740 (zbus 4.4.0): one message can cut the program off from D-Bus
+    #    or use up its memory. Patched in 5.19.2, which is what we build.
+    #  - 0741 (zvariant 4.2.0, pulled only by zbus 4): untrusted data can
+    #    use up memory or panic. Patched in 5.15.2, which is what we build.
+    # `cargo tree --workspace --target all -e all` lists only zbus 5.19.2
+    # and zvariant 5.15.2; `cargo tree -i zvariant@4.2.0 --target all -e all`
+    # prints nothing. Same warning as above: the ignore is by id, so check
+    # that zbus stays >= 5.19.2 and zvariant >= 5.15.2 on any Cargo.lock
+    # change near them. Drop with the move to keyring >= 4.
+    "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0741",
 ]
