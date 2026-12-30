@@ -28,4 +28,17 @@ ignore = [
     "RUSTSEC-2026-0429",
     "RUSTSEC-2026-0545",
     "RUSTSEC-2026-0548",
+    # zbus 4.4.0: an unknown header field cuts the program off from D-Bus
+    # (local denial of service, no disclosure). That copy is in Cargo.lock
+    # but is NOT compiled: it comes from `secret-service`, an optional
+    # dependency of keyring 3 behind `async-secret-service`, and we enable
+    # `sync-secret-service` (libdbus through `dbus-secret-service`).
+    # `cargo tree -i zbus@4.4.0 --target all -e all` prints nothing. keyring
+    # 3.6.3 is the last 3.x and zbus 4 has no patched release.
+    # The copy that IS compiled (zbus 5: notification, opener,
+    # single-instance) was moved to >= 5.19.1 on 2026-12-29. This ignore is
+    # by advisory id, so it would also hide a zbus 5 that slid back below
+    # 5.19.1: check `cargo tree -i zbus` on any Cargo.lock change near it.
+    # Drop with the move to keyring >= 4 (its own PR, touches the vault).
+    "RUSTSEC-2026-0724",
 ]
