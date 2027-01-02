@@ -309,8 +309,9 @@ macOS and Windows builds use the same command; bundle output varies (`.dmg` / `.
 | `Ctrl+K` | Focus the chat input |
 | `Ctrl+L` | Clear the terminal (only when not focused inside terminal — the shell still gets `Ctrl+L` natively there) |
 | `Ctrl+R` | Refresh git changes |
-| `Esc`    | Deny pending agent action / dismiss modal |
-| `Ctrl+Enter` | Approve pending agent action |
+| `Ctrl+Enter` | Approve the pending agent action once (in the approval dialog; a dangerous command or a high-tier request needs a deliberate action in the dialog instead) |
+| `Ctrl+D` | Deny the pending agent action (in the approval dialog) |
+| `Esc`    | Close a modal; on an approval, dismiss it without deciding and hand the question back to the agent's own prompt in the terminal |
 | `Enter`  | Send chat message |
 | `Shift+Enter` | New line in chat input |
 
