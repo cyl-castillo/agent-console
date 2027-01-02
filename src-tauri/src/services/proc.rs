@@ -93,3 +93,119 @@ pub fn command<S: AsRef<OsStr>>(program: S) -> Command {
     }
     cmd
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    /// A fake process table: child pid -> parent pid.
+    fn table(pairs: &[(u32, u32)]) -> impl Fn(u32) -> Option<u32> {
+        let map: HashMap<u32, u32> = pairs.iter().copied().collect();
+        move |pid| map.get(&pid).copied()
+    }
+
+    #[test]
+    fn a_process_is_its_own_ancestor() {
+        let asked = Cell::new(0);
+        let parent_of = |_: u32| {
+            asked.set(asked.get() + 1);
+            None
+        };
+        assert!(descends_from(4242, 4242, &parent_of));
+        assert_eq!(asked.get(), 0, "no lookup is needed for the pid itself");
+    }
+
+    #[test]
+    fn finds_an_ancestor_some_levels_up() {
+        // shell(100) -> wrapper(200) -> claude(300)
+        let parent_of = table(&[(300, 200), (200, 100), (100, 1)]);
+        assert!(descends_from(300, 200, &parent_of));
+        assert!(descends_from(300, 100, &parent_of));
+        assert!(
+            !descends_from(100, 300, &parent_of),
+            "a parent does not descend from its child"
+        );
+        assert!(
+            !descends_from(300, 999, &parent_of),
+            "an unrelated pid is not an ancestor"
+        );
+    }
+
+    #[test]
+    fn an_unknown_parent_is_no_match() {
+        // 300's parent is known, 200's is not: the chain is unknown, not a match.
+        let parent_of = table(&[(300, 200)]);
+        assert!(!descends_from(300, 100, &parent_of));
+    }
+
+    #[test]
+    fn stops_at_init_and_pid_zero() {
+        let asked = Cell::new(0);
+        let parent_of = |_: u32| {
+            asked.set(asked.get() + 1);
+            Some(7)
+        };
+        assert!(!descends_from(1, 7, &parent_of));
+        assert!(!descends_from(0, 7, &parent_of));
+        assert_eq!(
+            asked.get(),
+            0,
+            "the walk never asks for the parent of pid 0 or 1"
+        );
+        // ...but init itself can be the ancestor that was asked for.
+        assert!(descends_from(300, 1, &table(&[(300, 1)])));
+    }
+
+    #[test]
+    fn a_cycle_in_the_table_ends_the_walk() {
+        let asked = Cell::new(0);
+        let parent_of = |pid: u32| {
+            asked.set(asked.get() + 1);
+            Some(if pid == 300 { 200 } else { 300 })
+        };
+        assert!(!descends_from(300, 100, &parent_of));
+        assert_eq!(asked.get(), 2, "stops the first time a pid repeats");
+    }
+
+    #[test]
+    fn the_walk_is_bounded_by_depth() {
+        // An endless chain 1000 -> 1001 -> 1002 -> ...
+        let parent_of = |pid: u32| Some(pid + 1);
+        let start = 1000;
+        let last_reached = start + MAX_ANCESTOR_DEPTH as u32 - 1;
+        assert!(descends_from(start, last_reached, &parent_of));
+        assert!(!descends_from(start, last_reached + 1, &parent_of));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_of_reports_the_parent_of_a_live_child() {
+        let mut child = command("sleep").arg("30").spawn().expect("spawn sleep");
+        let parent = parent_of(child.id());
+        let descends = descends_from(child.id(), std::process::id(), &parent_of);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(parent, Some(std::process::id()));
+        assert!(descends, "a child we spawned descends from this process");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_of_is_unknown_for_a_pid_that_does_not_exist() {
+        // Above the kernel's hard pid ceiling (2^22), so it can never be live.
+        assert_eq!(parent_of(u32::MAX), None);
+    }
+
+    #[test]
+    fn git_runs_with_fsmonitor_off_and_other_programs_get_no_extra_args() {
+        let git = command("git");
+        let args: Vec<_> = git.get_args().collect();
+        assert_eq!(args, [OsStr::new("-c"), OsStr::new("core.fsmonitor=false")]);
+
+        let gh = command("gh");
+        assert_eq!(gh.get_program(), OsStr::new("gh"));
+        assert_eq!(gh.get_args().count(), 0);
+    }
+}
