@@ -191,6 +191,103 @@ mod tests {
             "torn tail line is ignored"
         );
 
+        // 5. Blank lines and a line without the required fields are skipped
+        //    too, and a limit of zero is an empty window, not an error.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"\n\n   \n{\"prompt\":\"no ts, no kind\"}\n")
+            .unwrap();
+        drop(f);
+        svc.record(a, &ev(4, "fourth")).unwrap();
+        let got = svc.list(a, None).unwrap();
+        assert_eq!(got.len(), 4, "only well-formed events are returned");
+        assert_eq!(got[3].prompt.as_deref(), Some("fourth"));
+        assert!(svc.list(a, Some(0)).unwrap().is_empty());
+        assert_eq!(svc.list(a, Some(99)).unwrap().len(), 4);
+
+        // 6. The cap is on bytes, not on the number of events: a file with
+        //    more than KEEP_EVENTS short lines that is still under MAX_BYTES
+        //    is left alone.
+        let c = "/proj/c";
+        let path_c = ActivityService::path(c).unwrap();
+        let mut seed = String::new();
+        for i in 0..(KEEP_EVENTS + 100) {
+            seed.push_str(&serde_json::to_string(&ev(i as i64, "short")).unwrap());
+            seed.push('\n');
+        }
+        assert!((seed.len() as u64) < MAX_BYTES);
+        std::fs::write(&path_c, &seed).unwrap();
+        svc.record(c, &ev(9_000, "newest")).unwrap();
+        assert_eq!(svc.list(c, None).unwrap().len(), KEEP_EVENTS + 101);
+
+        // 7. Past MAX_BYTES the append trims the file to the newest
+        //    KEEP_EVENTS events: the oldest go, the one just recorded stays,
+        //    the order holds and no temp file is left behind.
+        let d = "/proj/d";
+        let path_d = ActivityService::path(d).unwrap();
+        let padding = "x".repeat(2100);
+        let mut seed = String::new();
+        for i in 0..(KEEP_EVENTS + 50) {
+            seed.push_str(&serde_json::to_string(&ev(i as i64, &padding)).unwrap());
+            seed.push('\n');
+        }
+        assert!((seed.len() as u64) > MAX_BYTES);
+        std::fs::write(&path_d, &seed).unwrap();
+        svc.record(d, &ev(9_000, "newest")).unwrap();
+        let got = svc.list(d, None).unwrap();
+        assert_eq!(got.len(), KEEP_EVENTS);
+        assert_eq!(got[0].ts, 51, "the 51 oldest events were dropped");
+        assert!(got.windows(2).all(|w| w[0].ts < w[1].ts));
+        assert_eq!(got.last().unwrap().prompt.as_deref(), Some("newest"));
+        assert!(std::fs::metadata(&path_d).unwrap().len() < seed.len() as u64);
+        assert!(!path_d.with_extension("jsonl.tmp").exists());
+        // The other projects were not touched by the trim.
+        assert_eq!(svc.list(a, None).unwrap().len(), 4);
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The line format is what older ledgers on disk and the frontend's
+    /// `ActivityEvent` type agree on: camelCase keys, absent optionals omitted.
+    #[test]
+    fn event_serializes_camel_case_and_omits_absent_fields() {
+        let line = serde_json::to_string(&ev(7, "hello")).unwrap();
+        assert_eq!(
+            line,
+            r#"{"ts":7,"kind":"user_prompt","prompt":"hello","termId":"t1"}"#
+        );
+
+        let snapshot = ActivityEvent {
+            ts: 8,
+            kind: "snapshot".into(),
+            prompt: None,
+            skill: Some("/review".into()),
+            term_id: None,
+            session_id: Some("s-1".into()),
+            snapshot_sha: Some("abc123".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&snapshot).unwrap(),
+            r#"{"ts":8,"kind":"snapshot","skill":"/review","sessionId":"s-1","snapshotSha":"abc123"}"#
+        );
+    }
+
+    /// A line with only the two required fields reads back with every
+    /// optional as `None`; one that lacks `ts` or `kind` is not an event.
+    #[test]
+    fn event_parses_minimal_line_and_requires_ts_and_kind() {
+        let e: ActivityEvent = serde_json::from_str(r#"{"ts":1,"kind":"snapshot"}"#).unwrap();
+        assert_eq!(e.ts, 1);
+        assert_eq!(e.kind, "snapshot");
+        assert!(e.prompt.is_none() && e.skill.is_none() && e.term_id.is_none());
+        assert!(e.session_id.is_none() && e.snapshot_sha.is_none());
+
+        let e: ActivityEvent =
+            serde_json::from_str(r#"{"ts":2,"kind":"snapshot","snapshotSha":"abc","termId":"t9"}"#)
+                .unwrap();
+        assert_eq!(e.snapshot_sha.as_deref(), Some("abc"));
+        assert_eq!(e.term_id.as_deref(), Some("t9"));
+
+        assert!(serde_json::from_str::<ActivityEvent>(r#"{"kind":"user_prompt"}"#).is_err());
+        assert!(serde_json::from_str::<ActivityEvent>(r#"{"ts":3}"#).is_err());
     }
 }
