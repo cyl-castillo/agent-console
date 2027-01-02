@@ -3,6 +3,7 @@ export const title = "The window opens on the project picker";
 
 const HEADING = "AGENT CONSOLE";
 const BUTTON = "Open folder";
+const DOCUMENT_TITLE = "Agent Console";
 
 /// Runs in the page. True when the picker's heading and its button are laid
 /// out, whether or not a modal dialog has made the page behind it inert.
@@ -33,6 +34,14 @@ const PICKER_LAID_OUT = `
 export async function run(driver, ctx) {
   const url = await driver.url();
   if (!url.startsWith("tauri://")) throw new Error(`unexpected page: ${url}`);
+
+  // The document's title is the page's name for assistive technology and for
+  // WebDriver. It was the project template's ("Tauri + React + Typescript")
+  // long after the native window was titled in `tauri.conf.json`.
+  const documentTitle = await driver.title();
+  if (documentTitle !== DOCUMENT_TITLE) {
+    throw new Error(`the document is titled "${documentTitle}", not "${DOCUMENT_TITLE}"`);
+  }
 
   const state = await driver.waitFor(
     async () => {
