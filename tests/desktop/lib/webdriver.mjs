@@ -145,11 +145,13 @@ export class Driver {
   }
 
   /// Waits for the driver to answer, then opens a session on `application`.
-  static async start({ base, application, readyTimeoutMs = 15000 }) {
+  /// Both waits end: an application that starts and never shows a window
+  /// leaves the session request unanswered for as long as it is let.
+  static async start({ base, application, readyTimeoutMs = 15000, sessionTimeoutMs = 60000 }) {
     const deadline = Date.now() + readyTimeoutMs;
     for (;;) {
       try {
-        await fetch(`${base}/status`);
+        await fetch(`${base}/status`, { signal: AbortSignal.timeout(2000) });
         break;
       } catch (err) {
         if (Date.now() > deadline) {
@@ -158,16 +160,28 @@ export class Driver {
         await sleep(150);
       }
     }
-    const res = await fetch(`${base}/session`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        capabilities: {
-          alwaysMatch: { browserName: "wry", "tauri:options": { application } },
-        },
-      }),
-    });
-    const body = await res.json();
+    let res;
+    let body;
+    try {
+      res = await fetch(`${base}/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          capabilities: {
+            alwaysMatch: { browserName: "wry", "tauri:options": { application } },
+          },
+        }),
+        signal: AbortSignal.timeout(sessionTimeoutMs),
+      });
+      body = await res.json();
+    } catch (err) {
+      if (err?.name === "TimeoutError") {
+        throw new WebDriverError(
+          `the application did not open a session in ${sessionTimeoutMs} ms (it started and showed no window, or never started)`,
+        );
+      }
+      throw new WebDriverError(`could not open a session: ${err.message}`);
+    }
     if (!res.ok) {
       throw new WebDriverError(`could not open a session: ${JSON.stringify(body.value ?? body)}`);
     }

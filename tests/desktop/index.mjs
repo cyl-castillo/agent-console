@@ -15,6 +15,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import { applicationProcesses } from "./lib/processes.mjs";
 import { SHELL_KEY, SHELL_STATE_V0_102, seedSessions } from "./lib/seed.mjs";
 import { Driver } from "./lib/webdriver.mjs";
 
@@ -22,6 +23,11 @@ const run = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CHECK_TIMEOUT_MS = 60_000;
 const SUITE_TIMEOUT_MS = 5 * 60_000;
+/// How long the application gets to show a window once its stage starts. It
+/// takes a few seconds; a start that takes this long is not going to finish.
+const SESSION_TIMEOUT_MS = 60_000;
+/// How long the application gets to end once its stage's session is closed.
+const APP_EXIT_TIMEOUT_MS = 10_000;
 const PROJECT_NAME = "desktop-suite-project";
 /// The CLIs the setup doctor reports on, as the application names them.
 const DOCTOR_TOOLS = ["claude", "node", "git", "codex", "opencode"];
@@ -255,9 +261,51 @@ function markdown(report) {
     }
     lines.push("");
   }
+  if (report.harness.length > 0) {
+    lines.push("## What the harness had to do", "");
+    for (const h of report.harness) lines.push(`- ${esc(h)}`);
+    lines.push("");
+  }
   if (report.fatal) lines.push("## Suite error", "", "```", report.fatal, "```", "");
   return lines.join("\n");
 }
+
+/// The report so far. Kept outside main() so the watchdog can save what ran
+/// when the suite stops answering.
+let report = null;
+
+async function saveReport(startedAt) {
+  report.app = await appIdentity();
+  report.passed = report.checks.filter((c) => c.passed).length;
+  report.failed = report.checks.length - report.passed;
+  report.durationMs = Date.now() - startedAt.getTime();
+  await writeFile(join(outDir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  await writeFile(join(outDir, "report.md"), markdown(report));
+}
+
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+/// Waits for this run's application processes to end and returns the ones
+/// still there when `timeoutMs` has passed. When the processes cannot be
+/// listed there is nothing to wait on: the report says so, once.
+async function applicationGone(root, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let left;
+    try {
+      left = await applicationProcesses(root, application);
+    } catch (err) {
+      const line = `could not look for the application's processes between stages (${err.message}); the harness did not wait for it to end`;
+      if (!report.harness.includes(line)) report.harness.push(line);
+      return [];
+    }
+    if (left.length === 0 || Date.now() > deadline) return left;
+    await pause(100);
+  }
+}
+
+/// Where the run is, for the watchdog to name when it gives up.
+let doing = "starting";
 
 async function main() {
   const startedAt = new Date();
@@ -269,7 +317,7 @@ async function main() {
     }
   }
 
-  const report = {
+  report = {
     startedAt: startedAt.toISOString(),
     durationMs: 0,
     application,
@@ -278,6 +326,9 @@ async function main() {
     passed: 0,
     failed: 0,
     checks: [],
+    /// What the harness did beyond running the checks (an application it had
+    /// to end by force, for one): never part of the verdict, always shown.
+    harness: [],
     fatal: null,
   };
 
@@ -300,23 +351,60 @@ async function main() {
     );
     child.stdout.pipe(log);
     child.stderr.pipe(log);
-    stageRun = { child, driver: null };
-    stageRun.driver = await Driver.start({ base: `http://127.0.0.1:${port}`, application });
+    stageRun = { child, driver: null, stage };
+    try {
+      stageRun.driver = await Driver.start({
+        base: `http://127.0.0.1:${port}`,
+        application,
+        sessionTimeoutMs: SESSION_TIMEOUT_MS,
+      });
+    } catch (err) {
+      // Said now, while they are still there: endStage is about to end them.
+      const alive = await applicationProcesses(root, application).catch(() => null);
+      const seen =
+        alive === null
+          ? "could not tell whether an application process of this run was alive"
+          : alive.length > 0
+            ? `application process(es) of this run alive at that moment: ${alive.join(", ")}`
+            : "no application process of this run was alive at that moment";
+      throw new Error(`stage "${stage}" did not start: ${err.message}; ${seen}`, { cause: err });
+    }
     await stageRun.driver.exec(COLLECT_ERRORS);
     return stageRun.driver;
   };
   /// Ends the session (tauri-driver closes the application with it) and
-  /// waits for the driver to be gone, so the next stage finds no window, no
-  /// lock and no half-written file of this one.
+  /// waits for the driver and then the application itself to be gone, so the
+  /// next stage finds no window, no lock, no half-written file and no name
+  /// still taken on the bus by this one: the single-instance plugin of a
+  /// second application hands over to a first that is still closing, and
+  /// that second one never shows a window.
   const endStage = async () => {
     const run = stageRun;
     stageRun = null;
     if (!run) return;
-    if (run.driver) await run.driver.close().catch(() => {});
+    // Bounded: a frozen application may leave the request unanswered, and
+    // what follows is what ends it.
+    if (run.driver) {
+      await withTimeout(run.driver.close(), 10_000, "the session to close").catch(() => {});
+    }
     const exited = new Promise((resolve) => run.child.once("exit", resolve));
     run.child.kill("SIGTERM");
     await withTimeout(exited, 10_000, "tauri-driver to exit").catch(() =>
       run.child.kill("SIGKILL"),
+    );
+    const left = await applicationGone(root, APP_EXIT_TIMEOUT_MS);
+    if (left.length === 0) return;
+    for (const pid of left) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* it ended in between */
+      }
+    }
+    const still = await applicationGone(root, 2_000);
+    report.harness.push(
+      `after stage "${run.stage}" the application was still running ${APP_EXIT_TIMEOUT_MS} ms after the stage ended (pid ${left.join(", ")}); the harness ended it by force` +
+        (still.length > 0 ? `, and pid ${still.join(", ")} did not go away` : ""),
     );
   };
 
@@ -341,11 +429,14 @@ async function main() {
     let index = 0;
     for (const [s, stage] of stages.entries()) {
       const next = STAGES[stages[s + 1]];
+      doing = `preparing stage "${stage}"`;
       await STAGES[stage].prepare?.(ctx);
+      doing = `starting stage "${stage}"`;
       const driver = await startStage(stage);
       await STAGES[stage].onStart?.(driver, ctx);
       for (const check of checks.filter((c) => c.stage === stage)) {
         index += 1;
+        doing = `in check ${check.id} (stage "${stage}")`;
         const began = Date.now();
         const entry = {
           id: check.id,
@@ -399,6 +490,7 @@ async function main() {
           `${entry.passed ? "ok  " : "FAIL"} ${check.id} (${entry.durationMs} ms)${entry.error ? ` — ${entry.error}` : ""}`,
         );
       }
+      doing = `ending stage "${stage}"`;
       if (next?.plantBefore) await next.plantBefore(driver);
       await endStage();
     }
@@ -409,21 +501,25 @@ async function main() {
     await endStage().catch(() => {});
   }
 
-  report.app = await appIdentity();
-  report.passed = report.checks.filter((c) => c.passed).length;
-  report.failed = report.checks.length - report.passed;
-  report.durationMs = Date.now() - startedAt.getTime();
-  await writeFile(join(outDir, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
-  await writeFile(join(outDir, "report.md"), markdown(report));
+  await saveReport(startedAt);
   console.log(
     `${report.passed} passed, ${report.failed} failed in ${(report.durationMs / 1000).toFixed(1)} s — ${join(outDir, "report.md")}`,
   );
   return succeeded(report) ? 0 : 1;
 }
 
+const suiteStartedAt = new Date();
 const watchdog = setTimeout(() => {
-  console.error(`desktop suite: no result after ${SUITE_TIMEOUT_MS} ms, giving up`);
-  process.exit(1);
+  const message = `no result after ${SUITE_TIMEOUT_MS} ms, giving up (${doing})`;
+  console.error(`desktop suite: ${message}`);
+  if (!report) process.exit(1);
+  // What ran is still worth reading: save it, and leave either way.
+  report.fatal ??= message;
+  const leave = setTimeout(() => process.exit(1), 5_000);
+  leave.unref();
+  saveReport(suiteStartedAt)
+    .catch(() => {})
+    .finally(() => process.exit(1));
 }, SUITE_TIMEOUT_MS);
 watchdog.unref();
 
