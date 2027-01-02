@@ -53,4 +53,13 @@ ignore = [
     # change near them. Drop with the move to keyring >= 4.
     "RUSTSEC-2026-0740",
     "RUSTSEC-2026-0741",
+    # Same uncompiled copy again, published 2026-12-31:
+    #  - 0752 (zbus 4.4.0 and zbus < 5.19.3): a deadlock can stop a D-Bus
+    #    service from answering calls (availability only, local). The copy
+    #    we build was moved to 5.19.3, the patched release, on 2027-01-01;
+    #    zbus 4 has no patched release and is still not compiled
+    #    (`cargo tree -i zbus@4.4.0 --target all -e all` prints nothing).
+    # The ignore is by id: check that zbus stays >= 5.19.3 on any
+    # Cargo.lock change near it. Drop with the move to keyring >= 4.
+    "RUSTSEC-2026-0752",
 ]
